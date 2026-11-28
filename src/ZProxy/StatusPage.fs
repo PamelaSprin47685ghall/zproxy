@@ -120,9 +120,8 @@ module StatusPage =
     /// The public statistics document.
     let write (context: HttpContext) = shell "zproxy · 使用统计" "stats" context
 
-    /// The authenticated routing document. The shell is public, but the data it
-    /// reads is served only to an admin session, so nothing here is a secret.
-    let writeRouting (context: HttpContext) = shell "zproxy · 路由统计" "routing" context
+    /// The public routing statistics document.
+    let writeRouting (context: HttpContext) = shell "zproxy · 路由观测" "routing" context
 
     /// Serves only files named by the manifest; there is no directory listing and
     /// no path resolution, so the request path cannot escape the asset table.

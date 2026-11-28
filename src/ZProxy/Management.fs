@@ -290,7 +290,7 @@ td:first-child{font-weight:600;color:#263c59}tr:last-child td{border-bottom:0}.m
 """
 
     let private adminPage = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>zproxy · 用户管理</title><style nonce="%NONCE%">%STYLE%</style></head><body><main>
-<header><div><h1>用户管理</h1><p>主密码解锁管理；每位用户使用独立 UUID。</p></div><a href="/reports">公开统计</a></header>
+<header><div><h1>用户管理</h1><p>主密码解锁管理；每位用户使用独立 UUID。</p></div><nav class="actions"><a href="/reports">用量统计</a><a href="/routing">路由观测</a></nav></header>
 <p id="message" class="message" role="status"></p>
 <section id="login" class="card"><h2>解锁</h2><form id="loginForm" class="row"><div><label for="password">主密码</label><input id="password" type="password" autocomplete="current-password" required maxlength="1024"></div><button type="submit">解锁管理</button></form><p class="muted">请通过 HTTPS 或本机连接打开此页。</p></section>
 <section id="panel" hidden><div class="card"><div class="row"><div><h2>新建用户</h2><form id="createForm" class="row"><div><label for="nickname">昵称</label><input id="nickname" autocomplete="off" required maxlength="64" placeholder="例如：小林"></div><button type="submit">生成用户 UUID</button></form></div><button id="logout" class="secondary" type="button">锁定管理</button></div></div>
@@ -336,9 +336,28 @@ window.addEventListener('pagehide',clearSecret);act(loadUsers);
         do! context.Response.WriteAsync((page: string).Replace("%STYLE%", style).Replace("%NONCE%", nonce), context.RequestAborted)
     }
 
-    /// Reads the optional routing summary from the OMP worker. `None` means the
-    /// plugin is disabled or the remote refused; the caller reports that state
-    /// instead of an empty object.
+    /// Reads the optional public routing snapshot from the OMP worker. `None`
+    /// means the plugin is disabled or the remote refused; the caller reports
+    /// that state instead of an empty object.
+    let private writeRouting (routing: (CancellationToken -> Task<string option>) option) (context: HttpContext) = task {
+        let unavailable (reason: string) (reasonText: string) =
+            writeJson context 200 (fun writer ->
+                writer.WriteStartObject()
+                writer.WriteBoolean("available", false)
+                writer.WriteString("reason", reason)
+                writer.WriteString("detail", reasonText)
+                writer.WriteEndObject())
+        match routing with
+        | None -> do! unavailable "路由统计未启用" "OMP 插件未在此进程启用。"
+        | Some read ->
+            match! read context.RequestAborted with
+            | Some body ->
+                context.Response.StatusCode <- 200
+                context.Response.ContentType <- "application/json; charset=utf-8"
+                do! context.Response.WriteAsync(body, context.RequestAborted)
+            | None -> do! unavailable "路由统计暂不可用" "远端未返回可用的统计快照。"
+    }
+
     let private handle (sessions: Sessions) (users: Users.Store) (statistics: Statistics.Store)
                        (routing: (CancellationToken -> Task<string option>) option) (context: HttpContext) = task {
         context.Response.Headers.CacheControl <- "no-store"
@@ -349,12 +368,15 @@ window.addEventListener('pagehide',clearSecret);act(loadUsers);
             let method = context.Request.Method
             match method, path with
             | "GET", "/" | "GET", "/reports" -> do! StatusPage.write context
+            | "GET", "/routing" -> do! StatusPage.writeRouting context
+            | "GET", "/admin/reports" ->
+                context.Response.StatusCode <- 302
+                context.Response.Headers.Location <- "/routing"
             | "GET", "/api/reports" ->
                 let struct (rows, generatedAt) = statistics.SnapshotWithTime()
                 do! writeReport context generatedAt rows
-            | "GET", "/admin/reports" ->
-                requirePrivateTransport context
-                do! StatusPage.writeRouting context
+            | "GET", "/api/routing" ->
+                do! writeRouting routing context
             | "GET", path when path.StartsWith("/assets/", StringComparison.Ordinal) ->
                 do! StatusPage.serve context path
             | "GET", "/admin" | "GET", "/admin/" ->
@@ -389,26 +411,6 @@ window.addEventListener('pagehide',clearSecret);act(loadUsers);
                         for user in users.List() do writeUser writer user
                         writer.WriteEndArray()
                         writer.WriteEndObject())
-                // Aggregate upstream routing statistics. Authenticated only: the
-                // public report stays limited to nicknames and counters, because
-                // capacity and health counts are account state.
-                | "GET", "/admin/api/routing" ->
-                    let unavailable (reason: string) (reasonText: string) =
-                        writeJson context 200 (fun writer ->
-                            writer.WriteStartObject()
-                            writer.WriteBoolean("available", false)
-                            writer.WriteString("reason", reason)
-                            writer.WriteString("detail", reasonText)
-                            writer.WriteEndObject())
-                    match routing with
-                    | None -> do! unavailable "路由统计未启用" "OMP 插件未在此进程启用。"
-                    | Some read ->
-                        match! read context.RequestAborted with
-                        | Some body ->
-                            context.Response.StatusCode <- 200
-                            context.Response.ContentType <- "application/json; charset=utf-8"
-                            do! context.Response.WriteAsync(body, context.RequestAborted)
-                        | None -> do! unavailable "路由统计暂不可用" "远端未返回可用的统计快照。"
                 | "POST", "/admin/api/users" ->
                     let! nickname = readString context "nickname"
                     do! writeIssued context 201 (users.Create(nickname))

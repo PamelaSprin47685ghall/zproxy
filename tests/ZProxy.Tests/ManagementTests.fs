@@ -103,7 +103,7 @@ module ManagementTests =
         document.RootElement.GetProperty("user").GetProperty("id").GetString(), document.RootElement.GetProperty("uuid").GetString()
 
     [<Fact>]
-    let ``Routing statistics require a session and never replace a failed read with zeros`` () = task {
+    let ``Routing statistics are public and never replace a failed read with zeros`` () = task {
         // The bridge answers one shape in every state, so the page can render a
         // reason instead of a number. A refusal is not an empty report.
         let summary = """{"schemaVersion":1,"available":true,"reason":null,"metrics":[],"aggregate":{}}"""
@@ -113,29 +113,29 @@ module ManagementTests =
             return Some summary }
         use! running = startWith (Some read)
         use anonymous = newClient ()
-        use admin = newClient ()
 
-        use! unauthorized = request running anonymous HttpMethod.Get "/admin/api/routing" None None
-        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode)
-        Assert.Equal(0, calls.Value)
-
-        use! unlocked = login running admin masterPassword
-        Assert.Equal(HttpStatusCode.OK, unlocked.StatusCode)
-
-        // A successful read is forwarded verbatim, with a JSON content type.
-        use! forwarded = request running admin HttpMethod.Get "/admin/api/routing" None None
+        // Public routing API forwards a successful read verbatim without a session.
+        use! forwarded = request running anonymous HttpMethod.Get "/api/routing" None None
         Assert.Equal(HttpStatusCode.OK, forwarded.StatusCode)
         Assert.Equal("application/json", forwarded.Content.Headers.ContentType.MediaType)
         let! body = text running forwarded
         Assert.Equal(summary, body)
         Assert.Equal(1, calls.Value)
 
+        // Public routing shell is served at /routing, and legacy /admin/reports redirects.
+        use! routingPage = request running anonymous HttpMethod.Get "/routing" None None
+        Assert.Equal(HttpStatusCode.OK, routingPage.StatusCode)
+        let! routingHtml = text running routingPage
+        Assert.Contains("data-page=\"routing\"", routingHtml, StringComparison.Ordinal)
+
+        use! legacyRedirect = request running anonymous HttpMethod.Get "/admin/reports" None None
+        Assert.Equal(HttpStatusCode.Found, legacyRedirect.StatusCode)
+        Assert.Equal("/routing", legacyRedirect.Headers.Location.OriginalString)
+
         // A failed read is a stated unavailability, never an empty snapshot.
         use! failing = startWith (Some(fun _ -> task { return (None: string option) }))
-        use failingAdmin = newClient ()
-        use! failingUnlock = login failing failingAdmin masterPassword
-        Assert.Equal(HttpStatusCode.OK, failingUnlock.StatusCode)
-        use! unavailable = request failing failingAdmin HttpMethod.Get "/admin/api/routing" None None
+        use failingClient = newClient ()
+        use! unavailable = request failing failingClient HttpMethod.Get "/api/routing" None None
         Assert.Equal(HttpStatusCode.OK, unavailable.StatusCode)
         let! unavailableBody = text failing unavailable
         use document = JsonDocument.Parse(unavailableBody)

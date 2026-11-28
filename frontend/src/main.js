@@ -1,12 +1,14 @@
 import 'framework7/css/bundle'
 import './app.css'
+import './components/routing.css'
 import { mount } from 'svelte'
 import App from './App.svelte'
-import RoutingPage from './RoutingPage.svelte'
 
-// One bundle serves two documents. The server marks the shell it rendered, so the
-// entry knows which page it is without a client-side router.
+// One unified public shell serves both usage statistics (/ and /reports) and
+// routing observability (/routing) without page reloads or login walls.
 const target = document.getElementById('app')
 target.replaceChildren()
-const page = document.body.dataset.page
-mount(page === 'routing' ? RoutingPage : App, { target })
+const initialPage = document.body.dataset.page === 'routing' || window.location.pathname === '/routing'
+  ? 'routing'
+  : 'stats'
+mount(App, { target, props: { initialPage } })

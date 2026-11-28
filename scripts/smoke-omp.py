@@ -604,8 +604,8 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
             # route agree; without the shims configuration the endpoint must say
             # so instead of answering a zero-filled snapshot.
             admin_cookie = "zproxy-admin=" + cookies["zproxy-admin"].value
-            phase = "reading the routing summary over the private socket"
-            status, routing_headers, routing_body = web("GET", "/admin/api/routing", None, admin_cookie)
+            phase = "reading the public routing summary over the private socket"
+            status, routing_headers, routing_body = web("GET", "/api/routing")
             require(status == 200, f"The routing summary returned {status}.")
             require(routing_headers.get("Content-Type", "").startswith("application/json"),
                     "The routing summary is not JSON.")
@@ -621,15 +621,15 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
             for forbidden in ("unitRef", "u_", "accountId", "@", "host", "pid"):
                 require(forbidden not in routing_body.decode(),
                         f"The routing summary exposed {forbidden!r}.")
-            phase = "serving the authenticated routing page"
-            status, page_headers, page_body = web("GET", "/admin/reports", None, admin_cookie)
+            phase = "serving the public routing page"
+            status, page_headers, page_body = web("GET", "/routing")
             require(status == 200 and b'data-page="routing"' in page_body,
                     "The routing page did not load its own shell.")
             require("script-src 'self'" in page_headers.get("Content-Security-Policy", ""),
                     "The routing page lost its content security policy.")
-            status, _, anonymous_body = web("GET", "/admin/api/routing")
-            require(status == 401, "The routing summary answered without a session.")
-            require(b"routing" not in anonymous_body, "The routing summary leaked to an unauthenticated caller.")
+            status, redirect_headers, _ = web("GET", "/admin/reports")
+            require(status == 302 and redirect_headers.get("Location") == "/routing",
+                    "The legacy /admin/reports route did not redirect to /routing.")
 
             status, _, data = web("POST", "/admin/api/users", {"nickname": nickname}, admin_cookie)
             require(status == 201, "The administrator could not create a user.")

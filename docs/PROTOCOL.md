@@ -246,8 +246,10 @@ handler 的调用者持有输入请求，并负责在最终响应使用完后释
 
 | 路径 | 方法 | 访问条件与结果 |
 | --- | --- | --- |
-| `/`、`/reports` | GET | 公开报告页面 |
+| `/`、`/reports` | GET | 公开用量统计页面 |
+| `/routing` | GET | 公开路由观测页面（无需管理员登录；旧路径 `/admin/reports` 302 重定向至此） |
 | `/api/reports` | GET | 公开 `{ "generatedAt", "latencyBoundsMs", "statusClasses", "requestKinds", "users": [...] }`，只含昵称和计数 |
+| `/api/routing` | GET | 公开全站共享池路由观测快照（脱敏，不含密钥或内部凭据；未启用时返回 `available: false`） |
 | `/admin`、`/admin/` | GET | 登录及用户管理页面；只允许私有传输条件 |
 | `/admin/login` | POST | JSON `{ "password": "..." }`，验证主密码后设置会话 Cookie |
 | `/admin/logout` | POST | 管理会话，删除会话和 Cookie |
