@@ -597,13 +597,14 @@ export class LazyRouter {
   /** Bench a (unit, model) pair and schedule its recovery probe. */
   #bench(candidate, kind, verdict) {
     const reason = sanitizedReason(verdict);
-    // A 429 is classified with the other account-status replies, but its
-    // cooldown stays short: a rate limit lifts in seconds, not in 30 minutes.
+    // An uncategorized 429 is treated as a short-lived rate limit, whereas a
+    // 429 carrying explicit quota exhaustion wording (verdict.category === "quota")
+    // means the account is out of quota and must cool down for the full interval.
     const temporary =
       kind === FAILURE.THROTTLE ||
       kind === FAILURE.TRANSIENT ||
       kind === FAILURE.STALE_CONNECTION ||
-      (kind === FAILURE.QUOTA && verdict.status === 429);
+      (kind === FAILURE.QUOTA && verdict.status === 429 && verdict.category !== "quota");
     const probeIntervalMs = temporary ? SHORT_COOLDOWN_MS : LONG_COOLDOWN_MS;
     const until = this.now().getTime() + probeIntervalMs;
     const applied = this.health.markDead(candidate.unitKey, candidate.model, {
@@ -771,7 +772,8 @@ export class LazyRouter {
     if (
       verdict.source === VERDICT_SOURCE.NETWORK ||
       verdict.source === VERDICT_SOURCE.TIMEOUT ||
-      verdict.source === VERDICT_SOURCE.CREDENTIAL
+      verdict.source === VERDICT_SOURCE.CREDENTIAL ||
+      verdict.category === "quota"
     ) {
       return PROBE_STATE.DEAD;
     }

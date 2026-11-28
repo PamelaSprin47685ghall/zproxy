@@ -400,7 +400,8 @@ async function agGateway(folder, send) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   } } }));
   await writeFile(join(folder, "routes.json"), JSON.stringify({ contextWindow: 8192, maxOutputTokens: 2048,
-    peakWindows: [{ from: "00:00", to: "24:00" }], routes: {} }));
+    peakWindows: [{ from: "00:00", to: "24:00" }],
+    routes: { "lazy/ag": { displayName: "AG", graph: { type: "model", model: `google-antigravity/${id}` } } } }));
   const shimsConfig = join(folder, "shims.json");
   await writeFile(shimsConfig, JSON.stringify({ version: 2, stateDbPath: join(folder, "routing.db"),
     features: { "lazy-router": { enabled: true, routesFile: "routes.json", store: "memory",
@@ -465,7 +466,7 @@ test("a request-content refusal keeps one account and answers the caller 429", a
   } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
 }, 20000);
 
-test("a genuine quota 429 still fails over to the next account", async () => {
+test("a genuine quota 429 still fails over to the next account and cools for 30 minutes", async () => {
   const folder = await mkdtemp(join(tmpdir(), "zproxy-ag-quota-"));
   const release = acquireProviderOptIn("google-antigravity");
   let gateway;
@@ -481,10 +482,21 @@ test("a genuine quota 429 still fails over to the next account", async () => {
       }
       return agStream();
     });
-    const response = await gateway.handle(agRequest("gemini-3.8-flash"));
+    const before = Date.now();
+    const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST",
+      headers: { "content-type": "application/json", "x-zproxy-user-id": "c".repeat(32),
+        "x-zproxy-user-nickname": Buffer.from("Fixture").toString("base64url") },
+      body: JSON.stringify({ model: "lazy/ag", stream: true, reasoning_effort: "low",
+        messages: [{ role: "user", content: "hello" }] }) }));
     expect(response.status).toBe(200);
     await response.arrayBuffer();
     expect(sent).toEqual(["first-test-access", "second-test-access"]);
+    const snapshot = JSON.parse(gateway.statusSnapshot());
+    const units = snapshot.routes.flatMap(route => (route.channels ?? []).flatMap(channel => channel.units ?? []));
+    const benched = units.find(unit => unit.health === "cooling");
+    expect(benched).toBeDefined();
+    expect(benched.reason).toBe("quota: gateway 429 Too Many Requests");
+    expect(Date.parse(benched.nextProbeAt) - before).toBeGreaterThanOrEqual(29 * 60_000);
   } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
 }, 20000);
 
