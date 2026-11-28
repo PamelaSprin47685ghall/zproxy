@@ -394,6 +394,19 @@ test("the plugin host registers actual models, OAuth, and custom transports", as
   expect(registry.registrations.size).toBe(0);
 });
 
+test("the bundled Command Code plugin loads by default and owns its custom transport", async () => {
+  const config = await configFor({ "plugin-bridge": { enabled: true } });
+  const registry = registryFixture();
+  const host = await createRemoteFeatures({ config, storage: storageFixture(), registry });
+  hosts.push(host);
+  const provider = registry.registrations.get("commandcode");
+  expect(provider.api).toBe("commandcode-generate");
+  expect(typeof provider.streamSimple).toBe("function");
+  // The generate protocol is not OpenAI wire: the remote must not hand the raw response off.
+  expect(host.usesCustomTransport({ api: "commandcode-generate" })).toBe(true);
+  expect(host.usesCustomTransport({ api: "openai-completions" })).toBe(false);
+});
+
 /** The gate and the two signals a slow fixture plugin reports through. */
 const SLOW_PLUGIN = Symbol.for("zproxy.local.test.slow-plugin");
 

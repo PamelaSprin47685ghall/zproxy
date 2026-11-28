@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { parseRequest as parseChat } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
@@ -24,6 +25,8 @@ const infoByResponse = new WeakMap();
 const MAX_NEGOTIATION_BYTES = 65536;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_PLUGIN_DEADLINE_MS = 15_000;
+/** The pinned provider plugins that ship with the bundle (see plugins/package.json). */
+const BUNDLED_PLUGINS_DIR = fileURLToPath(new URL("./plugins/", import.meta.url));
 /** Marker returned by withDeadline when the deadline elapsed first. */
 const PLUGIN_DEADLINE = Symbol.for("zproxy.plugin-deadline");
 const encoder = new TextEncoder();
@@ -307,7 +310,7 @@ export async function createRemoteFeatures({ config, storage, registry, fetch: b
   try {
     const plugins = features["plugin-bridge"];
     if (plugins.enabled) {
-      const directory = resolve(plugins.pluginsDir ?? join(homedir(), ".omp", "plugins"));
+      const directory = resolve(plugins.pluginsDir ?? BUNDLED_PLUGINS_DIR);
       const selected = Array.isArray(plugins.plugins) ? new Set(plugins.plugins) : undefined;
       const advertised = discoverPlugins(directory).filter(plugin => !selected || selected.has(plugin.name));
       if (advertised.length) {

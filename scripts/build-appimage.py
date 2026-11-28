@@ -214,7 +214,7 @@ def main():
     bun = PLUGIN / "bin/bun"
     if not bun.is_file():
         raise RuntimeError("Run scripts/prepare-omp.py to install Bun first.")
-    for name in ("remote.mjs", "local.mjs", "node_modules"):
+    for name in ("remote.mjs", "local.mjs", "node_modules", "plugins/node_modules"):
         if not (PLUGIN / name).exists():
             raise RuntimeError(f"The OMP runtime is incomplete: {name}")
     dotnet = shutil.which("dotnet")

@@ -105,7 +105,8 @@
     "node_modules",
     "router",
     "shim",
-    "presets"
+    "presets",
+    "plugins"
   ],
   "scripts": {
     "test": "./bin/bun test ./*.test.mjs --timeout 30000"
