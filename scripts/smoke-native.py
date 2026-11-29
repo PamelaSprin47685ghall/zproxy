@@ -299,9 +299,12 @@ def run(binary, timeout):
                 status, _, body = web("GET", "/api/reports")
                 require(status == 200, "The public report required a login.")
                 report = json.loads(body)
-                require(set(report) == {"generatedAt", "latencyBoundsMs", "statusClasses", "requestKinds", "users"}
+                require(set(report) == {"generatedAt", "latencyBoundsMs", "statusClasses", "requestKinds", "store", "users"}
                         and len(report["users"]) == 1,
                         "The public report shape changed.")
+                require(report["store"]["available"] is True and report["store"]["mode"] == "file"
+                        and isinstance(report["store"]["keepHours"], int),
+                        "The public report store status changed.")
                 require(report["latencyBoundsMs"] == [100, 500, 1000, 5000, 30000], "The latency bounds changed.")
                 require(report["statusClasses"] == status_classes, "The status classes changed.")
                 require(report["requestKinds"] == ["chat", "completions"], "The request kinds changed.")
