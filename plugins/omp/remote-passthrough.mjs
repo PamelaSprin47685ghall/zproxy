@@ -7,6 +7,7 @@ import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { mapRequestToolIds } from "./contract.mjs";
 import { admit, rejectedResponse, timeoutRead } from "./remote-handoff.mjs";
+import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { createUsageTap } from "./router/router.mjs";
 
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
@@ -68,8 +69,24 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
           observer.onContact?.(url);
           let response = await fetch(url, { method: "POST", headers, body: json, signal: controller.signal, timeout: false });
           if (response.ok && /text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
-            const checked = await admit(response, controller.signal, config.headerTimeoutMs);
+            const checked = await admit(response, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
             response = checked.response ?? checked.error;
+          } else if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
+            const text = await errorSnippet(response, 65536);
+            let parsed;
+            try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
+            if (parsed?.error) {
+              const raw = typeof parsed.error === "string"
+                ? parsed.error
+                : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
+              if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
+                await response.body?.cancel().catch(() => {});
+                response = Response.json(
+                  { error: { type: "insufficient_quota", message: "The upstream response returned a quota error." } },
+                  { status: 429, headers: { "Content-Type": "application/json" } },
+                );
+              }
+            }
           }
           if (response.ok) return response;
           const rejected = await rejectedResponse(response, controller.signal, config.headerTimeoutMs);

@@ -73,7 +73,7 @@ export function sanitizeDirectError(error, { report = () => {} } = {}) {
   // A 402 is a real account status. A streaming 200 may only reveal it after
   // the response has started, so keep it rather than invent a 503.
   if (status === 402 || /billing_api_budget_exhausted/i.test(text)) return undefined;
-  const quota = QUOTA_STATUS.has(status) || QUOTA_ERROR.test(text);
+  const quota = QUOTA_STATUS.has(status) || QUOTA_ERROR.test(text) || quotaWording(text);
   const credential = status === 401 || status === 403 || CREDENTIAL_ERROR.test(text);
   if (!quota && !credential) return undefined;
   report("direct upstream quota error sanitized", { status });
@@ -103,8 +103,43 @@ export async function sanitizeDirectResponse(response, { report = () => {} } = {
   if (response.status === 402) return response;
   // The local decoder owns this private envelope. Its bytes are not OpenAI SSE.
   if (response.headers.get("x-zproxy-decode") === "1") return response;
-  if (response.status === 200 && (response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+  if (response.status === 200 && (response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
     return sanitizeDirectStream(response, { report });
+  }
+  // A 200 that is not an event stream can still carry a provider error body.
+  // Some OpenAI-compatible resellers answer 200 with a JSON error object
+  // instead of an error status. Read a bounded clone before passing the
+  // answer through: a quota error is replaced, not shown to the client.
+  if (response.status === 200) {
+    const type = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (type.includes("application/json")) {
+      const text = await readSnippet(response.clone());
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      if (parsed?.error) {
+        const wording =
+          typeof parsed.error === "string"
+            ? parsed.error
+            : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
+        if (quotaWording(wording)) {
+          response.body?.cancel().catch(() => {});
+          report("direct upstream quota response sanitized", { status: 200 });
+          return Response.json(
+            {
+              error: {
+                type: "lazy_router_unavailable",
+                message: "no healthy candidate could serve this request",
+              },
+            },
+            { status: 503, headers: { "cache-control": "no-store" } },
+          );
+        }
+      }
+    }
   }
   if (!QUOTA_STATUS.has(response.status)) return response;
 
@@ -166,6 +201,45 @@ async function sanitizeDirectStream(response, { report }) {
   const decoder = new TextDecoder();
   let text = "";
   let done = false;
+  const checkBlocks = async (blocks) => {
+    for (const block of blocks) {
+      const data = block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .join("\n");
+      if (!data || data === "[DONE]") continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      if (parsed?.error) {
+        const msg =
+          typeof parsed.error === "string"
+            ? parsed.error
+            : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""}`;
+        const error = Object.assign(new Error(msg), {
+          status: parsed.error?.code ?? parsed.error?.status,
+        });
+        const safe = sanitizeDirectError(error, { report });
+        if (safe) {
+          await reader.cancel().catch(() => {});
+          return safe;
+        }
+        continue;
+      }
+      const choice = parsed?.choices?.[0];
+      const delta = choice?.delta;
+      if (delta?.content || delta?.tool_calls?.length || delta?.reasoning_content || delta?.reasoning) {
+        return rebuildResponse(response, replay(prefix, reader, false), {
+          headers: streamingHeaders(response.headers),
+        });
+      }
+    }
+    return undefined;
+  };
   try {
     let size = 0;
     while (size < MAX_SNIPPET_BYTES) {
@@ -176,41 +250,18 @@ async function sanitizeDirectStream(response, { report }) {
       }
       prefix.push(next.value);
       size += next.value.byteLength;
-      text += decoder.decode(next.value, { stream: true });
+      text += decoder.decode(next.value, { stream: true }).replace(/\r\n?/g, "\n");
       const blocks = text.split("\n\n");
       if (blocks.length < 2) continue;
-      for (const block of blocks.slice(0, -1)) {
-        const data = block
-          .split("\n")
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trim())
-          .join("\n");
-        if (!data || data === "[DONE]") continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          continue;
-        }
-        if (parsed?.error) {
-          const error = Object.assign(
-            new Error(`${parsed.error.type ?? ""} ${parsed.error.message ?? ""}`),
-            { status: parsed.error.code ?? parsed.error.status },
-          );
-          const safe = sanitizeDirectError(error, { report });
-          if (safe) {
-            await reader.cancel().catch(() => {});
-            return safe;
-          }
-          continue;
-        }
-        const choice = parsed?.choices?.[0];
-        const delta = choice?.delta;
-        if (delta?.content || delta?.tool_calls?.length || delta?.reasoning_content || delta?.reasoning) {
-          return rebuildResponse(response, replay(prefix, reader, false), {
-            headers: streamingHeaders(response.headers),
-          });
-        }
+      text = blocks.pop() ?? "";
+      const decided = await checkBlocks(blocks);
+      if (decided) return decided;
+    }
+    if (done) {
+      text += decoder.decode().replace(/\r\n?/g, "\n");
+      if (text.trim()) {
+        const decided = await checkBlocks([text]);
+        if (decided) return decided;
       }
     }
   } catch {

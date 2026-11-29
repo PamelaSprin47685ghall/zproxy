@@ -13,10 +13,18 @@
 import { readFileSync } from "node:fs";
 import { withCredentialPin } from "../shim/contracts.mjs";
 import { copyBodyCache } from "../shim/inbound.mjs";
-import { createSseScanner, isEventStream, rebuildResponse } from "../shim/sse.mjs";
-import { quotaWording, readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
+import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../shim/sse.mjs";
+import { errorSnippet, quotaWording, readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
 import { STREAM_EVENT } from "./formats.mjs";
+
+/** Status to assign when an SSE error event aborts an attempt before output. */
+function streamErrorStatus(data, quota) {
+  if (quota) return 429;
+  const code = Number(data?.error?.status ?? data?.error?.code ?? data?.status ?? data?.code);
+  if (code === 401 || code === 402 || code === 403 || code === 429) return code;
+  return undefined;
+}
 
 /** Origin used for requests the router makes on its own (probes). */
 const INTERNAL_ORIGIN = "http://127.0.0.1";
@@ -257,6 +265,41 @@ export class GatewayDispatcher {
     }
     const streaming = isEventStream(response);
     if (!response.body || !streaming || typeof waiting.format?.classifyEvent !== "function") {
+      // A 200 that is not an event stream can still be a provider error body.
+      // Some OpenAI-compatible resellers answer 200 with a JSON error object
+      // instead of an error status. Read a bounded clone before accepting the
+      // answer: a quota error must fail the attempt so the router can bench
+      // the account, not reach the client as a successful response.
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (!streaming && contentType.includes("application/json")) {
+        const text = await errorSnippet(response);
+        if (text) {
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = undefined;
+          }
+          const providerError = parsed?.error;
+          if (providerError) {
+            const wording =
+              typeof providerError === "string"
+                ? providerError
+                : `${providerError.type ?? ""} ${providerError.message ?? ""} ${text}`;
+            const statusCode = Number(providerError?.status ?? providerError?.code);
+            if (statusCode === 402 || quotaWording(wording)) {
+              response.body?.cancel().catch(() => {});
+              return this.#abandon(attempt, controller, pending, {
+                ok: false,
+                status: statusCode === 402 ? 402 : 429,
+                source: VERDICT_SOURCE.UPSTREAM,
+                message: "upstream quota exhausted",
+                category: "quota",
+              });
+            }
+          }
+        }
+      }
       const verdict = attempt.result ?? { ok: true, status: 200, source: VERDICT_SOURCE.GATEWAY };
       return { verdict, response, upstreamContacted: attempt.contacted };
     }
@@ -265,7 +308,6 @@ export class GatewayDispatcher {
     // provider can answer 200 and only then fail inside SSE; the client must
     // not receive a prefix that then has to be retried elsewhere.
     const reader = response.body.getReader();
-    const decoder = new TextDecoder();
     const scanner = createSseScanner();
     const held = [];
     let heldBytes = 0;
@@ -273,6 +315,47 @@ export class GatewayDispatcher {
     let gate = waiting.deadline ? { verdict: waiting.verdict, deadline: waiting.deadline } : null;
     let answered = false;
     let sawOutput = false;
+
+    const inspectBlocks = (blocks) => {
+      for (const block of blocks) {
+        const frame = parseSseFrame(block);
+        if (frame.commentOnly || frame.isDone) continue;
+        const payload = frame.json();
+        const event = { name: frame.event, data: payload };
+        const kind =
+          payload === undefined
+            ? frame.event === "error" || quotaWording(frame.data)
+              ? STREAM_EVENT.ERROR
+              : STREAM_EVENT.PREAMBLE
+            : waiting.format.classifyEvent(event);
+        if (kind === STREAM_EVENT.ERROR) {
+          reader.cancel().catch(() => {});
+          const raw = payload !== undefined ? JSON.stringify(payload?.error ?? payload) : frame.data;
+          const quota = quotaWording(raw);
+          return this.#abandon(attempt, controller, pending, {
+            ok: false,
+            status: streamErrorStatus(payload, quota),
+            source: VERDICT_SOURCE.STREAM,
+            message: "upstream stream reported an error",
+            category: quota ? "quota" : "stream",
+          });
+        }
+        const output =
+          payload === undefined
+            ? false
+            : typeof waiting.format.isOutputEvent === "function"
+              ? waiting.format.isOutputEvent(event)
+              : kind === STREAM_EVENT.PROGRESS;
+        if (output) {
+          if (!sawOutput) {
+            sawOutput = true;
+            waiting.onOutput?.();
+          }
+          answered = true;
+        }
+      }
+      return undefined;
+    };
 
     while (!answered) {
       const chunk = inFlight.then(
@@ -309,6 +392,20 @@ export class GatewayDispatcher {
       }
       if (next.read.done) {
         inFlight = null;
+        let tail;
+        try {
+          tail = scanner.flush();
+        } catch (error) {
+          reader.cancel().catch(() => {});
+          return this.#abandon(attempt, controller, pending, {
+            ok: false,
+            status: NETWORK_STATUS,
+            source: VERDICT_SOURCE.STREAM,
+            message: String(error?.message ?? error),
+          });
+        }
+        const failure = inspectBlocks(tail);
+        if (failure) return failure;
         break;
       }
 
@@ -324,9 +421,9 @@ export class GatewayDispatcher {
         });
       }
 
-      let events;
+      let blocks;
       try {
-        events = scanner.push(decoder.decode(next.read.value, { stream: true }));
+        blocks = scanner.push(next.read.value);
       } catch (error) {
         reader.cancel().catch(() => {});
         return this.#abandon(attempt, controller, pending, {
@@ -336,31 +433,8 @@ export class GatewayDispatcher {
           message: String(error?.message ?? error),
         });
       }
-      for (const event of events) {
-        const kind = waiting.format.classifyEvent(event);
-        if (kind === STREAM_EVENT.ERROR) {
-          reader.cancel().catch(() => {});
-          const raw = JSON.stringify(event.data?.error ?? event.data);
-          return this.#abandon(attempt, controller, pending, {
-            ok: false,
-            status: NETWORK_STATUS,
-            source: VERDICT_SOURCE.STREAM,
-            message: "upstream stream reported an error",
-            category: quotaWording(raw) ? "quota" : "stream",
-          });
-        }
-        const output =
-          typeof waiting.format.isOutputEvent === "function"
-            ? waiting.format.isOutputEvent(event)
-            : kind === STREAM_EVENT.PROGRESS;
-        if (output) {
-          if (!sawOutput) {
-            sawOutput = true;
-            waiting.onOutput?.();
-          }
-          answered = true;
-        }
-      }
+      const failure = inspectBlocks(blocks);
+      if (failure) return failure;
       inFlight = reader.read();
     }
 

@@ -92,6 +92,30 @@ describe("remote raw response ownership", () => {
     expect(decoded.raw).not.toContain("private upstream details");
   });
 
+  test("classifies a 200 SSE credit exhaustion error as insufficient_quota without leaking body", async () => {
+    const fixture = turnFor(async () => new Response(
+      event({ error: { type: "upstream_error", message: "You have insufficient credits to make this request. Please purchase more credits to continue using the service." } }),
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    const response = await handoff()(fixture.turn);
+    expect(response.status).toBe(429);
+    const body = await response.json();
+    expect(body.error.type).toBe("insufficient_quota");
+    expect(JSON.stringify(body)).not.toContain("purchase more credits");
+  });
+
+  test("classifies a 200 non-SSE JSON quota error as insufficient_quota without leaking body", async () => {
+    const fixture = turnFor(async () => Response.json(
+      { error: { type: "billing_error", message: "You have insufficient credits to make this request. Please purchase more credits to continue using the service." } },
+      { status: 200 },
+    ));
+    const response = await handoff()(fixture.turn);
+    expect(response.status).toBe(429);
+    const body = await response.json();
+    expect(body.error.type).toBe("insufficient_quota");
+    expect(JSON.stringify(body)).not.toContain("purchase more credits");
+  });
+
   test("terminal failures retain status and a safe quota category within the error byte limit", async () => {
     let cancelled = false;
     let inspected = 0;

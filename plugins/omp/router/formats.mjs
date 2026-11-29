@@ -85,8 +85,8 @@ const chat = {
     );
   },
   errorBody: (message, type) => ({ error: { message, type } }),
-  classifyEvent({ data }) {
-    if (data?.error) return STREAM_EVENT.ERROR;
+  classifyEvent({ name, data }) {
+    if (name === "error" || data?.type === "error" || data?.error) return STREAM_EVENT.ERROR;
     const answered = (data?.choices ?? []).some(
       (choice) =>
         choice.finish_reason ||
@@ -167,7 +167,7 @@ const messages = {
   },
   classifyEvent({ name, data }) {
     const type = data?.type ?? name;
-    if (type === "error") return STREAM_EVENT.ERROR;
+    if (type === "error" || data?.error) return STREAM_EVENT.ERROR;
     return MESSAGES_PROGRESS.has(type) ? STREAM_EVENT.PROGRESS : STREAM_EVENT.PREAMBLE;
   },
 };

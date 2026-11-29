@@ -158,6 +158,128 @@ test("original lazy policy fails over using shared server state and preserves ra
   } finally { await gateway?.close(); server.stop(true); await rm(folder, { recursive: true, force: true }); }
 }, 20000);
 
+test("lazy router fails over past 200 SSE monthly-usage and insufficient-credits errors and cools both for 30 minutes", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "zproxy-sse-quota-failover-"));
+  let gateway;
+  const calls = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const body = await request.json();
+      calls.push({ path, model: body.model });
+      if (path === "/api/chat") {
+        // Native ollama-chat path: 429 monthly usage limit -> server.ts encodes it
+        // inside a 200 SSE stream after an assistant-role preamble chunk.
+        return new Response(
+          "you (fixture) have reached your monthly usage limit, upgrade for higher limits or add usage credits",
+          { status: 429, headers: { "retry-after": "1800" } },
+        );
+      }
+      if (body.model === "credits-spent") {
+        // OpenAI-compat raw-handoff path: 200 SSE error frame with credit exhaustion wording.
+        return new Response(
+          `data: ${JSON.stringify({
+            error: {
+              type: "upstream_error",
+              message:
+                "You have insufficient credits to make this request. Please purchase more credits to continue using the service.",
+            },
+          })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  try {
+    const model = id => ({
+      id, name: id, reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 1024,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    const modelsFile = join(folder, "models.yml");
+    await writeFile(modelsFile, JSON.stringify({
+      providers: {
+        "ollama-cloud": { baseUrl: `http://127.0.0.1:${server.port}`, apiKey: "ollama-secret" },
+        reseller: { api: "openai-completions", baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "reseller-secret", models: [model("credits-spent")] },
+        backup: { api: "openai-completions", baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "backup-secret", models: [model("good")] },
+      },
+    }));
+    await writeFile(join(folder, "routes.json"), JSON.stringify({
+      contextWindow: 8192,
+      maxOutputTokens: 1024,
+      peakWindows: [{ from: "00:00", to: "24:00" }],
+      routes: {
+        "lazy/deepseek": {
+          graph: {
+            type: "fallback",
+            children: [
+              { type: "model", model: "ollama-cloud/deepseek-v4.1-flash:1017" },
+              { type: "model", model: "reseller/credits-spent" },
+              { type: "model", model: "backup/good" },
+            ],
+          },
+        },
+      },
+    }));
+    const shimsConfig = join(folder, "shims.json");
+    await writeFile(shimsConfig, JSON.stringify({
+      version: 2,
+      stateDbPath: join(folder, "routing.sqlite"),
+      features: {
+        "lazy-router": { enabled: true, routesFile: "routes.json", store: "sqlite", headerTimeoutMs: 5000 },
+        "plugin-bridge": { enabled: false },
+        "kiro-credential-sync": { enabled: false },
+      },
+    }));
+    gateway = await createRemoteGateway(
+      { version: 1, authDatabase: join(folder, "auth.db"), modelsFile, shimsConfig, discovery: "offline", headerTimeoutMs: 5000 },
+      { fetch },
+    );
+    const send = async id => {
+      const response = await gateway.handle(new Request("http://private/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-zproxy-user-id": id.repeat(32),
+          "x-zproxy-user-nickname": Buffer.from("Route user").toString("base64url"),
+        },
+        body: JSON.stringify({ model: "lazy/deepseek", messages: [{ role: "user", content: "hello" }], stream: true }),
+      }));
+      expect(response.status).toBe(200);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const length = new DataView(bytes.buffer).getUint32(0);
+      const metadata = JSON.parse(new TextDecoder().decode(bytes.subarray(4, length + 4)));
+      expect(JSON.parse(metadata.recipe).id).toBe("good");
+      expect(new TextDecoder().decode(bytes.subarray(length + 4))).toBe(payload);
+    };
+
+    const before = Date.now();
+    await send("a");
+    expect(calls.map(c => c.model)).toContain("deepseek-v4.1-flash:1017");
+    expect(calls.map(c => c.model)).toContain("credits-spent");
+    expect(calls.at(-1)?.model).toBe("good");
+
+    const snapshot = JSON.parse(gateway.statusSnapshot());
+    const units = snapshot.routes.flatMap(route => (route.channels ?? []).flatMap(channel => channel.units ?? []));
+    const cooling = units.filter(unit => unit.health === "cooling");
+    expect(cooling.map(u => u.model).sort()).toEqual(["ollama-cloud/deepseek-v4.1-flash:1017", "reseller/credits-spent"]);
+    for (const unit of cooling) {
+      expect(unit.reason).toMatch(/^quota:/);
+      expect(Date.parse(unit.nextProbeAt) - before).toBeGreaterThanOrEqual(29 * 60_000);
+    }
+
+    const failedBeforeSecond = calls.filter(c => c.model !== "good").length;
+    await send("b");
+    expect(calls.filter(c => c.model !== "good").length).toBe(failedBeforeSecond);
+  } finally {
+    await gateway?.close();
+    server.stop(true);
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 20000);
+
 test("the private IPC hop carries the refusal classification and nothing else", async () => {
   // The Go child sets the classification on an official rejection, and this is
   // the only hop between it and the adapter. The allowlist must pass that one

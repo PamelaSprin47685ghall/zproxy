@@ -1,6 +1,7 @@
 // Retain OMP request shaping and auth. Transfer the successful body before its parser can read it.
 import { randomUUID } from "node:crypto";
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 
 async function* terminalEvents(message) {
   for (let index = 0; index < message.content.length; index++) {
@@ -54,17 +55,22 @@ function eventObject(block) {
   try { return JSON.parse(data); } catch { return undefined; }
 }
 
-function streamError(value) {
+function streamError(value, classifyError) {
   const payload = value?.response ?? value;
   if (!payload?.error && payload?.type !== "error") return undefined;
   const error = payload.error ?? payload;
   const type = String(error.type ?? error.status ?? error.code ?? "").toLowerCase();
   const code = Number(error.code);
+  const raw = JSON.stringify(payload);
+  const quota = classifyError?.(raw) === "quota" || quotaWording(raw) || /quota|billing/i.test(type);
   const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code
-    : /rate|quota|resource_exhausted|429/.test(type) ? 429
+    : quota || /rate|resource_exhausted|429/.test(type) ? 429
     : /permission|forbidden|403/.test(type) ? 403 : /auth|401/.test(type) ? 401 : 502;
-  return new Response(JSON.stringify({ error: { type: "upstream_error", message: "The upstream stream returned an error." } }),
-    { status, headers: { "Content-Type": "application/json" } });
+  return {
+    quota,
+    response: new Response(JSON.stringify({ error: { type: quota ? "insufficient_quota" : "upstream_error", message: "The upstream stream returned an error." } }),
+      { status, headers: { "Content-Type": "application/json", ...(quota ? { "x-should-retry": "false" } : {}) } }),
+  };
 }
 
 function publicFailure(response) {
@@ -114,12 +120,40 @@ function useful(value) {
 }
 
 // Inspect only the beginning. A provider's 200 error must remain eligible for OMP's retry policy.
-export async function admit(response, signal, timeoutMs, acceptEvent = () => false) {
+export async function admit(response, signal, timeoutMs, acceptEvent = () => false, classifyError = undefined) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const held = [];
   let bytes = 0;
   let pending = "";
+  const checkBlocks = async (blocks) => {
+    for (const block of blocks) {
+      const value = eventObject(block);
+      const found = streamError(value, classifyError);
+      if (found) {
+        await reader.cancel();
+        reader.releaseLock();
+        for (const name of ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-after"]) {
+          if (response.headers.has(name)) found.response.headers.set(name, response.headers.get(name));
+        }
+        return { error: found.response, quota: found.quota };
+      }
+      if (useful(value) || acceptEvent(value)) {
+        return { response: new Response(new ReadableStream({
+          async pull(controller) {
+            if (held.length) controller.enqueue(held.shift());
+            else {
+              const item = await reader.read();
+              if (item.done) { reader.releaseLock(); controller.close(); }
+              else controller.enqueue(item.value);
+            }
+          },
+          async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
+        }), { status: response.status, headers: response.headers }) };
+      }
+    }
+    return undefined;
+  };
   try {
     while (true) {
       const next = await timeoutRead(reader, timeoutMs, signal);
@@ -129,32 +163,14 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
       bytes += next.value.byteLength;
       const blocks = pending.split(/\r?\n\r?\n/);
       pending = blocks.pop();
-      for (const block of blocks) {
-        const value = eventObject(block);
-        const error = streamError(value);
-        if (error) {
-          await reader.cancel();
-          reader.releaseLock();
-          for (const name of ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-after"]) {
-            if (response.headers.has(name)) error.headers.set(name, response.headers.get(name));
-          }
-          return { error };
-        }
-        if (useful(value) || acceptEvent(value)) {
-          return { response: new Response(new ReadableStream({
-            async pull(controller) {
-              if (held.length) controller.enqueue(held.shift());
-              else {
-                const item = await reader.read();
-                if (item.done) { reader.releaseLock(); controller.close(); }
-                else controller.enqueue(item.value);
-              }
-            },
-            async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
-          }), { status: response.status, headers: response.headers }) };
-        }
-      }
+      const decided = await checkBlocks(blocks);
+      if (decided) return decided;
       if (bytes >= MAX_EVENT_BYTES) throw new Error("The upstream sent no usable event within the admission limit.");
+    }
+    pending += decoder.decode();
+    if (pending.trim()) {
+      const decided = await checkBlocks([pending]);
+      if (decided) return decided;
     }
     reader.releaseLock();
     return { error: new Response(JSON.stringify({ error: { message: "The upstream stream ended before a result." } }),
@@ -299,13 +315,46 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       if (!inference) return response;
       if (!response.ok) {
         const rejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
-        lastFailure = { ...publicFailure(response), type: observer.classifyError?.(rejected.text) === "quota" ? "insufficient_quota" : "upstream_error" };
-        return rejected.response;
+        const quota = observer.classifyError
+          ? observer.classifyError(rejected.text) === "quota"
+          : quotaWording(rejected.text);
+        lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error" };
+        if (!quota) return rejected.response;
+        const headers = new Headers(rejected.response.headers);
+        headers.set("x-should-retry", "false");
+        return new Response(rejected.text, { status: rejected.response.status, statusText: rejected.response.statusText, headers });
       }
-      if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) return response;
+      if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+        if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
+          const text = await errorSnippet(response, MAX_EVENT_BYTES);
+          let parsed;
+          try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
+          if (parsed?.error) {
+            const raw = typeof parsed.error === "string"
+              ? parsed.error
+              : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
+            if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
+              await response.body?.cancel().catch(() => {});
+              const quotaError = Response.json(
+                { error: { type: "insufficient_quota", message: "The upstream response returned a quota error." } },
+                { status: 429, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
+              );
+              lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota" };
+              return quotaError;
+            }
+          }
+        }
+        return response;
+      }
       const hint = wireInfo(response);
-      const admitted = await admit(response, controller.signal, headerTimeoutMs);
-      if (admitted.error) { lastFailure = publicFailure(admitted.error); return admitted.error; }
+      const admitted = await admit(response, controller.signal, headerTimeoutMs, undefined, observer.classifyError);
+      if (admitted.error) {
+        lastFailure = {
+          ...publicFailure(admitted.error),
+          type: admitted.quota ? "insufficient_quota" : "upstream_error",
+        };
+        return admitted.error;
+      }
       if (transferred) { await admitted.response.body.cancel(); throw new Error("A raw turn cannot transfer a second response."); }
       const wireApi = hint?.api ?? (/\/responses$/.test(url.pathname) ? "openai-responses"
         : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined);

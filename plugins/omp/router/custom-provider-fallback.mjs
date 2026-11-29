@@ -9,7 +9,7 @@ import * as hostBridge from "../shim/host-bridge.mjs";
 import { readJson } from "../shim/inbound.mjs";
 import { adminTokenMatches } from "./admin-token.mjs";
 import { chatAsMessages, messagesAsChat, messagesSseAsChat } from "./anthropic-codec.mjs";
-import { Attempt, currentAttempt } from "./attempt.mjs";
+import { Attempt, currentAttempt, errorSnippet, quotaWording } from "./attempt.mjs";
 import { splitModelRef } from "./catalog.mjs";
 import { FORMATS } from "./formats.mjs";
 import {
@@ -34,7 +34,23 @@ const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
  * never leaves this function: it can carry billing text, a provider URL, or an
  * account identifier. The real status goes to the internal log only.
  */
-function upstreamFailure(status) {
+function upstreamFailure(status, quota = false) {
+  // An exhausted account keeps its real status: 402 and 429 are quota signals
+  // the router reads directly, so the candidate is benched instead of retried.
+  // The body still never carries provider text; a fixed quota phrase is enough
+  // for the wording check and leaks nothing about the account or the provider.
+  if (quota) {
+    const status402or429 = status === 402 || status === 429 ? status : 429;
+    return Response.json(
+      {
+        error: {
+          type: "insufficient_quota",
+          message: "upstream quota exhausted",
+        },
+      },
+      { status: status402or429, headers: { "cache-control": "no-store" } },
+    );
+  }
   const unavailable = status === 401 || status === 402 || status === 403 || status === 429 || status === 503;
   return Response.json(
     {
@@ -222,8 +238,9 @@ export function withCustomProviderFallback(
       );
     }
     if (!upstream.ok) {
+      const quota = quotaWording(await errorSnippet(upstream));
       upstream.body?.cancel().catch(() => {});
-      return upstreamFailure(upstream.status);
+      return upstreamFailure(upstream.status, quota);
     }
     if (anthropic) {
       if (passthrough) return rewriteResponseModel(FORMATS["/v1/messages"], upstream, body.model);

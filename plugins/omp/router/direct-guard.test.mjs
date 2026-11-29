@@ -66,3 +66,45 @@ test("a thrown 402 keeps the provider status", () => {
   const response = sanitizeDirectError(Object.assign(new Error("HTTP 402: payment required"), { status: 402 }));
   expect(response).toBeUndefined();
 });
+
+const QUOTA_TEXT =
+  "You have insufficient credits to make this request. Please purchase more credits to continue using the service.";
+
+test("a 200 JSON quota error body becomes a 503", async () => {
+  const response = await sanitizeDirectResponse(
+    jsonResponse(200, { error: { type: "insufficient_quota", message: QUOTA_TEXT } }),
+  );
+  expect(response.status).toBe(503);
+  const text = await response.text();
+  expect(text).not.toContain("purchase more credits");
+  expect(text).not.toContain(QUOTA_TEXT);
+});
+
+test("a normal 200 chat.completion JSON passes through untouched", async () => {
+  const completion = {
+    id: "chatcmpl-1",
+    object: "chat.completion",
+    choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+  };
+  const response = await sanitizeDirectResponse(jsonResponse(200, completion));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(completion);
+});
+
+test("a 200 JSON error without quota wording passes through untouched", async () => {
+  const original = { error: { type: "invalid_api_key", message: "the api key is invalid" } };
+  const response = await sanitizeDirectResponse(jsonResponse(200, original));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(original);
+});
+
+test("a streaming 200 with monthly usage limit wording becomes a 503", async () => {
+  const response = await sanitizeDirectResponse(
+    new Response(
+      'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: {"error":{"type":"upstream_error","message":"HTTP 429 from https://ollama.com/api/chat\\nyou have reached your monthly usage limit"}}\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  );
+  expect(response.status).toBe(503);
+  expect(await response.text()).not.toContain("monthly usage limit");
+});
