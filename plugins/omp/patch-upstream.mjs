@@ -23,8 +23,8 @@ const patches = [
   {
     "path": "packages/ai/src/auth-gateway/server.ts",
     "marker": "bootOpts.rawResponseHandoff",
-    "anchor": "\tif (!parsed.stream) {\n\t\ttry {\n\t\t\tif (controller.signal.aborted) return clientClosedResponse(route);",
-    "position": "before",
+    "anchor": "\t\troute.label,\n\t\tpeer,\n\t\tresolved => lease.updateAccount(resolveGatewayAccount(resolved)),\n\t);\n",
+    "position": "after",
     "insert": "\t// zproxy owns only the successful raw body. OMP still shapes requests and resolves credentials.\n\tif (bootOpts.rawResponseHandoff) {\n\t\tconst clientHold = bootOpts.client?.retain();\n\t\tlet released = false;\n\t\tconst settle = (): void => {\n\t\t\tif (released) return;\n\t\t\treleased = true;\n\t\t\tlease.release();\n\t\t\tclientHold?.();\n\t\t};\n\t\ttry {\n\t\t\tconst raw = await bootOpts.rawResponseHandoff({\n\t\t\t\trequest: req, model, parsed, options: streamOpts, controller,\n\t\t\t\tstream: () => streamSimple(model, parsed.context, streamOpts),\n\t\t\t\tsettle,\n\t\t\t\tobserveUsage: usage => recordGatewayUsage(bootOpts.storage, model, client, usage),\n\t\t\t});\n\t\t\tif (raw !== undefined) return raw;\n\t\t\t// A transport with no fetch seam keeps the complete official gateway path.\n\t\t\tclientHold?.();\n\t\t} catch (error) {\n\t\t\tsettle();\n\t\t\tthrow error;\n\t\t}\n\t}\n\n"
   }
 ];

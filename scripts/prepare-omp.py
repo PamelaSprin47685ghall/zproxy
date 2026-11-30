@@ -74,6 +74,19 @@ def main():
     source = source_snapshot(config["upstream"], cache, arguments.source, "omp",
                              tuple(["LICENSE", "package.json", *["packages/" + name for name in config["upstream"]["packages"]]]))
     # The lockfile is a build artifact: it follows the newest catalog and is never committed.
+    # Merge any new catalog entries introduced by the upstream OMP workspace root.
+    upstream_pkg = json.loads((source / "package.json").read_text())
+    upstream_catalog = (upstream_pkg.get("workspaces") or {}).get("catalog") or {}
+    plugin_pkg_path = PLUGIN / "package.json"
+    plugin_pkg = json.loads(plugin_pkg_path.read_text())
+    plugin_catalog = plugin_pkg["workspaces"]["catalog"]
+    changed_catalog = False
+    for k, v in upstream_catalog.items():
+        if k not in plugin_catalog and not k.startswith("@oh-my-pi/"):
+            plugin_catalog[k] = v
+            changed_catalog = True
+    if changed_catalog:
+        plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n")
     (PLUGIN / "bun.lock").unlink(missing_ok=True)
     run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN)
     link_native()
