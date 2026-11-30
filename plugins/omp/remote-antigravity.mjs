@@ -3,10 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
 import { recordGatewayUsage } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
-import { parseGeminiCliCredentials } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
+import { parseAntigravityIdentity, getAntigravityModelWireProfile } from "./ag-compat.mjs";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { clampThinkingLevelForModel, defaultSupportedEffort, mapEffortToGoogleThinkingLevel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getAntigravityModelWireProfile } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { mapRequestToolIds, serializeRecipe } from "./contract.mjs";
 import { admit, framed, usageTap } from "./remote-handoff.mjs";
 import { continueGoogle } from "./remote-google.mjs";
@@ -41,7 +40,18 @@ export function antigravityModel(model, request, identity) {
   if (effort === undefined && model.reasoning && model.thinking?.requiresEffort && !model.thinking.suppressWhenOff) {
     effort = defaultSupportedEffort(model);
   }
-  const id = name(resolveWireModelId(model, effort), 256, "model id");
+  let wireId = resolveWireModelId(model, effort);
+  // OMP 19.3.0 dropped thinking.effortRouting/requestModelId from the
+  // antigravity-cli catalog, so resolution falls back to the logical id. The
+  // official wire still names the tiered id (base-effort); rebuild it here,
+  // only when the id is the bare logical one (no tier word, no routing).
+  if (wireId === model.id && model.provider === "antigravity-cli"
+      && effort !== undefined && ["low", "medium", "high", "xhigh"].includes(effort)
+      && !/-(low|medium|high|xhigh|tiered|capped)(-[a-z0-9]+)?$/.test(wireId)
+      && (model.thinking?.efforts ?? []).includes(effort)) {
+    wireId = `${model.id}-${effort}`;
+  }
+  const id = name(wireId, 256, "model id");
   const accountKey = oauthAccountKey(identity);
   const access = accountKey === undefined ? undefined : model.accountAccess?.[accountKey];
   if (model.accountAccess && !access) throw reject(403, "The selected account does not have this Antigravity model.");
@@ -160,7 +170,12 @@ function sameAccount(first, next) {
   if (typeof first === "object" && first.credentialId !== undefined
       && typeof next === "object" && next.credentialId !== first.credentialId) return false;
   const key = value => typeof value === "string" ? value : value.apiKey;
-  return oauthAccountKey(parseGeminiCliCredentials(key(first))) === oauthAccountKey(parseGeminiCliCredentials(key(next)));
+  // Legacy envelopes parse directly; bare OAuth tokens compare by value.
+  try {
+    return oauthAccountKey(parseAntigravityIdentity(key(first), undefined)) === oauthAccountKey(parseAntigravityIdentity(key(next), undefined));
+  } catch {
+    return key(first) === key(next);
+  }
 }
 
 /**
@@ -192,7 +207,10 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
   return async (request, scope) => {
     const body = await request.clone().json();
     const model = resolveModel(body.model);
-    if (model?.provider !== PROVIDER) return undefined;
+    // OMP 19.3.0 renamed the catalog provider to antigravity-cli; stored
+    // credentials still live under google-antigravity. Accept both ids here;
+    // credential lookups below keep using PROVIDER.
+    if (model?.provider !== PROVIDER && model?.provider !== "antigravity-cli") return undefined;
     const controller = new AbortController();
     const abort = () => controller.abort(request.signal.reason);
     if (request.signal.aborted) abort();
@@ -244,7 +262,12 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
       if (scope.antigravityContext !== undefined) outgoing._zproxy_ag = scope.antigravityContext;
       const result = await withAuth(resolver, async apiKey => {
         failure = undefined;
-        const identity = parseGeminiCliCredentials(apiKey);
+        // OMP 19.3.0 stopped wrapping the access token; the stored row keeps
+        // projectId and email, so identity falls back to it (see ag-compat).
+        const rowCredential = selected.credentialId !== undefined
+          ? storage.credentials?.list?.(PROVIDER).find(item => item.id === selected.credentialId)?.credential
+          : undefined;
+        const identity = parseAntigravityIdentity(apiKey, rowCredential);
         if (identity.expiresAt !== undefined && identity.expiresAt <= Date.now()) throw reject(401, "The Antigravity access token expired.");
         const { catalog, family } = antigravityModel(model, outgoing, identity);
         const project = typeof identity.projectId === "string" ? identity.projectId : "";

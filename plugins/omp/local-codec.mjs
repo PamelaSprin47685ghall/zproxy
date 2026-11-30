@@ -7,12 +7,67 @@ const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_VISIBLE_BYTES = 16 * 1024 * 1024;
 const PARSER_VALUE = "zproxy-local-response-parser";
+function unwrapGoogleCliSse(stream) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  const transformFrame = block => {
+    const lines = block.split(/\r?\n/);
+    const dataLines = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart());
+    if (!dataLines.length) return block;
+    const raw = dataLines.join("\n");
+    if (raw === "[DONE]") return block;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && "response" in parsed) {
+        return "data: " + JSON.stringify(parsed.response);
+      }
+    } catch {}
+    return block;
+  };
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      pending += decoder.decode(chunk, { stream: true });
+      const blocks = pending.split(/\r?\n\r?\n/);
+      pending = blocks.pop() ?? "";
+      for (const b of blocks) {
+        if (b.trim()) controller.enqueue(utf8.encode(transformFrame(b) + "\n\n"));
+      }
+    },
+    flush(controller) {
+      pending += decoder.decode();
+      if (pending.trim()) controller.enqueue(utf8.encode(transformFrame(pending) + "\n\n"));
+    },
+  }));
+}
+
+function wrapGoogleCliStream(streamGoogle) {
+  return (model, context, options) => {
+    const cliFetch = async (input, init) => {
+      const resp = await options.fetch(input, init);
+      if (!resp.body) return resp;
+      return new Response(unwrapGoogleCliSse(resp.body), {
+        status: resp.status, statusText: resp.statusText, headers: resp.headers,
+      });
+    };
+    return streamGoogle({ ...model, api: "google-generative-ai" }, context, { ...options, fetch: cliFetch });
+  };
+}
+
 const PROVIDERS = Object.freeze({
   "openai-completions": () => import("@oh-my-pi/pi-ai/providers/openai-completions").then(module => module.streamOpenAICompletions),
   "openai-responses": () => import("@oh-my-pi/pi-ai/providers/openai-responses").then(module => module.streamOpenAIResponses),
   "anthropic-messages": () => import("@oh-my-pi/pi-ai/providers/anthropic").then(module => module.streamAnthropic),
   "google-generative-ai": () => import("@oh-my-pi/pi-ai/providers/google").then(module => module.streamGoogle),
-  "google-gemini-cli": () => import("@oh-my-pi/pi-ai/providers/google-gemini-cli").then(module => module.streamGoogleGeminiCli),
+  // OMP 19.3.0 removed google-gemini-cli; fall back to streamGoogle and unwrap { response } SSE frames.
+  "google-gemini-cli": async () => {
+    try {
+      const m = await import("@oh-my-pi/pi-ai/providers/google-gemini-cli");
+      return m.streamGoogleGeminiCli;
+    } catch {
+      const m = await import("@oh-my-pi/pi-ai/providers/google");
+      return wrapGoogleCliStream(m.streamGoogle);
+    }
+  },
 });
 
 export function streamBytes(bytes) {

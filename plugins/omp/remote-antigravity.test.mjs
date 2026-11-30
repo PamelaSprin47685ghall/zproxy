@@ -474,7 +474,7 @@ test("the original lazy routing policy keeps AG unlimited even with old provider
     await writeFile(modelsFile, JSON.stringify({ providers: { [PROVIDER]: {
       // The official hop presents one device per account, so the credential
       // carries the mailbox that device profile is derived from.
-      api: "google-gemini-cli", baseUrl: "http://ag-fixture.invalid",
+      api: "google-generative-ai", baseUrl: "http://ag-fixture.invalid",
       apiKey: JSON.stringify({ token: "fixture-only", projectId: "fixture-project", email: "fixture@fixture.invalid" }),
       models: [{ id: selectedId, reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 2048, cost: model.cost }],
     } } }));
@@ -534,7 +534,7 @@ test("a direct AG model changes accounts after a pre-output rejection", async ()
     storage.close();
     const id = "gemini-3.8-flash";
     const modelsFile = join(directory, "models.yml");
-    await writeFile(modelsFile, JSON.stringify({ providers: { [PROVIDER]: { api: "google-gemini-cli", auth: "oauth", baseUrl: "http://ag-fixture.invalid", models: [{ id, reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 2048, cost: model.cost }] } } }));
+    await writeFile(modelsFile, JSON.stringify({ providers: { [PROVIDER]: { api: "google-generative-ai", auth: "oauth", baseUrl: "http://ag-fixture.invalid", models: [{ id, reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 2048, cost: model.cost }] } } }));
     await writeFile(join(directory, "routes.json"), JSON.stringify({ contextWindow: 8192, maxOutputTokens: 2048, peakWindows: [{ from: "00:00", to: "24:00" }], routes: {} }));
     const shimsConfig = join(directory, "shims.json");
     await writeFile(shimsConfig, JSON.stringify({ version: 2, stateDbPath: join(directory, "routing.db"), features: { "lazy-router": { enabled: true, routesFile: "routes.json", store: "memory", headerTimeoutMs: 3000 }, "plugin-bridge": { enabled: false }, "kiro-credential-sync": { enabled: false } } }));

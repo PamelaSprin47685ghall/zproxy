@@ -379,7 +379,7 @@ test("a direct Antigravity model without a schedulable account is never taken ov
     const modelsFile = join(folder, "models.yml");
     // The catalog publishes the model, but auth.db holds no Antigravity credential.
     await writeFile(modelsFile, JSON.stringify({ providers: { "google-antigravity": {
-      api: "google-gemini-cli", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
+      api: "google-generative-ai", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
       models: [{ id: "gemini-fixture", name: "Fixture", reasoning: false, input: ["text"],
         contextWindow: 8192, maxTokens: 1024,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
@@ -517,7 +517,7 @@ async function agGateway(folder, send) {
   const id = "gemini-3.8-flash";
   const modelsFile = join(folder, "models.yml");
   await writeFile(modelsFile, JSON.stringify({ providers: { "google-antigravity": {
-    api: "google-gemini-cli", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
+    api: "google-generative-ai", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
     models: [{ id, reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 2048,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   } } }));

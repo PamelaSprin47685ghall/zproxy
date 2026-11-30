@@ -21,6 +21,7 @@ async function* terminalEvents(message) {
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 const RAW_PATHS = /(?:\/chat\/completions|\/responses|\/messages|:streamGenerateContent|:rawPredict)$/;
 const MAX_EVENT_BYTES = 65536;
+const MAX_ADMISSION_BYTES = 8 * 1024 * 1024;
 
 function stopError() {
   return new DOMException("The raw response is closed.", "AbortError");
@@ -159,13 +160,13 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
       const next = await timeoutRead(reader, timeoutMs, signal);
       if (next.done) break;
       held.push(next.value);
-      pending += decoder.decode(next.value.subarray(0, MAX_EVENT_BYTES - bytes), { stream: true });
+      pending += decoder.decode(next.value.subarray(0, MAX_ADMISSION_BYTES - bytes), { stream: true });
       bytes += next.value.byteLength;
       const blocks = pending.split(/\r?\n\r?\n/);
       pending = blocks.pop();
       const decided = await checkBlocks(blocks);
       if (decided) return decided;
-      if (bytes >= MAX_EVENT_BYTES) throw new Error("The upstream sent no usable event within the admission limit.");
+      if (bytes >= MAX_ADMISSION_BYTES) throw new Error("The upstream sent no usable event within the admission limit.");
     }
     pending += decoder.decode();
     if (pending.trim()) {

@@ -74,7 +74,8 @@
       "ts-morph": "^28.0.0",
       "typescript": "^7.0.2",
       "vite": "^8.1.4",
-      "vite-plugin-solid": "^2.11.12"
+      "vite-plugin-solid": "^2.11.12",
+      "@opentelemetry/sdk-trace": "3.1.1"
     }
   },
   "dependencies": {
@@ -82,6 +83,8 @@
     "@oh-my-pi/pi-natives-linux-x64": "*"
   },
   "files": [
+    "ag-oauth.mjs",
+    "ag-compat.mjs",
     "ag-worker.mjs",
     "contract.mjs",
     "ipc-response.mjs",

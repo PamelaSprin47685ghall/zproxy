@@ -267,3 +267,18 @@ test("terminal fallback preserves reasoning and tool calls for both response mod
   expect(frames.some(frame => frame.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments === '{\"city\":\"Paris\"}')).toBe(true);
   expect(frames.some(frame => frame.choices?.[0]?.finish_reason === "tool_calls")).toBe(true);
 });
+test("admits /v1/responses streams whose initial metadata events exceed 64 KiB", async () => {
+  const created = event({ type: "response.created", response: { id: "resp_big", instructions: "x".repeat(45000) } });
+  const inProgress = event({ type: "response.in_progress", response: { id: "resp_big", instructions: "x".repeat(45000) } });
+  const delta = event({ type: "response.output_text.delta", delta: "OK" });
+  const completed = event({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 1 } } });
+  const fixture = turnFor(
+    async () => new Response(created + inProgress + delta + completed, { headers: { "content-type": "text/event-stream" } }),
+    { ...model, api: "openai-responses", id: "muse-ember-1.0", provider: "muse-code" },
+  );
+  const response = await handoff()(fixture.turn);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("x-zproxy-decode")).toBe("1");
+  const decoded = unpack(new Uint8Array(await response.arrayBuffer()));
+  expect(decoded.raw).toContain("OK");
+});

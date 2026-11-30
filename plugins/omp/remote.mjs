@@ -358,6 +358,8 @@ async function main() {
   const text = await readFile(configPath, "utf8");
   if (utf8.encode(text).length > 1048576) throw new Error("The OMP server configuration exceeds its limit.");
   const config = validateConfig(JSON.parse(text), dirname(configPath));
+  const { registerGoogleAntigravityOAuth } = await import("./ag-oauth.mjs");
+  await registerGoogleAntigravityOAuth();
   const app = await createRemoteGateway(config, { onWorkerExit: () => process.exit(1) });
   let stopping = false;
   let server;

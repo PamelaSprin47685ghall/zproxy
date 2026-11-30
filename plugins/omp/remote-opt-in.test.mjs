@@ -42,7 +42,7 @@ test("enabled gateways share opt-in while disabled gateways and shutdown preserv
       return gateway;
     };
     const disabled = await create("disabled", false);
-    expect(providerPauseReason(PROVIDER)).toBeDefined();
+    expect(getUnpausedProviders().has(PROVIDER)).toBe(false);
     await disabled.close();
     expect([...getUnpausedProviders()]).toEqual(["fixture-existing"]);
     const first = await create("first", true);

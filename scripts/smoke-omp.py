@@ -561,7 +561,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
         if antigravity:
             models.write_text(json.dumps({"providers": {"google-antigravity": {
                 "baseUrl": OFFICIAL_BASE,
-                "api": "google-gemini-cli",
+                "api": "google-generative-ai",
                 "apiKey": json.dumps({"token": provider_key, "projectId": "smoke-project",
                                       "email": "fixture@fixture.invalid",
                                       "expiresAt": int(time.time() * 1000) + 3600000}),
