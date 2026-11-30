@@ -74,6 +74,20 @@ function streamError(value, classifyError) {
   };
 }
 
+function stripOverflowOutputCap(bodyText, errorText) {
+  if (typeof bodyText !== "string" || !errorText) return undefined;
+  if (!/context_length_exceeded|exceeds the model's context window/i.test(errorText)) return undefined;
+  if (!/max_output_tokens|max_completion_tokens|max_tokens/i.test(errorText)) return undefined;
+  let payload;
+  try { payload = JSON.parse(bodyText); } catch { return undefined; }
+  if (!payload || typeof payload !== "object") return undefined;
+  let changed = false;
+  for (const key of ["max_output_tokens", "max_completion_tokens", "max_tokens"]) {
+    if (key in payload) { delete payload[key]; changed = true; }
+  }
+  return changed ? JSON.stringify(payload) : undefined;
+}
+
 function publicFailure(response) {
   const headers = new Headers({ "content-type": "application/json" });
   const retryAfter = response.headers.get("retry-after");
@@ -305,6 +319,12 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     // The ordinary watchdog cannot see progress while fetch deliberately awaits raw body ownership.
     turn.options.streamFirstEventTimeoutMs = 0;
     turn.options.streamIdleTimeoutMs = 0;
+    if (turn.model?.provider === "muse-code" || turn.model?.provider === "meta") {
+      if (typeof turn.options.maxTokens === "number") {
+        if (turn.options.maxTokens < 16) turn.options.maxTokens = 16;
+        else if (turn.options.maxTokens >= 1024) delete turn.options.maxTokens;
+      }
+    }
     turn.options.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
@@ -312,8 +332,25 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       if (inference) { attempts++; observer.onContact?.(url); }
       const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       headers.set("Accept-Encoding", "identity");
-      const response = await base(input, { ...init, headers });
+      let response = await base(input, { ...init, headers });
       if (!inference) return response;
+      if (!response.ok && response.status === 400) {
+        const firstRejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
+        const stripped = stripOverflowOutputCap(init?.body, firstRejected.text);
+        if (stripped !== undefined) {
+          init = { ...init, body: stripped };
+          response = await base(input, { ...init, headers });
+        } else {
+          const quota = observer.classifyError
+            ? observer.classifyError(firstRejected.text) === "quota"
+            : quotaWording(firstRejected.text);
+          lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error" };
+          if (!quota) return firstRejected.response;
+          const retryHeaders = new Headers(firstRejected.response.headers);
+          retryHeaders.set("x-should-retry", "false");
+          return new Response(firstRejected.text, { status: firstRejected.response.status, statusText: firstRejected.response.statusText, headers: retryHeaders });
+        }
+      }
       if (!response.ok) {
         const rejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
         const quota = observer.classifyError

@@ -282,3 +282,81 @@ test("admits /v1/responses streams whose initial metadata events exceed 64 KiB",
   const decoded = unpack(new Uint8Array(await response.arrayBuffer()));
   expect(decoded.raw).toContain("OK");
 });
+
+test("omits fitted muse-code maxTokens >= 1024 and clamps < 16 before sending", async () => {
+  const museModel = { ...model, api: "openai-responses", id: "muse-ember-1.0", provider: "muse-code" };
+  const fitted = turnFor(
+    async () => new Response(
+      event({ type: "response.output_text.delta", delta: "OK" }) +
+      event({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 1 } } }),
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+    museModel,
+  );
+  fitted.turn.options.maxTokens = 319477;
+  const res1 = await handoff()(fitted.turn);
+  expect(res1.status).toBe(200);
+  expect(fitted.turn.options.maxTokens).toBeUndefined();
+
+  const tiny = turnFor(
+    async () => new Response(
+      event({ type: "response.output_text.delta", delta: "OK" }) +
+      event({ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 1 } } }),
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+    museModel,
+  );
+  tiny.turn.options.maxTokens = 10;
+  const res2 = await handoff()(tiny.turn);
+  expect(res2.status).toBe(200);
+  expect(tiny.turn.options.maxTokens).toBe(16);
+});
+
+test("retries a 400 max_output_tokens context_length_exceeded by stripping the output cap", async () => {
+  const bodies = [];
+  let calls = 0;
+  const controller = new AbortController();
+  const options = {
+    signal: controller.signal,
+    fetch: async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      if (++calls === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "The input (729115 tokens) plus the requested output (319477 tokens) exceeds the model's context window of 1048576 tokens.",
+              type: "invalid_request_error",
+              param: "max_output_tokens",
+              code: "context_length_exceeded",
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(result + done, { headers: { "content-type": "text/event-stream" } });
+    },
+  };
+  const turn = {
+    model, controller, options, parsed: { modelId: "public-alias", stream: true },
+    settle() {}, observeUsage() {},
+    stream() {
+      const promise = (async () => {
+        try {
+          await options.fetch("http://127.0.0.1/v1/chat/completions", {
+            method: "POST",
+            headers: { Authorization: "Bearer server-account-secret" },
+            body: JSON.stringify({ model: "demo", max_output_tokens: 319477 }),
+            signal: controller.signal,
+          });
+          return { stopReason: "error" };
+        } catch { return { stopReason: "aborted" }; }
+      })();
+      return { result: () => promise };
+    },
+  };
+  const response = await handoff()(turn);
+  expect(response.status).toBe(200);
+  expect(calls).toBe(2);
+  expect(bodies[0].max_output_tokens).toBe(319477);
+  expect(bodies[1].max_output_tokens).toBeUndefined();
+});
