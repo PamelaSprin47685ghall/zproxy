@@ -31,7 +31,7 @@ AG 适配属于可选 OMP 重插件。`remote.json` 的 `antigravity2api: true` 
 
 只有远端 AG worker 从 [上游规则源](https://api.github.com/repos/Mag1cFall/Antigravity2API/contents/rules/rejected.txt?ref=main)同步 `rejected.txt`。启动后立即检查，此后每小时检查；GET 不带账号凭据或请求内容。更新经官方解析器校验，最大 1 MiB，不接受降版；成功后原子写入远端 `antigravity/rejected.txt` 并交给官方组合器。失败时沿用最后一份有效规则，首次离线则用内置规则。本地解码 worker 不联网同步。
 
-AG 模型的公开选择、可用档位和 wire profile 来自选中账户的 OMP 目录；远端 Go 客户端还读取该账户的官方目录并校验选中的模型。不会用另一个账户的 profile；路由仍由 OMP 负责。设备资料保存在远端私有 `ag-devices.json`，官方客户端会话状态保存在同目录的 `antigravity` 子目录。工具定义、历史、参数、工具名称修复、stop、JSON/schema 输出、usage 和 finish reason 复用固定上游规则。`reasoning_effort: "none"` 对必须思考的模型隐藏思考输出；只有 OMP 目录明确允许关闭的模型才设置零思考预算和关闭输出思考。
+AG 模型的公开选择、可用档位和 wire profile 来自选中账户的 OMP 目录；远端 Go 客户端还读取该账户的官方目录并校验选中的模型。不会用另一个账户的 profile；路由仍由 OMP 负责。设备资料保存在远端私有 `ag-devices.json`，官方客户端会话状态保存在同目录的 `antigravity` 子目录。工具定义、历史、参数、工具名称修复、stop、JSON/schema 输出、usage 和 finish reason 复用固定上游规则；但上游对模型工具调用参数的约定校验（缺必填参数、strict schema、tool_choice 与并行限制）在本适配层关闭，调用原样交给客户端判断，不转成 502。`reasoning_effort: "none"` 对必须思考的模型隐藏思考输出；只有 OMP 目录明确允许关闭的模型才设置零思考预算和关闭输出思考。
 
 上游把 `systemInstruction` 当 user 角色读取。客户端身份句放在这里时，上游会以不带 `reason` 的 429 拒绝整个请求；本机官方实例的 `requests.db` 记录了它在同一份请求上收到同样的 429。因此适配层不再把调用方 system 拼进官方系统提示：`system` 是官方 full 档模板的原样渲染（与官方客户端一致），调用方 system 移到历史最前的一个 user 轮，并包在 `<additional-system-prompt>` 中。官方组合器其余部分仍逐字复用固定上游实现，`dropBilling` 与 user 轮的 `userRejected` 过滤照旧生效。
 

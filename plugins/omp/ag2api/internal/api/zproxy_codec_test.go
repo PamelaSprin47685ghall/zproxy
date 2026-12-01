@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,59 @@ func zproxyDecodeFixture(t *testing.T, raw, response, family, path string, order
 	request := httptest.NewRequest("POST", "http://private/decode", nil)
 	ZProxyDecode(writer, request, path, []byte(raw), zproxyTestModel(family), io.NopCloser(strings.NewReader(response)), order, cache)
 	return writer
+}
+
+// zproxyToolCalls reads the ids, names and raw argument JSON a client received.
+func zproxyToolCalls(t *testing.T, stream bool, text string) map[string][2]string {
+	t.Helper()
+	calls := map[string][2]string{}
+	record := func(body map[string]any) {
+		choices, _ := body["choices"].([]any)
+		for _, choice := range choices {
+			choice, _ := choice.(map[string]any)
+			message, _ := choice["delta"].(map[string]any)
+			if message == nil {
+				message, _ = choice["message"].(map[string]any)
+			}
+			list, _ := message["tool_calls"].([]any)
+			for _, item := range list {
+				item, _ := item.(map[string]any)
+				function, _ := item["function"].(map[string]any)
+				id, _ := item["id"].(string)
+				name, _ := function["name"].(string)
+				args, _ := function["arguments"].(string)
+				calls[id] = [2]string{name, args}
+			}
+		}
+	}
+	if !stream {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(text), &body); err != nil {
+			t.Fatalf("the unary response is not JSON: %v %s", err, text)
+		}
+		record(body)
+		return calls
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatalf("the stream frame is not JSON: %v %s", err, line)
+		}
+		record(chunk)
+	}
+	return calls
+}
+
+func zproxyArguments(t *testing.T, raw string) any {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		t.Fatalf("the forwarded arguments are not JSON: %v %s", err, raw)
+	}
+	return value
 }
 
 func TestZProxyPrepareUsesThePinnedToolAndSchemaRules(t *testing.T) {
@@ -90,17 +144,87 @@ func TestZProxyStopAndStrictJSONUseTheRealOutputProcessor(t *testing.T) {
 	}
 }
 
-func TestZProxyStrictToolArgumentsAndOutputLimitRemainEnforced(t *testing.T) {
+func TestZProxyStrictToolArgumentsAndOutputLimitRules(t *testing.T) {
 	request := `{"model":"friendly","stream":true,"messages":[{"role":"user","content":"tool"}],"tools":[{"type":"function","function":{"name":"lookup","strict":true,"parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}}]}`
 	result := zproxyDecodeFixture(t, request, zproxyFrame(`[{"functionCall":{"id":"one","name":"lookup","args":{"key":42}}}]`)+zproxyEnd(), "google", "/v1/chat/completions", false, nil)
-	if result.Code != 502 || !strings.Contains(result.Body.String(), `"error"`) {
-		t.Fatal(result.Body.String())
+	text := result.Body.String()
+	if result.Code != 200 || strings.Contains(text, "upstream_error") {
+		t.Fatal(text)
+	}
+	if args := zproxyArguments(t, zproxyToolCalls(t, true, text)["one"][1]); !reflect.DeepEqual(args, map[string]any{"key": float64(42)}) {
+		t.Fatalf("strict arguments changed: %v %s", args, text)
 	}
 	limited := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"over limit\"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}}\n\n" + zproxyEnd()
 	result = zproxyDecodeFixture(t, `{"model":"friendly","stream":true,"messages":[{"role":"user","content":"limit"}],"max_tokens":2}`,
 		limited, "google", "/v1/chat/completions", false, nil)
 	if strings.Contains(result.Body.String(), "over limit") || !strings.Contains(result.Body.String(), `"finish_reason":"length"`) {
 		t.Fatal(result.Body.String())
+	}
+}
+
+// A client that declared required tool arguments still owns the decision: a model
+// call that omits them must reach the client unchanged instead of becoming a 502.
+func TestZProxyToolCallsMissingRequiredArgumentsPassThrough(t *testing.T) {
+	const tools = `"tools":[{"type":"function","function":{"name":"kanban_finish","parameters":{"type":"object","properties":{"i":{"type":"string"},"status":{"type":"string"}},"required":["i"]}}}]`
+	for _, test := range []struct {
+		name   string
+		stream bool
+		args   string
+	}{
+		{name: "empty", stream: true, args: "{}"},
+		{name: "empty-unary", args: "{}"},
+		{name: "partial", stream: true, args: `{"status":"done"}`},
+		{name: "partial-unary", args: `{"status":"done"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := `{"model":"friendly","messages":[{"role":"user","content":"finish"}],` + tools
+			if test.stream {
+				request += `,"stream":true`
+			}
+			request += `}`
+			wire := zproxyFrame(`[{"functionCall":{"id":"call-1","name":"kanban_finish","args":`+test.args+`}}]`) + zproxyEnd()
+			result := zproxyDecodeFixture(t, request, wire, "google", "/v1/chat/completions", false, nil)
+			text := result.Body.String()
+			if result.Code != 200 || !strings.Contains(text, `"finish_reason":"tool_calls"`) {
+				t.Fatalf("tool call was not forwarded: %s", text)
+			}
+			call, found := zproxyToolCalls(t, test.stream, text)["call-1"]
+			if !found || call[0] != "kanban_finish" || !reflect.DeepEqual(zproxyArguments(t, call[1]), zproxyArguments(t, test.args)) {
+				t.Fatalf("the call changed on the way to the client: %v %s", call, text)
+			}
+			for _, rejected := range []string{"upstream_error", "missing required argument", "Internal server error"} {
+				if strings.Contains(text, rejected) {
+					t.Fatalf("tool call was rejected with %q: %s", rejected, text)
+				}
+			}
+			if test.stream && !strings.Contains(text, "data: [DONE]") {
+				t.Fatalf("the stream did not finish: %s", text)
+			}
+		})
+	}
+}
+
+// One tolerable call must not discard its siblings, and a nested required property
+// inside a strict schema is the client's own contract, not an upstream failure.
+func TestZProxyToolCallArgumentContractsDoNotDropCalls(t *testing.T) {
+	const tools = `"tools":[{"type":"function","function":{"name":"kanban_finish","parameters":{"type":"object","properties":{"i":{"type":"string"}},"required":["i"]}}},` +
+		`{"type":"function","function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"query":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},"required":["query"]}}}]`
+	request := `{"model":"friendly","stream":true,"messages":[{"role":"user","content":"act"}],` + tools + `}`
+	wire := zproxyFrame(`[{"functionCall":{"id":"call-1","name":"kanban_finish","args":{}}},{"functionCall":{"id":"call-2","name":"search","args":{"query":{}}}}]`) + zproxyEnd()
+	result := zproxyDecodeFixture(t, request, wire, "google", "/v1/chat/completions", false, nil)
+	text := result.Body.String()
+	if result.Code != 200 || !strings.Contains(text, `"finish_reason":"tool_calls"`) || !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("tolerable calls were not both forwarded: %s", text)
+	}
+	calls := zproxyToolCalls(t, true, text)
+	if len(calls) != 2 || calls["call-1"][0] != "kanban_finish" || calls["call-2"][0] != "search" ||
+		!reflect.DeepEqual(zproxyArguments(t, calls["call-2"][1]), map[string]any{"query": map[string]any{}}) {
+		t.Fatalf("tolerable calls changed: %v %s", calls, text)
+	}
+	for _, rejected := range []string{"upstream_error", "missing required argument", "strict schema"} {
+		if strings.Contains(text, rejected) {
+			t.Fatalf("a tolerable call was rejected with %q: %s", rejected, text)
+		}
 	}
 }
 

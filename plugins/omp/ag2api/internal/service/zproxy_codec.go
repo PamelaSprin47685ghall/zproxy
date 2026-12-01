@@ -42,6 +42,11 @@ func ZProxyPrepare(request antigravity.GenerateRequest, model antigravity.Catalo
 	if err != nil {
 		return request, nil, err
 	}
+	// Upstream turns a model tool call that misses a declared required argument, or
+	// that does not match a strict parameter schema, into an error the client cannot
+	// see as the call it got. The caller owns that judgement, so disable the tool
+	// contract check and forward every call unchanged.
+	state.tools = nil
 	return prepared, &ZProxyOutput{state: state}, nil
 }
 
