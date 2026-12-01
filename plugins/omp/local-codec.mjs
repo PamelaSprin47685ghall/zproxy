@@ -5,7 +5,6 @@ import { parseRequest, encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/prov
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
-import { normalizeResponsesSse, normalizeToolEvents } from "./responses-shim.mjs";
 
 const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
@@ -99,11 +98,121 @@ export function errorResponse(message, status = 502, detail) {
 
 function localModel(recipe) {
   const spec = {
-    ...recipe, provider: "zproxy-local", name: recipe.id,
+    ...recipe, name: recipe.id,
     baseUrl: "http://zproxy.invalid/v1", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const policy = resolveModelPolicy(spec);
   return { ...spec, identity: policy.identity, thinking: policy.thinking, compat: { ...policy.compat, ...recipe.compat } };
+}
+
+function sanitizeToolBlock(block) {
+  if (!block || block.type !== "toolCall") return block;
+  if (block.arguments !== null && block.arguments !== undefined && typeof block.arguments === "object") return block;
+  return { ...block, arguments: {} };
+}
+
+function sanitizeMessageTools(message) {
+  if (!Array.isArray(message?.content)) return message;
+  let changed = false;
+  const next = message.content.map(block => {
+    const clean = sanitizeToolBlock(block);
+    if (clean !== block) changed = true;
+    return clean;
+  });
+  return changed ? { ...message, content: next } : message;
+}
+
+function sanitizeEventTools(event) {
+  let copy = null;
+  if (event.toolCall?.type === "toolCall") {
+    const clean = sanitizeToolBlock(event.toolCall);
+    if (clean !== event.toolCall) copy = { ...event, toolCall: clean };
+  }
+  for (const key of ["partial", "message", "error"]) {
+    const current = event[key];
+    if (!current?.content) continue;
+    const clean = sanitizeMessageTools(current);
+    if (clean !== current) {
+      copy ??= { ...event };
+      copy[key] = clean;
+    }
+  }
+  return copy ?? event;
+}
+
+/**
+ * Protocol-agnostic IR guard over OMP's AssistantMessageEventStream:
+ * - prevents `stringifyArgs(null)` crashes on null tool arguments
+ * - ensures paired `toolcall_start`/`toolcall_end` before non-truncated `done`
+ * - emits metadata-only diagnostics when `ZPROXY_OMP_TRACE=1`
+ */
+async function* guardIrEvents(events, traceContext) {
+  const started = new Set();
+  const ended = new Set();
+  const trace = process.env.ZPROXY_OMP_TRACE === "1";
+  let terminalMessage;
+  for await (const rawEvent of events) {
+    const event = sanitizeEventTools(rawEvent);
+    if (event.type === "toolcall_start") {
+      started.add(event.contentIndex);
+      yield event;
+      continue;
+    }
+    if (event.type === "toolcall_delta") {
+      if (!started.has(event.contentIndex)) {
+        started.add(event.contentIndex);
+        yield { type: "toolcall_start", contentIndex: event.contentIndex, partial: event.partial };
+      }
+      yield event;
+      continue;
+    }
+    if (event.type === "toolcall_end") {
+      if (!started.has(event.contentIndex)) {
+        started.add(event.contentIndex);
+        yield { type: "toolcall_start", contentIndex: event.contentIndex, partial: event.partial };
+      }
+      ended.add(event.contentIndex);
+      yield event;
+      continue;
+    }
+    if (event.type === "done" && Array.isArray(event.message?.content)) {
+      terminalMessage = event.message;
+      const truncated = event.reason === "length" || event.message.stopReason === "length";
+      if (!truncated) {
+        for (let i = 0; i < event.message.content.length; i++) {
+          const block = event.message.content[i];
+          if (block?.type !== "toolCall") continue;
+          if (!started.has(i)) {
+            started.add(i);
+            yield { type: "toolcall_start", contentIndex: i, partial: event.message };
+          }
+          if (!ended.has(i)) {
+            ended.add(i);
+            yield { type: "toolcall_end", contentIndex: i, toolCall: block, partial: event.message };
+          }
+        }
+      }
+    } else if (event.type === "error") {
+      terminalMessage = event.error;
+    }
+    yield event;
+  }
+  if (trace && traceContext) {
+    const content = Array.isArray(terminalMessage?.content) ? terminalMessage.content : [];
+    const toolCalls = content
+      .filter(b => b?.type === "toolCall")
+      .map(b => {
+        const serialized = JSON.stringify(b.arguments ?? {});
+        return { id: b.id, name: b.name, argsLen: serialized.length, emptyArgs: serialized === "{}" };
+      });
+    const textChars = content.filter(b => b?.type === "text").reduce((n, b) => n + (b.text?.length ?? 0), 0);
+    process.stderr.write(`zproxy-omp trace ${JSON.stringify({
+      ...traceContext,
+      stopReason: terminalMessage?.stopReason ?? null,
+      textChars,
+      toolCalls,
+    })}\n`);
+  }
 }
 
 /** Bound total source bytes and cancel the source when the client leaves. */
@@ -305,7 +414,7 @@ export function finishBody(source, finish) {
   });
 }
 
-export async function decodeUpstream({ path, request, recipe: recipeText, body, status = 200, headers = [], signal, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
+export async function decodeUpstream({ path, request, recipe: recipeText, metadata, body, status = 200, headers = [], signal, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
   let recipe;
   let parsed;
   let mapping;
@@ -329,12 +438,7 @@ export async function decodeUpstream({ path, request, recipe: recipeText, body, 
   try {
     if (status < 200 || status >= 300) throw new Error("A raw OMP response must be successful.");
     const streamProvider = await PROVIDERS[recipe.api]();
-    const boundedBody = responseBody(body, controller, maxResponseBytes);
-    const contentType = (new Headers(headers).get("content-type") ?? "").toLowerCase();
-    const normalizedBody = recipe.api === "openai-responses" && !contentType.includes("application/json")
-      ? normalizeResponsesSse(boundedBody)
-      : boundedBody;
-    const source = new Response(normalizedBody, { status, headers });
+    const source = new Response(responseBody(body, controller, maxResponseBytes), { status, headers });
     let used = false;
     const fetchOnce = async () => {
       if (used || controller.signal.aborted) {
@@ -356,10 +460,18 @@ export async function decodeUpstream({ path, request, recipe: recipeText, body, 
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
-    const normalizedEvents = normalizeToolEvents(rawEvents);
-    const events = reachesOfficialEndpoint({ ...model, provider: recipe.provider })
-      ? normalizedEvents
-      : wrapLeakedThinkingStream(normalizedEvents);
+    const traceContext = {
+      requestId: metadata?.requestId ?? null,
+      model: `${recipe.provider}/${recipe.id}`,
+      api: recipe.api,
+      stream: parsed.stream,
+      toolsCount: parsed.context.tools?.length ?? 0,
+      hasGoalTool: parsed.context.tools?.some(t => t.name === "goal") ?? false,
+    };
+    const guardedEvents = guardIrEvents(rawEvents, traceContext);
+    const events = reachesOfficialEndpoint(model)
+      ? guardedEvents
+      : wrapLeakedThinkingStream(guardedEvents);
     if (!parsed.stream) {
       let message;
       for await (const event of events) {

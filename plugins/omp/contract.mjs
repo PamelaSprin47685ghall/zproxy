@@ -116,8 +116,25 @@ export function descriptorFor(model, options = {}, wireApi) {
   return parseRecipe(JSON.stringify(recipe));
 }
 
+const MAX_TOOL_ID_LENGTH = 40;
+
 export function shortToolId(id) {
   return `t_${createHash("sha256").update(id, "utf8").digest("base64url").slice(0, 32)}`;
+}
+
+/** Shorten only oversized tool IDs so standard Responses `call_id|item_id` pairs stay intact. */
+export function normalizeToolId(id) {
+  if (typeof id !== "string" || id.length <= MAX_TOOL_ID_LENGTH) return id;
+  const sep = id.indexOf("|");
+  if (sep > 0 && id.indexOf("|", sep + 1) === -1) {
+    const callPart = id.slice(0, sep);
+    const itemPart = id.slice(sep + 1);
+    if (callPart.length <= MAX_TOOL_ID_LENGTH && itemPart.length <= MAX_TOOL_ID_LENGTH) return id;
+    const nextCall = callPart.length > MAX_TOOL_ID_LENGTH ? shortToolId(callPart) : callPart;
+    const nextItem = itemPart.length > MAX_TOOL_ID_LENGTH ? shortToolId(itemPart) : itemPart;
+    return `${nextCall}|${nextItem}`;
+  }
+  return shortToolId(id);
 }
 
 /** Only OpenAI message identifier slots are inspected. Tool arguments are opaque. */
@@ -137,9 +154,11 @@ export function mapRequestToolIds(body, transform) {
 export function buildToolIdMap(body) {
   const mapping = new Map();
   mapRequestToolIds(structuredClone(body), id => {
-    const short = shortToolId(id);
-    if (mapping.has(short) && mapping.get(short) !== id) throw new Error("Tool id collision.");
-    mapping.set(short, id);
+    const mapped = normalizeToolId(id);
+    if (mapped !== id) {
+      if (mapping.has(mapped) && mapping.get(mapped) !== id) throw new Error("Tool id collision.");
+      mapping.set(mapped, id);
+    }
     return id;
   });
   return mapping;
@@ -164,6 +183,6 @@ export function normalizeOpenAIRequest(path, body) {
     throw new Error("Unsupported OpenAI route.");
   }
   if (result.n != null && result.n !== 1) throw new Error("The OMP adapter supports one completion per request.");
-  mapRequestToolIds(result, shortToolId);
+  mapRequestToolIds(result, normalizeToolId);
   return result;
 }

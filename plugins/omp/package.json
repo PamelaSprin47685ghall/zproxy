@@ -103,7 +103,6 @@
     "remote-passthrough.mjs",
     "remote-routing.mjs",
     "remote.mjs",
-    "responses-shim.mjs",
     "package.json",
     "bunfig.toml",
     "upstream.json",

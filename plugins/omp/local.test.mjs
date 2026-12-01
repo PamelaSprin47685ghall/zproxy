@@ -435,24 +435,34 @@ test("local /request and /decode preserve real status and redacted error bodies"
   }
 });
 
-describe("muse-code / openai-responses tool call preservation shims", () => {
+describe("muse-code / openai-responses unified OMP IR pipeline", () => {
   const museRecipe = serializeRecipe({
     api: "openai-responses",
     provider: "muse-code",
     id: "muse-ember-1.0",
     reasoning: true,
     input: ["text"],
-    contextWindow: 1048576,
-    maxTokens: 65536,
+    contextWindow: 200000,
+    maxTokens: 524288,
     compat: { toolNamePrefix: "_" },
   });
   const museRequest = (stream = true) => ({
     model: "muse-code/muse-ember-1.0",
     stream,
-    messages: [{ role: "user", content: "Inspect the files" }],
+    messages: [{ role: "user", content: "Close the goal" }],
     tools: [
+      {
+        type: "function",
+        function: {
+          name: "goal",
+          parameters: {
+            type: "object",
+            properties: { op: { type: "string", enum: ["create", "get", "complete", "pause", "resume", "drop"] } },
+            required: ["op"],
+          },
+        },
+      },
       { type: "function", function: { name: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
-      { type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } },
     ],
   });
 
@@ -484,205 +494,116 @@ describe("muse-code / openai-responses tool call preservation shims", () => {
     };
   };
 
-  const decodeMuse = (events, stream = true) => decodeUpstream({
+  const decodeMuse = (events, stream = true, extra = {}) => decodeUpstream({
     path: "/v1/chat/completions",
     request: museRequest(stream),
     recipe: museRecipe,
     body: new Response(sse(events)).body,
     headers: [["content-type", "text/event-stream"]],
+    ...extra,
   });
 
-  test("preserves tool call when output_item.added is omitted and only output_item.done arrives", async () => {
+  test("preserves standard Responses tool call IDs without hashing while shortening oversized IDs", () => {
+    const responsesId = "call_01a2305e23d777439e95987284d6642a|fc_01a2305e23d777439e95987284d6642a";
+    const hugeId = "call_with_a_long_shared_prefix_".repeat(4);
+    const normalized = normalizeOpenAIRequest("/v1/chat/completions", {
+      model: "muse-code/muse-ember-1.0",
+      messages: [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: responsesId, type: "function", function: { name: "goal", arguments: '{"op":"get"}' } },
+            { id: hugeId, type: "function", function: { name: "read", arguments: '{"path":"a"}' } },
+          ],
+        },
+        { role: "tool", tool_call_id: responsesId, content: "active" },
+        { role: "tool", tool_call_id: hugeId, content: "ok" },
+      ],
+    });
+    expect(normalized.messages[0].tool_calls[0].id).toBe(responsesId);
+    expect(normalized.messages[1].tool_call_id).toBe(responsesId);
+    expect(normalized.messages[0].tool_calls[1].id).toBe(shortToolId(hugeId));
+    expect(normalized.messages[2].tool_call_id).toBe(shortToolId(hugeId));
+  });
+
+  test("decodes live-shaped Meta Responses SSE with reasoning, text, _goal tool call, and subscription_usage", async () => {
+    const events = [
+      { type: "response.created", response: { id: "resp_meta", status: "in_progress", output: [] } },
+      { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } },
+      { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } },
+      { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } },
+      { type: "response.content_part.added", output_index: 1, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+      { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: "Closing your goal now." },
+      { type: "response.output_item.done", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Closing your goal now.", annotations: [] }] } },
+      { type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: "" } },
+      { type: "response.function_call_arguments.delta", output_index: 2, item_id: "fc_1", delta: '{"op":"complete"}' },
+      { type: "response.function_call_arguments.done", output_index: 2, item_id: "fc_1", name: "_goal", arguments: '{"op":"complete"}' },
+      { type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: '{"op":"complete"}' } },
+      { type: "response.completed", response: { id: "resp_meta", status: "completed", usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 } } },
+      { type: "response.subscription_usage" },
+      "[DONE]",
+    ];
+    const result = await collectChatSse(await decodeMuse(events, true));
+    expect(result.finishReason).toBe("tool_calls");
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.toolCalls[0].name).toBe("goal");
+    expect(result.toolCalls[0].id).toBe("call_1|fc_1");
+    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ op: "complete" });
+  });
+
+  test("preserves tool call when output_item.added is omitted via OMP wrapLeakedThinkingStream and IR guard", async () => {
     const events = [
       { type: "response.created", response: { id: "resp_1" } },
       {
         type: "response.output_item.done",
         output_index: 0,
-        item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_read", arguments: '{"path":"README.md"}' },
+        item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: '{"op":"complete"}' },
       },
       { type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 10, output_tokens: 5 } } },
     ];
     const result = await collectChatSse(await decodeMuse(events, true));
     expect(result.finishReason).toBe("tool_calls");
     expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls[0].name).toBe("read");
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "README.md" });
+    expect(result.toolCalls[0].name).toBe("goal");
+    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ op: "complete" });
   });
 
-  test("recovers tool calls present only in response.completed.response.output[]", async () => {
-    const events = [
-      { type: "response.created", response: { id: "resp_2" } },
-      {
-        type: "response.completed",
-        response: {
-          id: "resp_2",
-          status: "completed",
-          output: [
-            { type: "function_call", id: "fc_2", call_id: "call_2", name: "_bash", arguments: '{"command":"pwd"}' },
-          ],
-          usage: { input_tokens: 10, output_tokens: 5 },
-        },
-      },
-    ];
-    const streamed = await collectChatSse(await decodeMuse(events, true));
-    expect(streamed.finishReason).toBe("tool_calls");
-    expect(streamed.toolCalls).toHaveLength(1);
-    expect(streamed.toolCalls[0].name).toBe("bash");
-    expect(JSON.parse(streamed.toolCalls[0].arguments)).toEqual({ command: "pwd" });
-
-    const nonStream = await (await decodeMuse(events, false)).json();
-    expect(nonStream.choices[0].finish_reason).toBe("tool_calls");
-    expect(nonStream.choices[0].message.tool_calls).toHaveLength(1);
-    expect(nonStream.choices[0].message.tool_calls[0].function.name).toBe("bash");
-    expect(JSON.parse(nonStream.choices[0].message.tool_calls[0].function.arguments)).toEqual({ command: "pwd" });
-  });
-
-  test("preserves initial item.arguments prefix and drops placeholder '{}' seed before streamed deltas", async () => {
-    const events = [
-      { type: "response.created", response: { id: "resp_3" } },
-      {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_3a", call_id: "call_3a", name: "_read", arguments: '{"path":' },
-      },
-      { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_3a", delta: '"a.ts"}' },
-      {
-        type: "response.output_item.done",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_3a", call_id: "call_3a", name: "_read", arguments: '{"path":"a.ts"}' },
-      },
-      {
-        type: "response.output_item.added",
-        output_index: 1,
-        item: { type: "function_call", id: "fc_3b", call_id: "call_3b", name: "_read", arguments: "{}" },
-      },
-      { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_3b", delta: '{"path":"b.ts"}' },
-      {
-        type: "response.output_item.done",
-        output_index: 1,
-        item: { type: "function_call", id: "fc_3b", call_id: "call_3b", name: "_read", arguments: '{"path":"b.ts"}' },
-      },
-      { type: "response.completed", response: { id: "resp_3", status: "completed" } },
-    ];
-    const result = await collectChatSse(await decodeMuse(events, true));
-    expect(result.finishReason).toBe("tool_calls");
-    expect(result.toolCalls).toHaveLength(2);
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "a.ts" });
-    expect(JSON.parse(result.toolCalls[1].arguments)).toEqual({ path: "b.ts" });
-  });
-
-  test("tops up missing argument suffix after partial or whitespace deltas and ignores empty/placeholder .done", async () => {
-    const events = [
-      { type: "response.created", response: { id: "resp_4" } },
-      // Call 0: partial delta + empty arguments.done + full output_item.done
-      {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_4a", call_id: "call_4a", name: "_read", arguments: "" },
-      },
-      { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_4a", delta: '{"path": "READ' },
-      { type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_4a", arguments: "" },
-      {
-        type: "response.output_item.done",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_4a", call_id: "call_4a", name: "_read", arguments: '{"path": "README.md"}' },
-      },
-      // Call 1: whitespace-only delta + full output_item.done
-      {
-        type: "response.output_item.added",
-        output_index: 1,
-        item: { type: "function_call", id: "fc_4b", call_id: "call_4b", name: "_bash", arguments: "" },
-      },
-      { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_4b", delta: "  " },
-      {
-        type: "response.output_item.done",
-        output_index: 1,
-        item: { type: "function_call", id: "fc_4b", call_id: "call_4b", name: "_bash", arguments: '{"command":"ls"}' },
-      },
-      // Call 2: placeholder "{}" arguments.done before real output_item.done
-      {
-        type: "response.output_item.added",
-        output_index: 2,
-        item: { type: "function_call", id: "fc_4c", call_id: "call_4c", name: "_bash", arguments: "" },
-      },
-      { type: "response.function_call_arguments.done", output_index: 2, item_id: "fc_4c", arguments: "{}" },
-      {
-        type: "response.output_item.done",
-        output_index: 2,
-        item: { type: "function_call", id: "fc_4c", call_id: "call_4c", name: "_bash", arguments: '{"command":"whoami"}' },
-      },
-      { type: "response.completed", response: { id: "resp_4", status: "completed" } },
-    ];
-    const result = await collectChatSse(await decodeMuse(events, true));
-    expect(result.finishReason).toBe("tool_calls");
-    expect(result.toolCalls).toHaveLength(3);
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "README.md" });
-    expect(JSON.parse(result.toolCalls[1].arguments)).toEqual({ command: "ls" });
-    expect(JSON.parse(result.toolCalls[2].arguments)).toEqual({ command: "whoami" });
-  });
-
-  test("preserves arguments when output_item.done is omitted before response.completed", async () => {
+  test("preserves arguments when output_item.done is omitted before response.completed via IR guard", async () => {
     const events = [
       { type: "response.created", response: { id: "resp_5" } },
       {
         type: "response.output_item.added",
         output_index: 0,
-        item: { type: "function_call", id: "fc_5", call_id: "call_5", name: "_read", arguments: "" },
+        item: { type: "function_call", id: "fc_5", call_id: "call_5", name: "_goal", arguments: "" },
       },
-      { type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_5", arguments: '{"path":"index.ts"}' },
+      { type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_5", arguments: '{"op":"complete"}' },
       { type: "response.completed", response: { id: "resp_5", status: "completed" } },
     ];
     const result = await collectChatSse(await decodeMuse(events, true));
     expect(result.finishReason).toBe("tool_calls");
     expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls[0].name).toBe("read");
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "index.ts" });
+    expect(result.toolCalls[0].name).toBe("goal");
+    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ op: "complete" });
   });
 
-  test("handles output_index collision between reasoning and function_call and remapped item.id in output_item.done", async () => {
-    const events = [
-      { type: "response.created", response: { id: "resp_6" } },
-      // Reasoning and function_call both claim output_index 0; reasoning closes before function_call deltas arrive.
-      { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } },
-      {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: { type: "function_call", id: "", call_id: "call_6", name: "_read", arguments: "" },
-      },
-      { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } },
-      { type: "response.function_call_arguments.delta", output_index: 0, call_id: "call_6", delta: '{"path":"x.ts"}' },
-      {
-        type: "response.output_item.done",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_new_6", call_id: "call_6", name: "_read", arguments: '{"path":"x.ts"}' },
-      },
-      { type: "response.completed", response: { id: "resp_6", status: "completed" } },
-    ];
-    const result = await collectChatSse(await decodeMuse(events, true));
-    expect(result.finishReason).toBe("tool_calls");
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls[0].name).toBe("read");
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "x.ts" });
-  });
-
-  test("does not crash on null tool arguments or missing call_id and avoids leading pipe IDs", async () => {
+  test("does not crash on null tool arguments in streaming or non-streaming mode", async () => {
     const events = [
       { type: "response.created", response: { id: "resp_7" } },
       {
         type: "response.output_item.done",
         output_index: 0,
-        item: { type: "function_call", id: "fc_7", name: "_read", arguments: "null" },
+        item: { type: "function_call", id: "fc_7", call_id: "call_7", name: "_read", arguments: "null" },
       },
       { type: "response.completed", response: { id: "resp_7", status: "completed" } },
     ];
     const streamed = await collectChatSse(await decodeMuse(events, true));
     expect(streamed.finishReason).toBe("tool_calls");
     expect(streamed.toolCalls).toHaveLength(1);
-    expect(streamed.toolCalls[0].id.startsWith("|")).toBe(false);
     expect(JSON.parse(streamed.toolCalls[0].arguments)).toEqual({});
 
     const nonStream = await (await decodeMuse(events, false)).json();
-    expect(nonStream.choices[0].message.tool_calls[0].id.startsWith("|")).toBe(false);
+    expect(nonStream.choices[0].message.tool_calls).toHaveLength(1);
     expect(JSON.parse(nonStream.choices[0].message.tool_calls[0].function.arguments)).toEqual({});
   });
 
@@ -702,46 +623,5 @@ describe("muse-code / openai-responses tool call preservation shims", () => {
     ];
     const result = await collectChatSse(await decodeMuse(events, true));
     expect(result.finishReason).toBe("length");
-  });
-
-  test("deduplicates closed tool calls while recovering omitted siblings from response.completed.response.output[]", async () => {
-    const events = [
-      { type: "response.created", response: { id: "resp_9" } },
-      {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_9a", call_id: "call_9a", name: "_read", arguments: "" },
-      },
-      { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_9a", delta: '{"path":"a.ts"}' },
-      {
-        type: "response.output_item.done",
-        output_index: 0,
-        item: { type: "function_call", id: "fc_9a", call_id: "call_9a", name: "_read", arguments: '{"path":"a.ts"}' },
-      },
-      {
-        type: "response.completed",
-        response: {
-          id: "resp_9",
-          status: "completed",
-          output: [
-            { type: "function_call", id: "fc_9a", call_id: "call_9a", name: "_read", arguments: '{"path":"a.ts"}' },
-            { type: "function_call", id: "fc_9b", call_id: "call_9b", name: "_bash", arguments: '{"command":"ls"}' },
-          ],
-        },
-      },
-    ];
-    const result = await collectChatSse(await decodeUpstream({
-      path: "/v1/chat/completions",
-      request: museRequest(true),
-      recipe: museRecipe,
-      body: new Response(sse(events)).body,
-      headers: [["content-type", "text/event-stream"]],
-      reasoningOrder: true,
-    }));
-    expect(result.finishReason).toBe("tool_calls");
-    expect(result.toolCalls).toHaveLength(2);
-    expect(result.toolCalls.map(c => c.name)).toEqual(["read", "bash"]);
-    expect(JSON.parse(result.toolCalls[0].arguments)).toEqual({ path: "a.ts" });
-    expect(JSON.parse(result.toolCalls[1].arguments)).toEqual({ command: "ls" });
   });
 });
