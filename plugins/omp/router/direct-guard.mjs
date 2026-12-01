@@ -1,21 +1,18 @@
 // Client-facing guard for a direct (non-route) model call.
 //
 // A direct model id bypasses the Lazy Router candidate pool, so the compiled
-// gateway owns the provider call. Its failure response is still the provider's
-// body. A quota or billing failure must never reach the client in that shape:
-// it names the provider, links a billing page, and leaks account state.
-//
-// The guard reads only a bounded prefix and only for account-status replies.
-// A genuine request error keeps its original response. The upstream status is
-// reported internally and replaced by one deterministic client answer.
+// gateway owns the provider call. Error responses preserve the real upstream
+// status and error text while redacting credentials, tokens, emails, and
+// project identifiers so sensitive account secrets never leave the process.
 
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { rebuildResponse, streamingHeaders } from "../shim/sse.mjs";
 import { quotaWording } from "./attempt.mjs";
 
-/** Statuses that can carry an exhausted-account answer. */
+/** Statuses that can carry an account or quota error body requiring redaction. */
 const QUOTA_STATUS = new Set([401, 402, 403, 429]);
 
-/** The largest prefix inspected for quota wording, in bytes. */
+/** The largest prefix inspected for error wording and redaction, in bytes. */
 const MAX_SNIPPET_BYTES = 16 * 1024;
 
 /** A thrown provider failure that names an exhausted account. */
@@ -58,10 +55,48 @@ function statusOf(error) {
   return match ? Number(match[1]) : 0;
 }
 
+/** Preserve an upstream error payload shape while redacting secrets and identifiers. */
+function redactErrorPayload(rawText, fallbackType, fallbackMessage) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.error !== undefined) {
+    if (typeof parsed.error === "string") {
+      return { error: { type: fallbackType, message: extractErrorText(parsed.error, 2000) || fallbackMessage } };
+    }
+    if (parsed.error && typeof parsed.error === "object") {
+      const nextError = {};
+      if (typeof parsed.error.type === "string" && parsed.error.type) {
+        nextError.type = redactErrorText(parsed.error.type, 120);
+      }
+      if (parsed.error.code !== undefined && typeof parsed.error.code !== "object") {
+        nextError.code = typeof parsed.error.code === "string"
+          ? redactErrorText(parsed.error.code, 120)
+          : parsed.error.code;
+      }
+      nextError.message = extractErrorText(parsed, 2000) || fallbackMessage;
+      return { error: nextError };
+    }
+  }
+  return { error: { type: fallbackType, message: extractErrorText(rawText, 2000) || fallbackMessage } };
+}
+
+/** Forward safe retry headers alongside a redacted JSON error response. */
+function redactedErrorHeaders(source) {
+  const headers = { "cache-control": "no-store" };
+  const retryAfter = source?.headers?.get?.("retry-after");
+  if (retryAfter) headers["retry-after"] = retryAfter;
+  return headers;
+}
+
 /**
- * Replace a thrown provider quota failure with one deterministic client
- * failure. A failure that is not an account-status reply returns undefined so
- * the caller can keep its normal error path.
+ * Convert a thrown provider quota or credential error into a redacted JSON
+ * error response preserving the real HTTP status and error message.
+ * A failure that is not an account-status reply returns undefined so the caller
+ * can keep its normal error path.
  *
  * @param {unknown} error
  * @param {{report?: (event: string, detail: object) => void}} [options]
@@ -69,27 +104,36 @@ function statusOf(error) {
  */
 export function sanitizeDirectError(error, { report = () => {} } = {}) {
   const status = statusOf(error);
-  const text = String(error?.message ?? error);
+  const text = String(error?.detail ?? error?.message ?? error);
+  const errType = typeof error?.type === "string" ? error.type : "";
   // A 402 is a real account status. A streaming 200 may only reveal it after
-  // the response has started, so keep it rather than invent a 503.
-  if (status === 402 || /billing_api_budget_exhausted/i.test(text)) return undefined;
-  const quota = QUOTA_STATUS.has(status) || QUOTA_ERROR.test(text) || quotaWording(text);
+  // the response has started, so keep it rather than invent another status.
+  if (
+    status === 402 ||
+    /billing_api_budget_exhausted/i.test(text) ||
+    /billing_api_budget_exhausted/i.test(errType)
+  ) {
+    return undefined;
+  }
+  // Only a payment or rate-limit status proves an exhausted account; a bare
+  // 401/403 is a credential refusal even when it reaches this branch.
+  const quota = status === 402 || status === 429 || QUOTA_ERROR.test(text) || quotaWording(text);
   const credential = status === 401 || status === 403 || CREDENTIAL_ERROR.test(text);
   if (!quota && !credential) return undefined;
-  report("direct upstream quota error sanitized", { status });
+  const httpStatus = status >= 400 && status <= 599 ? status : (quota ? 429 : 401);
+  const rawType = errType.trim() ? redactErrorText(errType, 120) : "";
+  const type = rawType || (quota ? "insufficient_quota" : "authentication_error");
+  const message = extractErrorText(text, 2000) || (quota ? "upstream quota error" : "upstream authentication error");
+  report("direct upstream error redacted", { status: httpStatus });
   return Response.json(
-    {
-      error: {
-        type: "lazy_router_unavailable",
-        message: "no healthy candidate could serve this request",
-      },
-    },
-    { status: 503, headers: { "cache-control": "no-store" } },
+    { error: { type, message } },
+    { status: httpStatus, headers: { "cache-control": "no-store" } },
   );
 }
 
 /**
- * Replace a provider quota body with one deterministic client failure.
+ * Redact credentials/identifiers from direct provider error responses while
+ * preserving real HTTP status codes and upstream error messages.
  * Any other response passes through untouched.
  *
  * @param {Response} response the downstream gateway answer
@@ -98,9 +142,6 @@ export function sanitizeDirectError(error, { report = () => {} } = {}) {
  */
 export async function sanitizeDirectResponse(response, { report = () => {} } = {}) {
   if (!(response instanceof Response)) return response;
-  // A 402 is the provider's real account status. The direct caller retries it
-  // once; the guard must not replace it with a synthetic 503.
-  if (response.status === 402) return response;
   // The local decoder owns this private envelope. Its bytes are not OpenAI SSE.
   if (response.headers.get("x-zproxy-decode") === "1") return response;
   if (response.status === 200 && (response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
@@ -108,8 +149,8 @@ export async function sanitizeDirectResponse(response, { report = () => {} } = {
   }
   // A 200 that is not an event stream can still carry a provider error body.
   // Some OpenAI-compatible resellers answer 200 with a JSON error object
-  // instead of an error status. Read a bounded clone before passing the
-  // answer through: a quota error is replaced, not shown to the client.
+  // instead of an error status: turn quota errors into 429 (or 402 if named)
+  // while keeping the redacted upstream error message.
   if (response.status === 200) {
     const type = (response.headers.get("content-type") ?? "").toLowerCase();
     if (type.includes("application/json")) {
@@ -126,16 +167,13 @@ export async function sanitizeDirectResponse(response, { report = () => {} } = {
             ? parsed.error
             : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
         if (quotaWording(wording)) {
+          const embeddedStatus = Number(parsed.error?.status ?? parsed.error?.code);
+          const status = embeddedStatus === 402 ? 402 : 429;
           response.body?.cancel().catch(() => {});
-          report("direct upstream quota response sanitized", { status: 200 });
+          report("direct upstream quota response redacted", { status });
           return Response.json(
-            {
-              error: {
-                type: "lazy_router_unavailable",
-                message: "no healthy candidate could serve this request",
-              },
-            },
-            { status: 503, headers: { "cache-control": "no-store" } },
+            redactErrorPayload(text, "insufficient_quota", "upstream quota error"),
+            { status, headers: redactedErrorHeaders(response) },
           );
         }
       }
@@ -143,28 +181,20 @@ export async function sanitizeDirectResponse(response, { report = () => {} } = {
   }
   if (!QUOTA_STATUS.has(response.status)) return response;
 
-  // A 402 is the provider saying the account has no credit. A 401, 403, or 429
-  // may also be a local refusal, such as a missing server credential, so those
-  // statuses are replaced only when the body reports exhausted quota.
-  let quota = response.status === 402;
-  if (!quota) {
-    const type = response.headers.get("content-type") ?? "";
-    if (!type.includes("text/event-stream")) {
-      quota = quotaWording(await readSnippet(response.clone()));
-    }
-  }
-  if (!quota) return response;
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (!response.body || contentType.includes("text/event-stream")) return response;
+  const text = await readSnippet(response.clone());
+  if (!text) return response;
 
+  const fallbackType =
+    response.status === 402 || response.status === 429 || quotaWording(text)
+      ? "insufficient_quota"
+      : "authentication_error";
   response.body?.cancel().catch(() => {});
-  report("direct upstream quota response sanitized", { status: response.status });
+  report("direct upstream error response redacted", { status: response.status });
   return Response.json(
-    {
-      error: {
-        type: "lazy_router_unavailable",
-        message: "no healthy candidate could serve this request",
-      },
-    },
-    { status: 503, headers: { "cache-control": "no-store" } },
+    redactErrorPayload(text, fallbackType, `upstream ${response.status} error`),
+    { status: response.status, headers: redactedErrorHeaders(response) },
   );
 }
 
@@ -219,9 +249,10 @@ async function sanitizeDirectStream(response, { report }) {
         const msg =
           typeof parsed.error === "string"
             ? parsed.error
-            : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""}`;
+            : (parsed.error.message || parsed.error.detail || parsed.error.type || JSON.stringify(parsed.error));
         const error = Object.assign(new Error(msg), {
           status: parsed.error?.code ?? parsed.error?.status,
+          type: typeof parsed.error === "object" ? parsed.error.type : undefined,
         });
         const safe = sanitizeDirectError(error, { report });
         if (safe) {

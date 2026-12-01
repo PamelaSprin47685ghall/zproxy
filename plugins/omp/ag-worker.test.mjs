@@ -22,12 +22,13 @@ test("AG codec request releases an input cancelled before connection", async () 
   expect(body.locked).toBe(false);
 });
 
-test("AG codec JSON errors preserve validation status without exposing its body", async () => {
+test("AG codec JSON errors preserve validation status and detail with real body", async () => {
   const error = await readJsonBody(new Response('{"error":"private fixture detail"}', { status: 400 }))
     .catch(value => value);
   expect(error.status).toBe(400);
   expect(error.publicMessage).toBe("The Antigravity codec rejected the request.");
   expect(error.message).not.toContain("private fixture detail");
+  expect(error.detail).toContain("private fixture detail");
   await expect(readJsonBody(new Response('{"too":"large"}'), 4)).rejects.toThrow("exceeds its limit");
 });
 
@@ -271,18 +272,39 @@ test("the official prepare reply is read strictly and a rejection keeps its stat
       const error = await worker.officialPrepare({ version: 1 }).catch(value => value);
       expect([seen.prepared.length, error.message]).toEqual([count, expect.stringContaining(message)]);
     }
-    // A rejection carries its status and one fixed local sentence; the worker's
-    // own text is never parsed, buffered, or repeated.
-    for (const status of [400, 429]) {
-      const error = await worker.officialPrepare({ version: 1 }).catch(value => value);
-      expect([error.status, error.message]).toEqual([status, "The Antigravity codec rejected the request."]);
-      expect(error.message).toBe("The Antigravity codec rejected the request.");
+    // A rejection carries its status, fixed local message, and bounded real body in detail.
+    const stderrLines = [];
+    const stderrSpy = spyOn(process.stderr, "write").mockImplementation(chunk => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    try {
+      for (const [status, expectedSnippet] of [
+        [400, "invalid official request"],
+        [429, "the official account limit is reached"],
+      ]) {
+        const error = await worker.officialPrepare({ version: 1 }).catch(value => value);
+        expect([error.status, error.message]).toEqual([status, "The Antigravity codec rejected the request."]);
+        expect(error.detail).toContain(expectedSnippet);
+      }
+    } finally {
+      stderrSpy.mockRestore();
     }
-    // A large rejection body is not read, so nothing from it can surface.
+    // The diagnostic line stays one line because the body is JSON-encoded, and
+    // it is redacted before it reaches stderr.
+    expect(stderrLines.some(line => line.includes("official failure status="))).toBe(true);
+    for (const line of stderrLines) {
+      const body = line.endsWith("\n") ? line.slice(0, -1) : line;
+      expect(body).not.toMatch(/[\r\n]/);
+    }
+    expect(stderrLines.join("")).not.toMatch(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
+    // A large rejection body is bounded to 2000 characters in detail and never replaces message.
     const error = await worker.officialPrepare({ version: 1 }).catch(value => value);
     expect(error.status).toBe(502);
     expect(error.message).toBe("The Antigravity codec rejected the request.");
     expect(error.message).not.toContain("xxxx");
+    expect(error.detail.length).toBeLessThanOrEqual(2000);
+    expect(error.detail).toContain("xxxx");
     expect(seen.prepared).toHaveLength(6);
     const sent = await worker.officialSend({ version: 1, handle: "h", body: { project: "", model: "m", requestType: "agent", request: {} } });
     expect(sent.status).toBe(200);

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
+	"github.com/Mag1cFall/Antigravity2API/internal/api"
 	"github.com/Mag1cFall/Antigravity2API/internal/service"
 )
 
@@ -60,20 +61,30 @@ var (
 )
 
 // officialBootStatus is a cold start failure that carries the upstream HTTP
-// status, so a caller can tell a rejected credential (401) from a retryable
-// answer. It repeats no response body, no email, no device, and no token, and
-// it unwraps to errOfficialBoot so every caller that only knows the class
-// keeps working.
+// status, machine reason, and redacted bounded upstream detail, so a caller
+// can tell a rejected credential (401) from a retryable answer and inspect the
+// real upstream message without receiving any account identifier or token. It
+// unwraps to errOfficialBoot so every caller that only knows the class keeps
+// working.
 type officialBootStatus struct {
 	// Status is the upstream HTTP status of the failed initialization.
 	Status int
 	// Reason is the bounded machine reason of the upstream error, empty when
 	// the upstream body carried none.
 	Reason string
+	// Detail is the redacted, control-escaped, bounded upstream error text.
+	Detail string
 }
 
-// Error states the class, the status, and the machine reason only.
+// Error states the class together with the upstream status, reason, and
+// redacted detail when available.
 func (s *officialBootStatus) Error() string {
+	if s.Detail != "" {
+		if s.Reason != "" && !strings.Contains(s.Detail, s.Reason) {
+			return fmt.Sprintf("%s: upstream %d %s: %s", errOfficialBoot, s.Status, s.Reason, s.Detail)
+		}
+		return fmt.Sprintf("%s: %s", errOfficialBoot, s.Detail)
+	}
 	if s.Reason == "" {
 		return fmt.Sprintf("%s: upstream %d", errOfficialBoot, s.Status)
 	}
@@ -140,6 +151,127 @@ func (a *officialAccount) model(id string) (antigravity.CatalogModel, bool) {
 	}
 	model, ok := a.catalog.Models[id]
 	return model, ok
+}
+
+var (
+	officialExplicitSuffixes = []string{"-low", "-medium", "-high", "-xhigh", "-thinking"}
+	officialTierLevels       = []string{"low", "medium", "high", "xhigh"}
+)
+
+func officialHasExplicitSuffix(id string) bool {
+	for _, suffix := range officialExplicitSuffixes {
+		if strings.HasSuffix(id, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// zproxyProjectionEffort maps a public projection thinking level to the
+// account tier name it stands for. Level zero means the projection named no
+// tier, which keeps the request open instead of guessing one.
+func zproxyProjectionEffort(level int) string {
+	switch level {
+	case 1:
+		return "low"
+	case 2:
+		return "medium"
+	case 3:
+		return "high"
+	case 100:
+		return "xhigh"
+	}
+	return ""
+}
+
+// resolveModel resolves a requested model ID against this account's live
+// catalog using the caller's normalized effort and thinkingDisabled flag.
+// Disabled entries are always skipped, and an explicitly suffixed ID is only
+// matched verbatim so the account never silently switches tiers.
+func (a *officialAccount) resolveModel(id, effort string, thinkingDisabled bool) (antigravity.CatalogModel, bool) {
+	return a.resolveModelTiers(id, effort, effort == "" && !thinkingDisabled, thinkingDisabled)
+}
+
+// resolveModelTiers resolves the ID against the account catalog. A named tier
+// is preferred; when flexible is set the search continues through the other
+// tiers before the bare id, which is what a defaulted or clamped projection
+// tier needs so the account keeps serving a related tier instead of failing.
+// An explicitly suffixed ID never moves, and a bare id still answers.
+func (a *officialAccount) resolveModelTiers(id, effort string, flexible, thinkingDisabled bool) (antigravity.CatalogModel, bool) {
+	id = strings.TrimPrefix(strings.TrimSpace(id), "models/")
+	if id == "" {
+		return antigravity.CatalogModel{}, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	lookupExact := func(candidate string) (antigravity.CatalogModel, bool) {
+		if model, ok := a.catalog.Models["models/"+candidate]; ok && !model.Disabled {
+			return model, true
+		}
+		if model, ok := a.catalog.Models[candidate]; ok && !model.Disabled {
+			return model, true
+		}
+		return antigravity.CatalogModel{}, false
+	}
+	if officialHasExplicitSuffix(id) {
+		return lookupExact(id)
+	}
+	base := id
+	if thinkingDisabled {
+		if model, ok := lookupExact(base); ok {
+			return model, true
+		}
+	}
+	var candidates []string
+	switch {
+	case effort == "xhigh":
+		candidates = []string{base + "-xhigh", base + "-high"}
+	case effort == "":
+		candidates = []string{base + "-medium", base + "-high", base + "-low"}
+	case effort == "low" || effort == "medium" || effort == "high":
+		candidates = []string{base + "-" + effort}
+	}
+	if flexible && effort != "" {
+		// The projection named a tier the account may not serve directly, so
+		// try the remaining tiers before the bare id rather than failing.
+		ordered := make([]string, 0, len(candidates)+3)
+		seen := map[string]bool{}
+		for _, candidate := range append(candidates, base+"-medium", base+"-high", base+"-low") {
+			if seen[candidate] {
+				continue
+			}
+			seen[candidate] = true
+			ordered = append(ordered, candidate)
+		}
+		candidates = ordered
+	}
+	for _, candidate := range candidates {
+		if model, ok := lookupExact(candidate); ok {
+			return model, true
+		}
+	}
+	if !thinkingDisabled {
+		if model, ok := lookupExact(base + "-thinking"); ok {
+			return model, true
+		}
+	}
+	if model, ok := lookupExact(base); ok {
+		return model, true
+	}
+	if effort != "" {
+		var matched antigravity.CatalogModel
+		matches := 0
+		for _, tier := range officialTierLevels {
+			if model, ok := lookupExact(base + "-" + tier); ok {
+				matched = model
+				matches++
+			}
+		}
+		if matches == 1 {
+			return matched, true
+		}
+	}
+	return antigravity.CatalogModel{}, false
 }
 
 // setCatalog replaces the cached catalog. The official Observe callback feeds
@@ -429,7 +561,19 @@ func (r *officialRuntime) open(handle string, device antigravity.Device, source 
 		return nil, errOfficialClosed
 	}
 	if bootErr != nil {
+		var token string
+		if current, err := source.Token(); err == nil {
+			token = current.AccessToken
+		}
 		account.close()
+		if token != "" {
+			var upstream *antigravity.UpstreamError
+			if errors.As(bootErr, &upstream) {
+				copy := *upstream
+				copy.Body = []byte(officialRedactToken(string(upstream.Body), token))
+				bootErr = &copy
+			}
+		}
 		return nil, officialBootFailure(bootErr)
 	}
 	// The official cold start records the directory without notifying the
@@ -440,9 +584,17 @@ func (r *officialRuntime) open(handle string, device antigravity.Device, source 
 	return account, nil
 }
 
-// officialBootFailure reports a failed cold start without the response body,
-// the device, the token, or the handle. An upstream answer keeps its status and
-// its machine-readable reason, neither of which names an account.
+// officialRedactToken replaces any verbatim occurrence of token with "***".
+func officialRedactToken(message, token string) string {
+	if token == "" || message == "" {
+		return message
+	}
+	return strings.ReplaceAll(message, token, "***")
+}
+
+// officialBootFailure reports a failed cold start without the device, the
+// handle, or any account identifier. An upstream answer keeps its status,
+// bounded machine reason, and redacted bounded upstream error detail.
 func officialBootFailure(err error) error {
 	var upstream *antigravity.UpstreamError
 	if !errors.As(err, &upstream) {
@@ -451,7 +603,11 @@ func officialBootFailure(err error) error {
 	if upstream.Status < 400 || upstream.Status > 599 {
 		return errOfficialBoot
 	}
-	return &officialBootStatus{Status: upstream.Status, Reason: officialSafeReason(upstream.Reason())}
+	return &officialBootStatus{
+		Status: upstream.Status,
+		Reason: officialSafeReason(upstream.Reason()),
+		Detail: api.ZProxyUpstreamMessage(upstream),
+	}
 }
 
 // officialSafeReason returns the machine reason when it is a bounded uppercase

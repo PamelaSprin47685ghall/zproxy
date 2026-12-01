@@ -4,6 +4,7 @@ import { mkdtemp, chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { redactErrorText } from "./error-redact.mjs";
 
 // The worker bounds one caller request. An official envelope repeats labels,
 // tools, and signatures on top of that request, so the worker applies its own
@@ -111,29 +112,54 @@ export async function readJsonBody(response, limit = MAX_JSON) {
       if (length > limit) throw new Error("The codec JSON body exceeds its limit.");
       chunks.push(next.value);
     }
-    if (!response.ok) throw Object.assign(new Error("The Antigravity codec rejected the request."),
-      { status: response.status === 400 ? 400 : 502, publicMessage: "The Antigravity codec rejected the request." });
     const bytes = new Uint8Array(length);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    if (!response.ok) {
+      const detail = new TextDecoder("utf-8").decode(bytes).slice(0, 2000);
+      throw Object.assign(new Error("The Antigravity codec rejected the request."),
+        { status: response.status === 400 ? 400 : 502, publicMessage: "The Antigravity codec rejected the request.", detail });
+    }
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch (error) { await reader.cancel(error).catch(() => {}); throw error; }
   finally { reader.releaseLock(); }
 }
 
 /**
- * Reduce one private official error reply to its status.
+ * Reduce one private official error reply to its status, after logging its
+ * bounded error body to stderr for local diagnosis.
  *
- * The worker answers an official route with a status, one fixed sentence, and
- * nothing else, and the sentence describes the private exchange rather than the
- * upstream. Only the status is taken here: the caller-facing sentence belongs
- * to the adapter that knows what the status means for this request, so no
- * worker body text is parsed, buffered, or repeated.
+ * The worker answers an official route with a status and one fixed sentence.
+ * Only the status enters the returned error; the caller-facing sentence still
+ * belongs to the adapter. The logged text excludes request data and headers.
  */
+async function readOfficialFailureBody(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      text += decoder.decode(next.value, { stream: true });
+      if (text.length >= 2000) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch {}
+  }
+  return `${text}${decoder.decode()}`.slice(0, 2000);
+}
+
 async function officialFailure(response) {
   const status = response.status >= 400 && response.status <= 599 ? response.status : 502;
-  try { await response.body?.cancel(); } catch {}
-  return Object.assign(new Error("The Antigravity codec rejected the request."), { status });
+  let text = "";
+  try {
+    text = await readOfficialFailureBody(response);
+    if (text) process.stderr.write(`zproxy-ag official failure status=${status} body=${JSON.stringify(redactErrorText(text))}\n`);
+  } catch {}
+  return Object.assign(new Error("The Antigravity codec rejected the request."), { status, detail: text });
 }
 
 /**

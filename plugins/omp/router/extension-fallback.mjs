@@ -11,6 +11,7 @@
 // rule lives in presets/adapters.json.
 
 import adapters from "../presets/adapters.json" with { type: "json" };
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { activePin, report } from "../shim/contracts.mjs";
 import * as hostBridge from "../shim/host-bridge.mjs";
 import { readJson } from "../shim/inbound.mjs";
@@ -151,15 +152,7 @@ const chunk = (model, delta, finish = null) => ({
 
 /** Mask credentials and addresses, then bound one upstream message. */
 function redactCause(value) {
-  if (typeof value !== "string" || value === "") return "";
-  return value
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 <redacted>")
-    .replace(/\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\b\s*[:=]\s*\S+/gi, "<redacted>")
-    .replace(/\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{8,}\b/g, "<redacted>")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_CAUSE_CHARS);
+  return redactErrorText(value, MAX_CAUSE_CHARS);
 }
 
 /** A leading HTTP status in a bare error message. */
@@ -333,13 +326,23 @@ async function consume(events, model, { stream, provider, signal }) {
           controller.close();
         } catch (caught) {
           const aborted = caught?.name === "AbortError";
-          if (!aborted && caught?.shimReported !== true) pluginStreamFailure(caught, { provider, model });
+          const failure = !aborted && caught?.shimReported !== true
+            ? pluginStreamFailure(caught, { provider, model })
+            : caught;
+          const detail = aborted
+            ? ""
+            : extractErrorText(
+                failure?.detail ?? failure?.error?.message ?? failure?.message ?? String(failure ?? ""),
+                1000,
+              );
           controller.enqueue(
             frame({
               error: {
                 type: "upstream_error",
                 code: aborted ? STREAM_ABORTED_CODE : STREAM_FAILED_CODE,
-                message: aborted ? "Extension provider stream aborted" : "Extension provider stream failed",
+                message: aborted
+                  ? "Extension provider stream aborted"
+                  : detail || "Extension provider stream failed",
               },
             }),
           );
@@ -474,16 +477,23 @@ export function withExtensionFallback(
       });
       return await convertChatResponse(path, response, body.model);
     } catch (error) {
+      const reason = reasonOf(error);
       if (error?.shimReported !== true && error?.shimAborted !== true) {
         report("lazy-router: extension provider request failed", {
           provider,
           model: body.model,
-          code: reasonOf(error).code,
+          code: reason.code,
         });
       }
+      const detail = extractErrorText(
+        error?.detail ?? error?.error?.message ?? error?.message ?? String(error ?? ""),
+        1000,
+      );
+      const status =
+        Number.isInteger(reason.status) && reason.status >= 400 && reason.status <= 599 ? reason.status : 502;
       return Response.json(
-        { error: { type: "upstream_error", message: "Extension provider request failed" } },
-        { status: 502, headers: { "cache-control": "no-store" } },
+        { error: { type: "upstream_error", message: detail || "Extension provider request failed" } },
+        { status, headers: { "cache-control": "no-store" } },
       );
     }
   };

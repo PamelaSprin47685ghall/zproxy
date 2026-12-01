@@ -134,6 +134,26 @@ func zproxyParse(raw []byte, path, provider string) (zproxyParsed, error) {
 	return parsed, err
 }
 
+// zproxyWidenGoogleOrigins expands family-only Google capsule origins to the
+// model-scoped origin format required by service.signatureOrigin.
+func zproxyWidenGoogleOrigins(signed service.ZProxySignatures, model antigravity.CatalogModel) {
+	if model.ModelProvider != antigravity.ProviderGoogle {
+		return
+	}
+	base := model.ID
+	for _, level := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+		if strings.HasSuffix(base, level) {
+			base = strings.TrimSuffix(base, level)
+			break
+		}
+	}
+	for signature, origin := range signed.Origins {
+		if origin == model.ModelProvider {
+			signed.Origins[signature] = origin + "/" + base
+		}
+	}
+}
+
 // zproxyPlan is shared by both ends. It does not resolve models or credentials.
 func zproxyPlan(parsed zproxyParsed, projection ZProxyModel, project, session string) (antigravity.Envelope, *service.ZProxyOutput, error) {
 	model, err := projection.catalog()
@@ -143,20 +163,7 @@ func zproxyPlan(parsed zproxyParsed, projection ZProxyModel, project, session st
 	// The service records an origin as the model family plus its catalog ID without a thinking
 	// level, and rejects a saved signature whose recorded origin differs. The capsule keeps only
 	// the family, so widen it here with the model this request targets.
-	if model.ModelProvider == antigravity.ProviderGoogle {
-		base := model.ID
-		for _, level := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
-			if strings.HasSuffix(base, level) {
-				base = strings.TrimSuffix(base, level)
-				break
-			}
-		}
-		for signature, origin := range parsed.signed.Origins {
-			if origin == model.ModelProvider {
-				parsed.signed.Origins[signature] = origin + "/" + base
-			}
-		}
-	}
+	zproxyWidenGoogleOrigins(parsed.signed, model)
 	prepared, output, err := service.ZProxyPrepare(parsed.generate, model, parsed.signed)
 	if err != nil {
 		return antigravity.Envelope{}, nil, err

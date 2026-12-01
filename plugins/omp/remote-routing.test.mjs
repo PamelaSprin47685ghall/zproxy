@@ -8,6 +8,10 @@ import { acquireProviderOptIn } from "./remote-opt-in.mjs";
 import { excludeBlockedAccounts, unpackRoutingResponse, packRoutingResponse, prioritizeDirectAccounts,
   antigravitySchedulable, planWithDirectRoutes, dropPrivateHeaders,
   planProvidersOfRoutes, createAccountCooldowns } from "./remote-routing.mjs";
+import { VERDICT_SOURCE } from "./router/attempt.mjs";
+import { formatForPath } from "./router/formats.mjs";
+import { HealthRegistry } from "./router/health.mjs";
+import { LazyRouter } from "./router/router.mjs";
 
 test("filtering drops only the benched account of a candidate list", () => {
   let now = 1_000;
@@ -579,10 +583,10 @@ test("a request-content refusal keeps one account and answers the caller 429", a
     expect(response.status).toBe(429);
     // One account, one attempt: a refusal is about the request, not the account.
     expect(sent).toEqual(["first-test-access"]);
-    // The private classification never reaches the caller.
+    // Keep the private classification header internal, but return the error body.
     expect(response.headers.has("x-zproxy-refusal")).toBe(false);
     const text = await response.text();
-    expect(text).not.toContain("official upstream");
+    expect(text).toContain("the official upstream rejected the request");
     expect(text).not.toContain("first-project");
     expect(text).not.toContain("fixture.invalid");
   } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
@@ -675,5 +679,271 @@ test("only 429 answers are classified, and their text never leaves the process",
       { status, headers: { "content-type": "application/json", ...headers } }));
     expect(response.status).toBe(status);
     expect(await response.text()).not.toContain("x-zproxy-refusal");
+  }
+});
+
+function buildTestRouter({ candidates, catalogMap, runAttemptFn, nowMs = Date.UTC(2026, 11, 1, 0, 0, 0) }) {
+  const health = new HealthRegistry({ now: () => nowMs });
+  const policy = {
+    routeNames: ["lazy/test"],
+    modelIdOf: (id) => id,
+    displayNameOf: (id) => id,
+    contextWindowOf: () => 8192,
+    maxOutputTokensOf: () => 1024,
+    maxInFlight: () => 0,
+    periodAt: () => "peak",
+    candidatesFor: () => candidates,
+  };
+  const catalog = {
+    ready: true,
+    gatewaySnapshotFresh: true,
+    host: new Map(),
+    find: (model) => catalogMap[model] ?? { contextWindow: 8192, input: ["text"], baseUrl: "http://fixture.invalid" },
+  };
+  const dispatcher = { run: runAttemptFn };
+  const router = new LazyRouter({
+    policy,
+    catalog,
+    health,
+    dispatcher,
+    faults: { take: () => undefined },
+    emit: () => {},
+    settings: { headerTimeoutMs: 1000, probeTimeoutMs: 1000, probeIntervalMs: 60_000 },
+    accountDirectory: { version: 1, all: () => [], tierOf: () => null },
+    planData: { routes: { "lazy/test": { contextWindow: 8192, maxOutputTokens: 1024 } } },
+    now: () => new Date(nowMs),
+  });
+  return { router, health };
+}
+
+async function serveTestRouter(router) {
+  const body = { model: "lazy/test", messages: [{ role: "user", content: "hello" }] };
+  const request = new Request("http://127.0.0.1/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return router.serve(formatForPath("/v1/chat/completions"), body, request);
+}
+
+test("router avoids duplicate provider prefix, skips same model on local 400, and fails over with full attempt aggregation", async () => {
+  const called = [];
+  const { router } = buildTestRouter({
+    candidates: [
+      { routeId: "lazy/test", provider: "google-antigravity", account: 1, unitKey: "google-antigravity/a1", model: "google-antigravity/gemini-4-argon", effort: "default" },
+      { routeId: "lazy/test", provider: "google-antigravity", account: 2, unitKey: "google-antigravity/a2", model: "google-antigravity/gemini-4-argon", effort: "default" },
+      { routeId: "lazy/test", provider: "backup", account: "default", unitKey: "backup/default", model: "bare-model", effort: "default" },
+    ],
+    catalogMap: {
+      "google-antigravity/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+      "bare-model": { contextWindow: 128_000, input: ["text"], baseUrl: "http://backup.invalid" },
+    },
+    runAttemptFn: async (attempt) => {
+      called.push(`${attempt.unit.key}:${attempt.model}`);
+      if (attempt.provider === "google-antigravity") {
+        // Uncontacted local 400 must NOT short-circuit other providers, but skips repeat accounts of the same model.
+        return {
+          verdict: {
+            ok: false,
+            status: 400,
+            source: VERDICT_SOURCE.GATEWAY,
+            message: "upstream 400 Bad Request",
+            detail: "local projection rejected for alice@example.com on projects/secret-p1",
+          },
+          upstreamContacted: false,
+        };
+      }
+      return {
+        verdict: {
+          ok: false,
+          status: 503,
+          source: VERDICT_SOURCE.UPSTREAM,
+          message: "upstream 503 Service Unavailable",
+          detail: "backup overloaded Bearer sk-secret1234567890",
+        },
+        upstreamContacted: true,
+      };
+    },
+  });
+  try {
+    const response = await serveTestRouter(router);
+    expect(response.status).toBe(503);
+    expect(called).toEqual(["google-antigravity/a1:google-antigravity/gemini-4-argon", "backup/default:bare-model"]);
+    const text = (await response.json()).error.message;
+    expect(text).toContain("google-antigravity/gemini-4-argon");
+    expect(text).not.toContain("google-antigravity/google-antigravity/");
+    expect(text).toContain("backup/bare-model");
+    expect(text).toContain("local projection rejected");
+    expect(text).toContain("backup overloaded");
+    expect(text).not.toContain("alice@example.com");
+    expect(text).not.toContain("secret-p1");
+    expect(text).not.toContain("sk-secret1234567890");
+  } finally {
+    router.dispose();
+  }
+});
+
+test("router reads context requirement and gateway rejection pattern from verdict.detail", async () => {
+  const called = [];
+  const { router } = buildTestRouter({
+    candidates: [
+      { routeId: "lazy/test", provider: "p1", account: "default", unitKey: "p1/default", model: "p1/small", effort: "default" },
+      { routeId: "lazy/test", provider: "p2", account: "default", unitKey: "p2/default", model: "p2/medium", effort: "default" },
+      { routeId: "lazy/test", provider: "p3", account: "default", unitKey: "p3/default", model: "p3/large", effort: "default" },
+    ],
+    catalogMap: {
+      "p1/small": { contextWindow: 32_000, input: ["text"], baseUrl: "http://p1.invalid" },
+      "p2/medium": { contextWindow: 64_000, input: ["text"], baseUrl: "http://p2.invalid" },
+      "p3/large": { contextWindow: 200_000, input: ["text"], baseUrl: "http://p3.invalid" },
+    },
+    runAttemptFn: async (attempt) => {
+      called.push(attempt.model);
+      if (attempt.model === "p1/small") {
+        return {
+          verdict: {
+            ok: false,
+            status: 400,
+            source: VERDICT_SOURCE.UPSTREAM,
+            message: "upstream 400 Bad Request",
+            detail: "Your messages resulted in 90000 tokens, exceeding model context.",
+          },
+          upstreamContacted: true,
+        };
+      }
+      return {
+        verdict: { ok: true, status: 200, source: VERDICT_SOURCE.UPSTREAM },
+        response: Response.json({
+          id: "chatcmpl-big",
+          object: "chat.completion",
+          model: "p3/large",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        }),
+        upstreamContacted: true,
+      };
+    },
+  });
+  try {
+    const response = await serveTestRouter(router);
+    expect(response.status).toBe(200);
+    // p2/medium (64k < 90k) must be skipped based on verdict.detail context requirement.
+    expect(called).toEqual(["p1/small", "p3/large"]);
+  } finally {
+    router.dispose();
+  }
+
+  // Verify upstream-contacted GenerateContentRequest.contents rejection matches verdict.detail and still fails over.
+  const called2 = [];
+  const { router: router2 } = buildTestRouter({
+    candidates: [
+      { routeId: "lazy/test", provider: "ag", account: 1, unitKey: "ag/1", model: "ag/m1", effort: "default" },
+      { routeId: "lazy/test", provider: "other", account: "default", unitKey: "other/default", model: "other/m2", effort: "default" },
+    ],
+    catalogMap: {
+      "ag/m1": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+      "other/m2": { contextWindow: 128_000, input: ["text"], baseUrl: "http://other.invalid" },
+    },
+    runAttemptFn: async (attempt) => {
+      called2.push(attempt.model);
+      if (attempt.model === "ag/m1") {
+        return {
+          verdict: {
+            ok: false,
+            status: 400,
+            source: VERDICT_SOURCE.UPSTREAM,
+            message: "upstream 400 Bad Request",
+            detail: "GenerateContentRequest.contents: contents is not specified",
+          },
+          upstreamContacted: true,
+        };
+      }
+      return {
+        verdict: { ok: true, status: 200, source: VERDICT_SOURCE.UPSTREAM },
+        response: Response.json({
+          id: "chatcmpl-ok",
+          object: "chat.completion",
+          model: "other/m2",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        }),
+        upstreamContacted: true,
+      };
+    },
+  });
+  try {
+    const response2 = await serveTestRouter(router2);
+    expect(response2.status).toBe(200);
+    expect(called2).toEqual(["ag/m1", "other/m2"]);
+  } finally {
+    router2.dispose();
+  }
+});
+
+test("router returns 400 only when every attempt is FAILURE.REQUEST, independent of order", async () => {
+  const runCase = async (verdicts) => {
+    let idx = 0;
+    const { router } = buildTestRouter({
+      candidates: verdicts.map((_, i) => ({
+        routeId: "lazy/test",
+        provider: `p${i}`,
+        account: "default",
+        unitKey: `p${i}/default`,
+        model: `p${i}/m${i}`,
+        effort: "default",
+      })),
+      catalogMap: Object.fromEntries(
+        verdicts.map((_, i) => [`p${i}/m${i}`, { contextWindow: 128_000, input: ["text"], baseUrl: `http://p${i}.invalid` }]),
+      ),
+      runAttemptFn: async () => verdicts[idx++],
+    });
+    try {
+      return await serveTestRouter(router);
+    } finally {
+      router.dispose();
+    }
+  };
+
+  const reqFail = {
+    verdict: { ok: false, status: 400, source: VERDICT_SOURCE.UPSTREAM, message: "upstream 400 Bad Request", detail: "bad schema" },
+    upstreamContacted: true,
+  };
+  const quotaFail = {
+    verdict: { ok: false, status: 429, source: VERDICT_SOURCE.UPSTREAM, message: "upstream 429 Too Many Requests", category: "quota", detail: "quota reached" },
+    upstreamContacted: true,
+  };
+
+  expect((await runCase([reqFail, quotaFail])).status).toBe(503);
+  expect((await runCase([quotaFail, reqFail])).status).toBe(503);
+  expect((await runCase([reqFail, reqFail])).status).toBe(400);
+});
+
+test("router reports redacted cooling reasons and ISO nextProbeAt when every candidate is cooling", async () => {
+  const nowMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const untilMs = nowMs + 15 * 60_000;
+  const { router, health } = buildTestRouter({
+    nowMs,
+    candidates: [
+      { routeId: "lazy/test", provider: "google-antigravity", account: 1, unitKey: "google-antigravity/a1", model: "google-antigravity/gemini-4-argon", effort: "default" },
+    ],
+    catalogMap: {
+      "google-antigravity/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+    },
+    runAttemptFn: async () => {
+      throw new Error("cooling candidate must not be invoked");
+    },
+  });
+  health.markDead("google-antigravity/a1", "google-antigravity/gemini-4-argon", {
+    reason: "quota: upstream 429 for hidden@example.com",
+    until: untilMs,
+  });
+  try {
+    const response = await serveTestRouter(router);
+    expect(response.status).toBe(503);
+    const message = (await response.json()).error.message;
+    expect(message).toContain("google-antigravity/gemini-4-argon");
+    expect(message).not.toContain("google-antigravity/google-antigravity/");
+    expect(message).toContain("quota: upstream 429");
+    expect(message).toContain(`until ${new Date(untilMs).toISOString()}`);
+    expect(message).not.toContain("hidden@example.com");
+  } finally {
+    router.dispose();
   }
 });

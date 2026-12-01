@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Antigravity2API/internal/antigravity"
 	"github.com/Mag1cFall/Antigravity2API/internal/service"
@@ -32,10 +35,117 @@ const (
 	zproxyOfficialUnknownModel   = "the selected model is not available"
 	zproxyOfficialModelMismatch  = "the selected model does not match the account catalog"
 	zproxyOfficialUnavailable    = "the official upstream is unavailable"
+	zproxyMaxErrorTextBytes      = 2000
+)
+
+var (
+	zproxyProjectRef    = regexp.MustCompile(`(?i)\bprojects/[a-z0-9][a-z0-9._:-]*`)
+	zproxyEmailAddress  = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	zproxyProjectNumber = regexp.MustCompile(`(?i)\b(consumer|project(?:[ _-]?(?:id|number))?)(\s*[:=]?\s*['"]?)[0-9]{6,}`)
+	zproxyBearerToken   = regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	zproxyGoogleToken   = regexp.MustCompile(`\bya29\.[A-Za-z0-9._~+/=-]+`)
+	zproxySecretField   = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|api_key|client_secret|authorization)"\s*:\s*")(?:\\.|[^"\\])*"`)
+	zproxyTierSuffixes  = []string{"-low", "-medium", "-high", "-xhigh", "-thinking"}
 )
 
 func zproxyOfficialError(status int, message string) error {
 	return &service.Error{Status: status, Message: message}
+}
+
+// ZProxySanitizeText redacts account identifiers and credential tokens, escapes
+// control characters, and bounds the result to at most 2000 valid UTF-8 bytes.
+func ZProxySanitizeText(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	text = zproxySecretField.ReplaceAllString(text, `${1}***"`)
+	text = zproxyProjectRef.ReplaceAllString(text, "projects/***")
+	text = zproxyEmailAddress.ReplaceAllString(text, "***")
+	text = zproxyProjectNumber.ReplaceAllString(text, "$1$2***")
+	text = zproxyBearerToken.ReplaceAllString(text, "$1***")
+	text = zproxyGoogleToken.ReplaceAllString(text, "***")
+	var out strings.Builder
+	for len(text) > 0 {
+		r, size := utf8.DecodeRuneInString(text)
+		var piece string
+		if r == utf8.RuneError && size == 1 {
+			piece = fmt.Sprintf("\\x%02x", text[0])
+		} else {
+			switch {
+			case r == '\n':
+				piece = `\n`
+			case r == '\r':
+				piece = `\r`
+			case r < 32 || r == 127:
+				piece = fmt.Sprintf("\\x%02x", r)
+			default:
+				piece = text[:size]
+			}
+		}
+		if out.Len()+len(piece) > zproxyMaxErrorTextBytes {
+			break
+		}
+		out.WriteString(piece)
+		text = text[size:]
+	}
+	return out.String()
+}
+
+// ZProxyUpstreamMessage extracts and sanitizes a bounded upstream error message
+// from err, or returns empty when err wraps no *antigravity.UpstreamError.
+func ZProxyUpstreamMessage(err error) string {
+	var upstream *antigravity.UpstreamError
+	if !errors.As(err, &upstream) {
+		return ""
+	}
+	return ZProxySanitizeText(upstream.Error())
+}
+
+// zproxyEffortLevel mirrors vendor/ag2api/internal/service/generate.go effortLevel
+// and also reports whether the caller explicitly disabled thinking.
+func zproxyEffortLevel(config antigravity.GenerationConfig) (effort string, thinkingDisabled bool) {
+	raw := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(config.ReasoningEffort)), "thinking_level_")
+	if raw == "none" {
+		return "low", true
+	}
+	switch raw {
+	case "minimal", "low":
+		return "low", false
+	case "medium":
+		return "medium", false
+	case "high":
+		return "high", false
+	case "xhigh", "max":
+		return "xhigh", false
+	}
+	if config.ThinkingBudget == nil || *config.ThinkingBudget < 0 {
+		return "", false
+	}
+	budget := *config.ThinkingBudget
+	disabled := budget == 0
+	switch {
+	case budget <= 1024:
+		return "low", disabled
+	case budget <= 8192:
+		return "medium", disabled
+	case budget <= 16384:
+		return "high", disabled
+	default:
+		return "xhigh", disabled
+	}
+}
+
+// ZProxyReadEffort parses the OpenAI chat request payload to extract the
+// normalized effort level and explicit thinking-disabled flag before account
+// model resolution runs.
+func ZProxyReadEffort(raw []byte, provider string) (effort string, thinkingDisabled bool, err error) {
+	parsed, err := zproxyParse(raw, "/v1/chat/completions", provider)
+	if err != nil {
+		return "", false, err
+	}
+	effort, thinkingDisabled = zproxyEffortLevel(parsed.generate.Config)
+	return effort, thinkingDisabled, nil
 }
 
 // zproxyOfficialSafe accepts text of a bounded byte length without control
@@ -53,15 +163,47 @@ func zproxyOfficialWireID(id string) string {
 	return strings.TrimPrefix(id, "models/")
 }
 
+func zproxyOfficialHasTierSuffix(id string) bool {
+	for _, suffix := range zproxyTierSuffixes {
+		if strings.HasSuffix(id, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// zproxyOfficialSameFamily accepts an exact wire ID match or, when the
+// projection names a bare family ID without an explicit tier suffix, a direct
+// tiered/thinking variant belonging to that family.
+func zproxyOfficialSameFamily(projectionID, modelID string) bool {
+	projID := zproxyOfficialWireID(projectionID)
+	entryID := zproxyOfficialWireID(modelID)
+	if projID == "" || entryID == "" {
+		return false
+	}
+	if projID == entryID {
+		return true
+	}
+	if zproxyOfficialHasTierSuffix(projID) {
+		return false
+	}
+	for _, suffix := range zproxyTierSuffixes {
+		if entryID == projID+suffix {
+			return true
+		}
+	}
+	return false
+}
+
 // zproxyOfficialEntry checks the catalog entry of the selected account against
 // the public projection. The selected model is the identity the caller asked
-// for and the entry the request is sent as, so the two ids must name one model;
-// a projection that names another model would answer with one model's output
-// under another model's name. The family and the wire enum must match too, and
-// the account must not have disabled the entry. The entry itself stays the
-// source of every model field it sets: a projected limit never replaces the
-// metadata the account actually returned, and the only projected value that
-// reaches the request is a thinking field the entry leaves unset, which
+// for and the entry the request is sent as, so the entry must name the same
+// model or (for a bare projection) a direct tier/thinking variant of that
+// family. The family provider and wire enum must match too, and the account
+// must not have disabled the entry. The entry itself stays the source of every
+// model field it sets: a projected limit never replaces the metadata the
+// account actually returned, and the only projected value that reaches the
+// request is a thinking field the entry leaves unset, which
 // zproxyOfficialRequestModel fills in.
 func zproxyOfficialEntry(projection ZProxyModel, model antigravity.CatalogModel) error {
 	if model.ID == "" || !zproxyOfficialSafe(model.ID, 256) ||
@@ -71,7 +213,7 @@ func zproxyOfficialEntry(projection ZProxyModel, model antigravity.CatalogModel)
 	if zproxyFamily(model.ModelProvider) == "" || model.ModelProvider != projection.ModelProvider {
 		return zproxyOfficialError(400, zproxyOfficialModelMismatch)
 	}
-	if zproxyOfficialWireID(projection.ID) != zproxyOfficialWireID(model.ID) {
+	if !zproxyOfficialSameFamily(projection.ID, model.ID) {
 		return zproxyOfficialError(400, zproxyOfficialModelMismatch)
 	}
 	// The projection carries the wire enum the caller's catalog chose and the
@@ -94,20 +236,27 @@ func zproxyOfficialEntry(projection ZProxyModel, model antigravity.CatalogModel)
 }
 
 // zproxyOfficialPrepared maps a request-rule failure. The pinned rules return
-// *service.Error for client faults, so this function keeps that status while
-// hiding the message.
+// *service.Error for client faults, so this function preserves the status and
+// sanitized real message, falling back to zproxyOfficialInvalidRequest only
+// when the fault message is empty.
 func zproxyOfficialPrepared(err error) error {
 	var fault *service.Error
 	if errors.As(err, &fault) && fault.Status >= 400 && fault.Status <= 599 {
-		return zproxyOfficialError(fault.Status, zproxyOfficialInvalidRequest)
+		msg := ZProxySanitizeText(fault.Message)
+		if msg == "" {
+			msg = zproxyOfficialInvalidRequest
+		}
+		return zproxyOfficialError(fault.Status, msg)
 	}
 	return zproxyOfficialError(400, zproxyOfficialInvalidRequest)
 }
 
-// zproxyOfficialComposition maps a composer failure to the fixed unavailable
-// sentence. The official composer filters the client text the upstream rejects
-// and only fails when its own template cannot run.
-func zproxyOfficialComposition(error) error {
+// zproxyOfficialComposition maps a composer failure, propagating any redacted
+// upstream error body and falling back to the fixed unavailable sentence.
+func zproxyOfficialComposition(err error) error {
+	if msg := ZProxyUpstreamMessage(err); msg != "" {
+		return zproxyOfficialError(503, msg)
+	}
 	return zproxyOfficialError(503, zproxyOfficialUnavailable)
 }
 
@@ -209,6 +358,10 @@ func ZProxyOfficialPrepare(ctx context.Context, raw []byte, projection ZProxyMod
 	// model this call sends is the entry with a thinking field it leaves unset
 	// filled from the projection.
 	requested := zproxyOfficialRequestModel(projection, officialModel)
+	// The capsule stores only the model family, while Google signature origins
+	// include the base catalog ID. Widen family-only Google origins to match the
+	// resolved target model so valid next-turn thought signatures are restored.
+	zproxyWidenGoogleOrigins(parsed.signed, requested)
 	// The output rules belong to the decode stage, not to envelope assembly. ZProxyDecode
 	// applies them to the raw upstream body with the same pinned request rules.
 	prepared, _, err := service.ZProxyPrepare(request, requested, parsed.signed)

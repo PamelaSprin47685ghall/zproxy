@@ -1,6 +1,7 @@
 // Retain OMP request shaping and auth. Transfer the successful body before its parser can read it.
 import { randomUUID } from "node:crypto";
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 
 async function* terminalEvents(message) {
@@ -67,9 +68,12 @@ function streamError(value, classifyError) {
   const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code
     : quota || /rate|resource_exhausted|429/.test(type) ? 429
     : /permission|forbidden|403/.test(type) ? 403 : /auth|401/.test(type) ? 401 : 502;
+  const detail = extractErrorText(payload, MAX_ERROR_DETAIL_CHARS);
+  const message = detail || "The upstream stream returned an error.";
   return {
     quota,
-    response: new Response(JSON.stringify({ error: { type: quota ? "insufficient_quota" : "upstream_error", message: "The upstream stream returned an error." } }),
+    detail,
+    response: new Response(JSON.stringify({ error: { type: quota ? "insufficient_quota" : "upstream_error", message, ...(detail ? { detail } : {}) } }),
       { status, headers: { "Content-Type": "application/json", ...(quota ? { "x-should-retry": "false" } : {}) } }),
   };
 }
@@ -120,14 +124,21 @@ export async function rejectedResponse(response, signal, timeoutMs) {
     text: bytes.toString("utf8") };
 }
 
+const RESPONSE_TOOL_ITEM_TYPES = new Set(["function_call", "custom_tool_call", "computer_call"]);
+
 function useful(value) {
   const data = value?.response ?? value;
   if (!data || typeof data !== "object") return false;
-  if (value.type === "done" || /(?:completed|message_stop)$/.test(value.type ?? "")) return true;
+  if (value.type === "done" || value.type === "response.done" || value.type === "response.incomplete"
+      || /(?:completed|message_stop)$/.test(value.type ?? "")) return true;
   if (typeof value.delta === "string" && value.delta.length) return true;
   if (value.delta?.text || value.delta?.thinking || value.delta?.partial_json) return true;
   if (value.type === "content_block_start" && value.content_block?.type === "tool_use") return true;
-  if (value.type === "response.output_item.added" && value.item?.type === "function_call") return true;
+  if (value.type === "response.function_call_arguments.done"
+      || value.type === "response.custom_tool_call_input.done") return true;
+  if (value.type === "response.output_item.added" && RESPONSE_TOOL_ITEM_TYPES.has(value.item?.type)) return true;
+  if (value.type === "response.output_item.done" && value.item && typeof value.item === "object"
+      && (RESPONSE_TOOL_ITEM_TYPES.has(value.item.type) || value.item.type === "message")) return true;
   if (data.choices?.some(choice => choice.finish_reason || choice.delta?.content || choice.delta?.reasoning_content
       || choice.delta?.reasoning || choice.delta?.tool_calls?.length)) return true;
   return data.candidates?.some(candidate => candidate.finishReason || candidate.content?.parts?.some(part =>
@@ -151,7 +162,7 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
         for (const name of ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-after"]) {
           if (response.headers.has(name)) found.response.headers.set(name, response.headers.get(name));
         }
-        return { error: found.response, quota: found.quota };
+        return { error: found.response, quota: found.quota, detail: found.detail };
       }
       if (useful(value) || acceptEvent(value)) {
         return { response: new Response(new ReadableStream({
@@ -188,8 +199,9 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
       if (decided) return decided;
     }
     reader.releaseLock();
-    return { error: new Response(JSON.stringify({ error: { message: "The upstream stream ended before a result." } }),
-      { status: 502, headers: { "Content-Type": "application/json" } }) };
+    const emptyMessage = "The upstream stream ended before a result.";
+    return { error: new Response(JSON.stringify({ error: { message: emptyMessage } }),
+      { status: 502, headers: { "Content-Type": "application/json" } }), detail: emptyMessage };
   } catch (error) {
     try { await reader.cancel(error); } finally { reader.releaseLock(); }
     throw error;
@@ -344,7 +356,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           const quota = observer.classifyError
             ? observer.classifyError(firstRejected.text) === "quota"
             : quotaWording(firstRejected.text);
-          lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error" };
+          const detail = extractErrorText(firstRejected.text, MAX_ERROR_DETAIL_CHARS);
+          lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error", ...(detail ? { detail } : {}) };
           if (!quota) return firstRejected.response;
           const retryHeaders = new Headers(firstRejected.response.headers);
           retryHeaders.set("x-should-retry", "false");
@@ -356,7 +369,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         const quota = observer.classifyError
           ? observer.classifyError(rejected.text) === "quota"
           : quotaWording(rejected.text);
-        lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error" };
+        const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
+        lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error", ...(detail ? { detail } : {}) };
         if (!quota) return rejected.response;
         const headers = new Headers(rejected.response.headers);
         headers.set("x-should-retry", "false");
@@ -373,11 +387,13 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
               : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
             if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
               await response.body?.cancel().catch(() => {});
+              const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
+              const message = detail || "The upstream response returned a quota error.";
               const quotaError = Response.json(
-                { error: { type: "insufficient_quota", message: "The upstream response returned a quota error." } },
+                { error: { type: "insufficient_quota", message, ...(detail ? { detail } : {}) } },
                 { status: 429, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
               );
-              lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota" };
+              lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota", ...(detail ? { detail } : {}) };
               return quotaError;
             }
           }
@@ -390,6 +406,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         lastFailure = {
           ...publicFailure(admitted.error),
           type: admitted.quota ? "insufficient_quota" : "upstream_error",
+          ...(admitted.detail ? { detail: admitted.detail } : {}),
         };
         return admitted.error;
       }
@@ -432,8 +449,12 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           }
           return Response.json(encodeResponse(message, turn.parsed.modelId));
         }
-        const { type = "upstream_error", ...init } = lastFailure ?? { status: 502 };
-        return Response.json({ error: { type, message: "The upstream request failed before a response was transferred." } }, init);
+        const { type = "upstream_error", detail: failureDetail, ...init } = lastFailure ?? { status: 502 };
+        const terminalDetail = typeof terminal?.errorMessage === "string" && terminal.errorMessage
+          ? extractErrorText(terminal.errorMessage, MAX_ERROR_DETAIL_CHARS) : "";
+        const detail = failureDetail || terminalDetail || undefined;
+        const message = detail || "The upstream request failed before a response was transferred.";
+        return Response.json({ error: { type, message, ...(detail ? { detail } : {}) } }, init);
       }
       const { response, recipe } = outcome.raw;
       const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";

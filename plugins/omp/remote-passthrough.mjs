@@ -6,6 +6,7 @@ import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { mapRequestToolIds } from "./contract.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { admit, rejectedResponse, timeoutRead } from "./remote-handoff.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { createUsageTap } from "./router/router.mjs";
@@ -68,9 +69,15 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
         try {
           observer.onContact?.(url);
           let response = await fetch(url, { method: "POST", headers, body: json, signal: controller.signal, timeout: false });
+          let quotaResponse = false;
           if (response.ok && /text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
             const checked = await admit(response, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
-            response = checked.response ?? checked.error;
+            if (checked.error) {
+              response = checked.error;
+              quotaResponse = checked.quota === true;
+            } else {
+              response = checked.response;
+            }
           } else if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
             const text = await errorSnippet(response, 65536);
             let parsed;
@@ -81,8 +88,11 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
                 : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
               if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
                 await response.body?.cancel().catch(() => {});
+                quotaResponse = true;
+                const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
+                const message = detail || "The upstream response returned a quota error.";
                 response = Response.json(
-                  { error: { type: "insufficient_quota", message: "The upstream response returned a quota error." } },
+                  { error: { type: "insufficient_quota", message, ...(detail ? { detail } : {}) } },
                   { status: 429, headers: { "Content-Type": "application/json" } },
                 );
               }
@@ -90,8 +100,9 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
           }
           if (response.ok) return response;
           const rejected = await rejectedResponse(response, controller.signal, config.headerTimeoutMs);
-          const type = observer.classifyError?.(rejected.text) === "quota" ? "insufficient_quota" : "upstream_error";
-          failure = { status: response.status, type, retryAfter: response.headers.get("retry-after") };
+          const type = quotaResponse || observer.classifyError?.(rejected.text) === "quota" ? "insufficient_quota" : "upstream_error";
+          const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
+          failure = { status: response.status, type, retryAfter: response.headers.get("retry-after"), ...(detail ? { detail } : {}) };
           throw Object.assign(new Error(rejected.text), { status: response.status, headers: response.headers });
         } finally { clearTimeout(deadline); }
       }, { signal: controller.signal, isAuthError: error => [401, 402, 403, 429].includes(error?.status) });
@@ -124,12 +135,19 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
           try { await reader.cancel(reason); } finally { try { reader.releaseLock(); } catch {} }
         },
       }, { highWaterMark: 0 }), { status: response.status, headers });
-    } catch {
+    } catch (error) {
       finish();
       const headers = new Headers({ "content-type": "application/json" });
       if (failure?.retryAfter?.length <= 128) headers.set("retry-after", failure.retryAfter);
-      return Response.json({ error: { type: failure?.type ?? "upstream_error", message: "The OpenAI shortcut request failed." } },
-        { status: failure?.status >= 400 && failure.status <= 599 ? failure.status : 502, headers });
+      const status = failure?.status >= 400 && failure.status <= 599
+        ? failure.status
+        : (error?.status >= 400 && error.status <= 599 ? error.status : 502);
+      const detail = failure?.detail
+        || (error instanceof Error && error.message ? extractErrorText(error.message, MAX_ERROR_DETAIL_CHARS) : "")
+        || undefined;
+      const message = detail || "The OpenAI shortcut request failed.";
+      return Response.json({ error: { type: failure?.type ?? "upstream_error", message, ...(detail ? { detail } : {}) } },
+        { status, headers });
     }
   };
 }

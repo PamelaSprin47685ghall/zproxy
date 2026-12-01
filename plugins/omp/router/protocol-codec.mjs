@@ -1020,7 +1020,132 @@ export function responsesSseAsChat(response, model) {
   if (!response.body) return response;
   let opened = false;
   let done = false;
-  const calls = new Map();
+  let nextIndex = 0;
+  let emittedToolCalls = false;
+  const toolStates = new Set();
+  const byOutputIndex = new Map();
+  const byItemId = new Map();
+  const byCallId = new Map();
+
+  const emitChunk = (emitBytes, delta, end = null) => {
+    emitBytes(serializeSseFrame({ data: chatChunk(model, delta, end) }));
+  };
+  const emitToolStart = (emitBytes, state, argumentsText) => {
+    state.opened = true;
+    emittedToolCalls = true;
+    state.sent = argumentsText;
+    emitChunk(emitBytes, {
+      tool_calls: [
+        {
+          index: state.wireIndex,
+          id: state.callId,
+          type: "function",
+          function: { name: state.name, arguments: argumentsText },
+        },
+      ],
+    });
+  };
+  const closeToolCall = (emitBytes, state, fallback = "{}") => {
+    if (!state || state.opened) return;
+    emitToolStart(emitBytes, state, state.seed || fallback);
+  };
+  const emitToolArguments = (emitBytes, state, text) => {
+    if (!state) return;
+    if (!state.opened) {
+      let initial = text;
+      if (state.seed) {
+        if (state.seed.trim() === "{}" && text.trimStart().startsWith("{")) initial = text;
+        else if (text.startsWith(state.seed)) initial = text;
+        else initial = `${state.seed}${text}`;
+      }
+      emitToolStart(emitBytes, state, initial);
+      return;
+    }
+    if (!text) return;
+    state.sent += text;
+    emitChunk(emitBytes, { tool_calls: [{ index: state.wireIndex, function: { arguments: text } }] });
+  };
+  const settleArguments = (emitBytes, state, authoritative, { finalize = false } = {}) => {
+    if (!state || typeof authoritative !== "string") return;
+    if (!authoritative.trim()) {
+      if (finalize) {
+        state.settled = true;
+        closeToolCall(emitBytes, state);
+      }
+      return;
+    }
+    if (!state.opened) {
+      state.settled = true;
+      closeToolCall(emitBytes, state, authoritative);
+      return;
+    }
+    if (authoritative === state.sent) {
+      state.settled = true;
+      return;
+    }
+    if (state.sent.trim().length === 0) {
+      state.settled = true;
+      emitToolArguments(emitBytes, state, authoritative);
+      return;
+    }
+    if (authoritative.startsWith(state.sent)) {
+      state.settled = true;
+      emitToolArguments(emitBytes, state, authoritative.slice(state.sent.length));
+    }
+  };
+  const indexState = (state) => {
+    toolStates.add(state);
+    if (typeof state.outputIndex === "number") byOutputIndex.set(state.outputIndex, state);
+    if (state.itemId) byItemId.set(state.itemId, state);
+    if (state.callId) byCallId.set(state.callId, state);
+  };
+  const findState = (event, item) => {
+    const eventItem = item ?? event.item;
+    const itemId = eventItem?.id ?? event.item_id;
+    const callId = eventItem?.call_id ?? event.call_id;
+    const outputIndex = event.output_index ?? eventItem?.output_index;
+    if (callId) {
+      const found = byCallId.get(callId);
+      if (found) return found;
+    }
+    if (itemId) {
+      const found = byItemId.get(itemId);
+      if (found) return found;
+    }
+    if (typeof outputIndex === "number") {
+      const found = byOutputIndex.get(outputIndex);
+      if (found && (itemId === undefined || found.itemId === undefined || found.itemId === itemId)) return found;
+    }
+    return undefined;
+  };
+  const registerState = (event, item) => {
+    if (toolStates.size >= MAX_TOOL_STATES) return undefined;
+    const eventItem = item ?? event.item;
+    const itemId = eventItem?.id ?? event.item_id;
+    const callId = eventItem?.call_id ?? event.call_id;
+    const state = {
+      wireIndex: nextIndex++,
+      outputIndex: event.output_index ?? eventItem?.output_index,
+      itemId,
+      callId: callId || itemId || mintedId("call_"),
+      name: typeof eventItem?.name === "string" ? eventItem.name : "",
+      seed: typeof eventItem?.arguments === "string" ? eventItem.arguments : "",
+      sent: "",
+      opened: false,
+      settled: false,
+    };
+    indexState(state);
+    return state;
+  };
+  const touchState = (state, item) => {
+    if (!state) return state;
+    if (typeof item?.name === "string" && item.name) state.name = item.name;
+    if (item?.call_id) state.callId = item.call_id;
+    if (item?.id && !state.itemId) state.itemId = item.id;
+    if (typeof item?.arguments === "string" && item.arguments && !state.opened) state.seed = item.arguments;
+    indexState(state);
+    return state;
+  };
   const body = transformSseStream(response.body, {
     onFrame(frame, emitBytes) {
       const event = frame.json();
@@ -1031,9 +1156,7 @@ export function responsesSseAsChat(response, model) {
       }
       const type = event?.type ?? frame.event ?? "";
       if (type === "response.output_item.added" && event.item?.type === "function_call") {
-        if (calls.size < MAX_TOOL_STATES) {
-          calls.set(event.output_index, { id: event.item.call_id, name: event.item.name });
-        }
+        touchState(findState(event) ?? registerState(event), event.item);
       }
       if (type === "response.output_text.delta" && typeof event.delta === "string") {
         emitBytes(serializeSseFrame({ data: chatChunk(model, { content: event.delta }) }));
@@ -1045,26 +1168,37 @@ export function responsesSseAsChat(response, model) {
         emitBytes(serializeSseFrame({ data: chatChunk(model, { reasoning_content: event.delta }) }));
       }
       if (type === "response.function_call_arguments.delta") {
-        const call = calls.get(event.output_index);
-        if (call) {
-          emitBytes(
-            serializeSseFrame({
-              data: chatChunk(model, {
-                tool_calls: [
-                  {
-                    index: event.output_index,
-                    id: call.id,
-                    type: "function",
-                    function: { name: call.name, arguments: event.delta ?? "" },
-                  },
-                ],
-              }),
-            }),
-          );
+        const state = findState(event) ?? registerState(event);
+        if (typeof event.delta === "string" && event.delta) emitToolArguments(emitBytes, state, event.delta);
+      }
+      if (type === "response.function_call_arguments.done") {
+        settleArguments(emitBytes, findState(event) ?? registerState(event), event.arguments);
+      }
+      if (type === "response.output_item.done" && event.item?.type === "function_call") {
+        const state = touchState(findState(event) ?? registerState(event), event.item);
+        if (typeof event.item.arguments === "string") settleArguments(emitBytes, state, event.item.arguments, { finalize: true });
+        else if (state) {
+          state.settled = true;
+          closeToolCall(emitBytes, state);
         }
       }
-      if (type === "response.completed" && !done) {
-        emitBytes(serializeSseFrame({ data: chatChunk(model, {}, calls.size ? "tool_calls" : "stop") }));
+      if (
+        !done &&
+        (type === "response.completed" || type === "response.incomplete" || type === "response.done")
+      ) {
+        for (const item of event.response?.output ?? []) {
+          if (item?.type !== "function_call") continue;
+          const state = touchState(findState({ item }, item) ?? registerState({ item }, item), item);
+          settleArguments(emitBytes, state, item.arguments, { finalize: true });
+        }
+        for (const state of toolStates) closeToolCall(emitBytes, state);
+        const end = emittedToolCalls
+          ? "tool_calls"
+          : event.response?.status === "incomplete" &&
+              event.response.incomplete_details?.reason === "max_output_tokens"
+            ? "length"
+            : "stop";
+        emitChunk(emitBytes, {}, end);
         const usage = usageOf(event.response?.usage);
         if (usage) emitBytes(serializeSseFrame({ data: { id: "shim_response", model, choices: [], usage } }));
         emitBytes(serializeSseFrame({ data: "[DONE]" }));
@@ -1085,6 +1219,7 @@ export function responsesSseAsChat(response, model) {
         emitBytes(serializeSseFrame({ data: chatChunk(model, { role: "assistant" }) }));
       }
       if (!done) {
+        for (const state of toolStates) closeToolCall(emitBytes, state);
         emitBytes(
           serializeSseFrame({
             data: {

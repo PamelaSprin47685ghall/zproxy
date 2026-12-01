@@ -19,6 +19,7 @@ import { createPassthrough } from "./remote-passthrough.mjs";
 import { createAgWorker } from "./ag-worker.mjs";
 import { acquireProviderOptIn } from "./remote-opt-in.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
 import { buildPublicSummary, encodePublicSummary } from "./router/status-page/public-summary.mjs";
 
@@ -28,6 +29,21 @@ const CONFIG_KEYS = new Set(["version", "authDatabase", "modelsFile", "modelCach
   "disabledProviders", "discovery", "refreshMs", "headerTimeoutMs", "idleTimeoutMs", "maxRequestBytes",
   "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders", "antigravity2api"]);
 const utf8 = new TextEncoder();
+
+function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
+  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : fallbackStatus;
+  const raw = typeof error?.detail === "string" && error.detail ? error.detail
+    : error instanceof Error && error.message ? error.message
+    : typeof error === "string" ? error : "";
+  const detail = raw ? extractErrorText(raw, MAX_ERROR_DETAIL_CHARS) : "";
+  const message = detail || fallbackMessage;
+  process.stderr.write(`zproxy-omp remote error status=${status}: ${JSON.stringify(message)}\n`);
+  return Response.json({ error: {
+    type: status < 500 ? "invalid_request_error" : "upstream_error",
+    message,
+    ...(detail ? { detail } : {}),
+  } }, { status });
+}
 
 function applyMistralRequestOptions({ model, options, parsed }) {
   if (model.provider !== "mistral" || model.api !== "openai-completions") return;
@@ -293,7 +309,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           // answer crosses. Never let an account-status reply reach the caller.
           if (!routing) result = await sanitizeDirectResponse(result);
         }
-        catch { result = Response.json({ error: "OMP request failed." }, { status: 502 }); }
+        catch (error) { result = remoteErrorResponse(error, "OMP request failed.", 502); }
         const release = () => { active.delete(controller); request.signal.removeEventListener("abort", onAbort); };
         if (url.pathname === "/v1/completions" && result.ok && result.headers.get("x-zproxy-decode") !== "1") {
           try {
@@ -301,9 +317,9 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
               ? legacyStream(result.body)
               : JSON.stringify(legacyResponse(await readBody(result, 134217728)));
             result = new Response(converted, { status: result.status, headers: result.headers });
-          } catch {
+          } catch (error) {
             release();
-            return Response.json({ error: "The remote fallback could not encode this completion." }, { status: 502 });
+            return remoteErrorResponse(error, "The remote fallback could not encode this completion.", 502);
           }
         }
         if (!result.body) { release(); return result; }
@@ -415,7 +431,7 @@ async function main() {
         }
         return chunkedResponse(await app.handle(request));
       },
-      error() { return chunkedResponse(Response.json({ error: "OMP request failed." }, { status: 502 })); },
+      error(err) { return chunkedResponse(remoteErrorResponse(err, "OMP request failed.", 502)); },
     });
     await chmod(socket, 0o600);
     process.on("SIGTERM", () => { void stop(); });

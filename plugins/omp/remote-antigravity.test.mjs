@@ -161,6 +161,62 @@ test("refuses unknown accounts, missing account tiers, and non-chat model famili
   expect(antigravityModel({ ...model, identity: { class: "gpt-oss" } }, {}, { projectId: "fixture" }).family).toBe("openai");
 });
 
+test("keeps bare logical id when effortRouting and accountProfiles are absent", () => {
+  const bare = { ...model, requestModelId: undefined,
+    thinking: { mode: "google-level", efforts: ["low", "medium", "high"], requiresEffort: true } };
+  for (const effort of ["low", "medium", "high"]) {
+    const catalog = antigravityModel(bare, { reasoning_effort: effort }, { projectId: "fixture" }).catalog;
+    expect(catalog.id).toBe("gemini-fixture");
+  }
+  // Flash-lite with explicit effort must never blindly synthesize -low/-medium/-high without accountProfiles.
+  const flashLite = { ...model, id: "gemini-3.1-flash-lite", requestModelId: undefined,
+    thinking: { mode: "google-level", efforts: ["minimal", "low", "medium", "high"], requiresEffort: true } };
+  for (const [effort, expectedLevel] of [["low", 1], ["medium", 2], ["high", 3]]) {
+    const catalog = antigravityModel(flashLite, { reasoning_effort: effort }, { projectId: "fixture" }).catalog;
+    expect(catalog.id).toBe("gemini-3.1-flash-lite");
+    expect(catalog.thinkingLevel).toBe(expectedLevel);
+  }
+  // antigravity-cli and unknown providers also stay bare without accountProfiles.
+  for (const provider of ["antigravity-cli", "other-provider"]) {
+    const catalog = antigravityModel({ ...bare, provider }, { reasoning_effort: "low" }, { projectId: "fixture" }).catalog;
+    expect(catalog.id).toBe("gemini-fixture");
+  }
+});
+
+test("precise splice follows account wire-profile keys, not efforts alone", () => {
+  const bare = { ...model, requestModelId: undefined,
+    thinking: { mode: "google-level", efforts: ["low", "medium", "high"], requiresEffort: true } };
+  // positive: tiered profile -> tiered id (using account-backed identity)
+  const tiered = { ...bare, accountAccess: { "f@x": { antigravityWireProfiles: {
+    "gemini-fixture-low": { maxOutputTokens: 2048, thinkingLevel: "LOW" } } } } };
+  expect(antigravityModel(tiered, { reasoning_effort: "low" }, { email: "f@x" }).catalog.id).toBe("gemini-fixture-low");
+  // positive: antigravity-cli tiered profile -> tiered id
+  const cliTiered = { ...tiered, provider: "antigravity-cli" };
+  expect(antigravityModel(cliTiered, { reasoning_effort: "low" }, { email: "f@x" }).catalog.id).toBe("gemini-fixture-low");
+  // negative: no account profiles -> keep bare logical id for Go live catalog resolution
+  expect(antigravityModel(bare, { reasoning_effort: "medium" }, { projectId: "fixture" }).catalog.id).toBe("gemini-fixture");
+  // negative: bare profile -> keep bare (counterexample: efforts must not force suffix)
+  const bareProfile = { ...bare, accountAccess: { "f@x": { antigravityWireProfiles: {
+    "gemini-fixture": { maxOutputTokens: 2048, thinkingLevel: "LOW" } } } } };
+  expect(antigravityModel(bareProfile, { reasoning_effort: "low" }, { email: "f@x" }).catalog.id).toBe("gemini-fixture");
+  // negative: neither bare nor tiered profile -> stays bare, then 403 tier gate
+  const neitherProfile = { ...bare, accountAccess: { "f@x": { antigravityWireProfiles: { other: {} } } } };
+  expect(() => antigravityModel(neitherProfile, { reasoning_effort: "low" }, { email: "f@x" }))
+    .toThrow("does not have this Antigravity model tier");
+  // Requested low is clamped to the supported high effort before checking account profiles.
+  const clampedTiered = { ...bare, thinking: { ...bare.thinking, efforts: ["high"] },
+    accountAccess: { "f@x": { antigravityWireProfiles: {
+      "gemini-fixture-high": { maxOutputTokens: 2048, thinkingLevel: "HIGH" } } } } };
+  expect(antigravityModel(clampedTiered, { reasoning_effort: "low" }, { email: "f@x" }).catalog.id).toBe("gemini-fixture-high");
+});
+
+test("maps minimal thinking to the official low level", () => {
+  const selected = { ...model, id: "gemini-flash-lite", requestModelId: undefined,
+    thinking: { mode: "google-level", efforts: ["minimal", "low", "high"], requiresEffort: true } };
+  expect(antigravityModel(selected, { reasoning_effort: "minimal" }, { projectId: "fixture" }).catalog)
+    .toMatchObject({ id: "gemini-flash-lite", thinkingLevel: 1 });
+});
+
 test("reasoning none disables only a catalog route that can turn thinking off", () => {
   const mandatory = antigravityModel(model, { reasoning_effort: "none" }, { projectId: "fixture" }).catalog;
   expect(mandatory.id).toBe("gemini-fixture-low");
@@ -194,38 +250,44 @@ test("refreshes only the selected credential on 401 and re-prepares for that ret
   expect(other.seen.sent).toHaveLength(1);
 });
 
-test("preserves refusal status without extra account attempts or secret error bodies", async () => {
+test("preserves refusal status and redacted real error bodies without leaking credentials", async () => {
   for (const status of [403, 429]) {
-    const source = fixture({ send: () => Response.json({ error: { message: "private account secret" } }, { status }) });
+    const source = fixture({ send: () => Response.json({ error: {
+      message: "upstream refused projects/secret-proj for first@fixture.invalid Bearer ya29.secret_token_value_123456",
+    } }, { status }) });
     const response = await source.invoke();
     expect(response.status).toBe(status);
     expect(response.headers.has("x-zproxy-decode")).toBe(false);
-    const body = await response.text();
-    expect(body).not.toContain("private account secret");
-    expect(body).not.toContain("fixture-access");
+    const body = await response.json();
+    expect(body.error.message).toContain("upstream refused projects/***");
+    expect(body.error.detail).toContain("upstream refused projects/***");
+    expect(JSON.stringify(body)).not.toMatch(/fixture-access|secret-proj|first@fixture\.invalid|ya29\.secret_token_value/);
     expect(source.seen.sent).toHaveLength(1);
     expect(source.seen.resolved).toHaveLength(0);
     expect(source.seen.holds).toBe(0);
   }
   const inBand = fixture({ send: () => stream(sse({ error: { code: 429, message: "private stream rejection" } })) });
-  expect((await inBand.invoke()).status).toBe(429);
+  const inBandResponse = await inBand.invoke();
+  expect(inBandResponse.status).toBe(429);
+  const inBandBody = await inBandResponse.json();
+  expect(inBandBody.error.message).toContain("private stream rejection");
+  expect(inBandBody.error.detail).toContain("private stream rejection");
   expect(inBand.seen.sent).toHaveLength(1);
 });
 
-test("forwards the worker's private refusal classification without letting it reach the caller", async () => {
+test("forwards the worker's private refusal classification while exposing redacted real error text", async () => {
   // The worker reports one request-content refusal privately. The adapter keeps
-  // the public 429 and its own fixed sentence, and it repeats the classification
-  // only on the private hop, where the router reads it and skips account
-  // accounting. A genuine quota 429 carries no classification.
+  // the public 429 and repeats the classification on the private hop so the
+  // router skips account accounting while returning the real error text.
   const refused = fixture({ send: () => Response.json({ error: { type: "rate_limit_error", message: "private refusal" } },
     { status: 429, headers: { "x-zproxy-refusal": "request" } }) });
   const refusal = await refused.invoke();
   expect(refusal.status).toBe(429);
   expect(refusal.headers.get("x-zproxy-refusal")).toBe("request");
   expect(refusal.headers.has("x-zproxy-decode")).toBe(false);
-  const refusalBody = await refusal.text();
-  expect(refusalBody).not.toContain("private refusal");
-  expect(refusalBody).toContain("The Antigravity account limit is reached.");
+  const refusalBody = await refusal.json();
+  expect(refusalBody.error.message).toBe("private refusal");
+  expect(refusalBody.error.detail).toBe("private refusal");
   expect(refused.seen.sent).toHaveLength(1);
   expect(refused.seen.resolved).toHaveLength(0);
 
@@ -234,7 +296,17 @@ test("forwards the worker's private refusal classification without letting it re
   const exhausted = await quota.invoke();
   expect(exhausted.status).toBe(429);
   expect(exhausted.headers.has("x-zproxy-refusal")).toBe(false);
-  expect(await exhausted.text()).toContain("The Antigravity account limit is reached.");
+  const exhaustedBody = await exhausted.json();
+  expect(exhaustedBody.error.type).toBe("insufficient_quota");
+  expect(exhaustedBody.error.message).toBe("private quota");
+  expect(exhaustedBody.error.detail).toBe("private quota");
+
+  // Empty rejection body falls back to the status message.
+  const emptyQuota = fixture({ send: () => new Response("", { status: 429 }) });
+  const emptyResponse = await emptyQuota.invoke();
+  expect(emptyResponse.status).toBe(429);
+  expect((await emptyResponse.json()).error.message).toBe("The Antigravity account limit is reached.");
+
   // The classification belongs to the private 429 refusal of the selected
   // account, not to another status the worker may also refuse.
   const denied = fixture({ send: () => Response.json({ error: { type: "permission_error", message: "private denial" } },
@@ -242,6 +314,19 @@ test("forwards the worker's private refusal classification without letting it re
   const forbidden = await denied.invoke();
   expect(forbidden.status).toBe(403);
   expect(forbidden.headers.has("x-zproxy-refusal")).toBe(false);
+  expect((await forbidden.json()).error.message).toBe("private denial");
+});
+
+test("returns redacted real body when upstream answers 200 without an SSE stream", async () => {
+  const source = fixture({ send: () => Response.json({ error: {
+    message: "non-sse failure for owner@fixture.invalid in projects/p-42 Bearer sk-secret-abcdef123456",
+  } }, { status: 200 }) });
+  const response = await source.invoke();
+  expect(response.status).toBe(502);
+  const body = await response.json();
+  expect(body.error.message).toContain("non-sse failure for *** in projects/*** Bearer ***");
+  expect(body.error.detail).toContain("non-sse failure for *** in projects/*** Bearer ***");
+  expect(JSON.stringify(body)).not.toMatch(/owner@fixture\.invalid|p-42|sk-secret/);
 });
 
 test("one header deadline covers the first prepare and the first send", async () => {
@@ -358,10 +443,41 @@ test("leaves other providers alone", async () => {
   expect(other.seen.prepared).toHaveLength(0);
 });
 
-test("refuses an envelope that names another project or model without sending it", async () => {
+test("accepts same-family wire variants resolved by Go and sets recipe.id to prepared.body.model", async () => {
+  const bareArgon = { ...model, id: "gemini-4-argon", requestModelId: undefined,
+    thinking: { mode: "google-level", efforts: ["low", "medium", "high"], requiresEffort: true } };
+  for (const variant of ["gemini-4-argon", "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high", "gemini-4-argon-xhigh", "gemini-4-argon-thinking"]) {
+    const source = fixture({
+      model: bareArgon,
+      prepare: payload => {
+        expect(payload.model.id).toBe("gemini-4-argon");
+        return { body: { project: payload.project, model: variant, requestType: "agent", request: { contents: [] } } };
+      },
+    });
+    const response = await source.invoke({ reasoning_effort: "low" });
+    expect(response.status).toBe(200);
+    const decoded = await unpack(response);
+    expect(JSON.parse(decoded.metadata.recipe).id).toBe(variant);
+    expect(source.seen.sent).toHaveLength(1);
+    expect(source.seen.sent[0].body.model).toBe(variant);
+  }
+  // Cross-family or arbitrary suffixes must still be refused before sending.
+  for (const rejectedModel of ["gemini-4-neon-low", "gemini-4-argon-turbo", "other-model"]) {
+    const source = fixture({
+      model: bareArgon,
+      prepare: payload => ({ body: { project: payload.project, model: rejectedModel, requestType: "agent", request: { contents: [] } } }),
+    });
+    const response = await source.invoke({ reasoning_effort: "low" });
+    expect(response.status).toBe(502);
+    expect(source.seen.sent).toHaveLength(0);
+  }
+});
+
+test("refuses an envelope that names another project, another model, or a different explicit tier without sending it", async () => {
   for (const body of [
     { project: "other-project", model: "gemini-fixture-low", requestType: "agent", request: {} },
     { project: "fixture-project", model: "other-model", requestType: "agent", request: {} },
+    { project: "fixture-project", model: "gemini-fixture-high", requestType: "agent", request: {} },
     { project: "fixture-project", model: "gemini-fixture-low", requestType: "tab", request: {} },
     { project: "fixture-project", model: "gemini-fixture-low", requestType: "agent" },
   ]) {
@@ -386,9 +502,10 @@ test("a prepare 400 stays 400 and cannot reach the upstream or refresh credentia
   expect(invalid.seen.released).toBe(1);
 });
 
-test("an unavailable device profile fails before the codec sees an account", async () => {
+test("an unavailable device profile fails before the codec sees an account and returns redacted cause", async () => {
   const source = fixture();
-  const adapter = createAntigravity({ config, storage: {}, devices: { async get() { throw new Error("fixture store failure"); } },
+  const adapter = createAntigravity({ config, storage: {},
+    devices: { async get() { throw new Error("fixture store failure for owner@fixture.invalid Bearer secret123456"); } },
     registry: {
       async getApiKeyWithCredentialForProvider() { return credential(); },
       resolver() { return async () => undefined; },
@@ -400,7 +517,10 @@ test("an unavailable device profile fails before the codec sees an account", asy
   const response = await adapter(new Request("http://private/v1/chat/completions", { method: "POST",
     body: JSON.stringify({ model: "public-alias", stream: true, messages: [{ role: "user", content: "hello" }] }) }), source.scope);
   expect(response.status).toBe(502);
-  expect(await response.text()).not.toContain("fixture store failure");
+  const body = await response.json();
+  expect(body.error.message).toContain("fixture store failure for *** Bearer ***");
+  expect(body.error.detail).toContain("fixture store failure for *** Bearer ***");
+  expect(JSON.stringify(body)).not.toMatch(/owner@fixture\.invalid|secret123456/);
 });
 
 test("the real OMP store and registry keep concurrent routed accounts pinned", async () => {

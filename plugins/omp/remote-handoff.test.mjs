@@ -92,35 +92,39 @@ describe("remote raw response ownership", () => {
     expect(decoded.raw).not.toContain("private upstream details");
   });
 
-  test("classifies a 200 SSE credit exhaustion error as insufficient_quota without leaking body", async () => {
+  test("classifies a 200 SSE credit exhaustion error as insufficient_quota with redacted real body", async () => {
     const fixture = turnFor(async () => new Response(
-      event({ error: { type: "upstream_error", message: "You have insufficient credits to make this request. Please purchase more credits to continue using the service." } }),
+      event({ error: { type: "upstream_error", message: "You have insufficient credits for owner@fixture.invalid in projects/proj-7. Please purchase more credits to continue using the service." } }),
       { headers: { "content-type": "text/event-stream" } },
     ));
     const response = await handoff()(fixture.turn);
     expect(response.status).toBe(429);
     const body = await response.json();
     expect(body.error.type).toBe("insufficient_quota");
-    expect(JSON.stringify(body)).not.toContain("purchase more credits");
+    expect(body.error.message).toContain("purchase more credits");
+    expect(body.error.detail).toContain("purchase more credits");
+    expect(JSON.stringify(body)).not.toMatch(/owner@fixture\.invalid|proj-7/);
   });
 
-  test("classifies a 200 non-SSE JSON quota error as insufficient_quota without leaking body", async () => {
+  test("classifies a 200 non-SSE JSON quota error as insufficient_quota with redacted real body", async () => {
     const fixture = turnFor(async () => Response.json(
-      { error: { type: "billing_error", message: "You have insufficient credits to make this request. Please purchase more credits to continue using the service." } },
+      { error: { type: "billing_error", message: "You have insufficient credits for Bearer ya29.secret_billing_token_12345. Please purchase more credits to continue using the service." } },
       { status: 200 },
     ));
     const response = await handoff()(fixture.turn);
     expect(response.status).toBe(429);
     const body = await response.json();
     expect(body.error.type).toBe("insufficient_quota");
-    expect(JSON.stringify(body)).not.toContain("purchase more credits");
+    expect(body.error.message).toContain("purchase more credits");
+    expect(body.error.detail).toContain("purchase more credits");
+    expect(JSON.stringify(body)).not.toContain("ya29.secret_billing_token");
   });
 
-  test("terminal failures retain status and a safe quota category within the error byte limit", async () => {
+  test("terminal failures retain status, quota category, and redacted real error text within the byte limit", async () => {
     let cancelled = false;
     let inspected = 0;
     const fixture = turnFor(async () => new Response(new ReadableStream({
-      start(controller) { controller.enqueue(Buffer.from('insufficient_quota private-token ' + "x".repeat(100000))); },
+      start(controller) { controller.enqueue(Buffer.from('insufficient_quota owner@fixture.invalid Bearer sk-real-token-abcdef123456 ' + "x".repeat(100000))); },
       cancel() { cancelled = true; },
     }), { status: 400, headers: { "retry-after": "30" } }));
     const response = await handoff({ observeTurn: () => ({ classifyError(text) {
@@ -129,10 +133,28 @@ describe("remote raw response ownership", () => {
     } }) })(fixture.turn);
     expect(response.status).toBe(400);
     expect(response.headers.get("retry-after")).toBe("30");
-    expect(await response.json()).toMatchObject({ error: { type: "insufficient_quota" } });
+    const body = await response.json();
+    expect(body).toMatchObject({ error: { type: "insufficient_quota" } });
+    expect(body.error.message).toContain("insufficient_quota");
+    expect(body.error.detail.length).toBeLessThanOrEqual(2000);
+    expect(JSON.stringify(body)).not.toMatch(/owner@fixture\.invalid|sk-real-token/);
     expect(inspected).toBe(65536);
     expect(cancelled).toBe(true);
     expect(fixture.state().settled).toBe(1);
+  });
+
+  test("passes through redacted upstream error body on non-quota HTTP failure", async () => {
+    const fixture = turnFor(async () => Response.json(
+      { error: { message: "Model overloaded in projects/alpha-99 for ops@fixture.invalid" } },
+      { status: 503, headers: { "retry-after": "12" } },
+    ));
+    const response = await handoff()(fixture.turn);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("12");
+    const body = await response.json();
+    expect(body.error.type).toBe("upstream_error");
+    expect(body.error.message).toBe("Model overloaded in projects/*** for ***");
+    expect(body.error.detail).toBe("Model overloaded in projects/*** for ***");
   });
 
   test("cancel stops the raw source and releases one lease", async () => {
@@ -359,4 +381,36 @@ test("retries a 400 max_output_tokens context_length_exceeded by stripping the o
   expect(calls).toBe(2);
   expect(bodies[0].max_output_tokens).toBe(319477);
   expect(bodies[1].max_output_tokens).toBeUndefined();
+});
+
+test("admits Responses streams whose first useful event is output_item.done, arguments.done, or incomplete", async () => {
+  const museModel = {
+    api: "openai-responses",
+    provider: "muse-code",
+    id: "muse-ember-1.0",
+    reasoning: true,
+    input: ["text"],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    compat: {},
+  };
+  for (const payload of [
+    event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_read", arguments: "{}" } }) +
+      event({ type: "response.completed", response: { status: "completed" } }),
+    event({ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_2", arguments: '{"a":1}' }) +
+      event({ type: "response.done", response: { status: "completed" } }),
+    event({ type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }),
+  ]) {
+    const { turn } = turnFor(
+      async () => new Response(
+        event({ type: "response.created", response: { id: "resp_admit" } }) + payload,
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+      museModel,
+    );
+    const res = await handoff()(turn);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-zproxy-decode")).toBe("1");
+    await res.text();
+  }
 });

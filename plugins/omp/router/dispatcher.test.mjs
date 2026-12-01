@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
-import { Attempt } from "./attempt.mjs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { messagesSseAsChat } from "./anthropic-codec.mjs";
+import { Attempt, readErrorVerdict } from "./attempt.mjs";
 import { GatewayDispatcher } from "./dispatcher.mjs";
+import { withExtensionFallback } from "./extension-fallback.mjs";
 import { formatForPath } from "./formats.mjs";
 
 const QUOTA_TEXT =
@@ -155,4 +160,117 @@ test("a healthy 200 SSE stream releases on the first content delta without buffe
   const body = await outcome.response.text();
   expect(body).toContain('"content":"hello"');
   expect(body).toContain("data: [DONE]");
+});
+
+test("readErrorVerdict unwraps nested JSON error envelopes, redacts secrets, and keeps quota classification", async () => {
+  const nested = JSON.stringify({
+    error: {
+      message: JSON.stringify({
+        error: {
+          detail: "insufficient_quota for user@example.com on projects/secret-proj-42 Bearer sk-secret1234567890",
+        },
+      }),
+    },
+  });
+  const verdict = await readErrorVerdict(
+    new Response(nested, { status: 429, headers: { "content-type": "application/json" } }),
+  );
+  expect(verdict.category).toBe("quota");
+  expect(verdict.detail).toContain("insufficient_quota");
+  expect(verdict.detail).not.toContain('\\"');
+  expect(verdict.detail).not.toContain("user@example.com");
+  expect(verdict.detail).not.toContain("secret-proj-42");
+  expect(verdict.detail).not.toContain("sk-secret1234567890");
+});
+
+test("dispatcher populates timeout detail and scanner.push error detail", async () => {
+  const format = formatForPath("/v1/chat/completions");
+  const timedOutOutcome = await runWith(
+    () => new Promise(() => {}),
+    { format, headerTimeoutMs: 40 },
+  );
+  expect(timedOutOutcome.verdict.ok).toBe(false);
+  expect(timedOutOutcome.verdict.status).toBe(504);
+  expect(timedOutOutcome.verdict.detail).toContain("40ms");
+
+  // Single SSE event larger than 1 MiB triggers scanner.push catch.
+  const hugeLine = `data: ${"a".repeat(1_100_000)}`;
+  const scanOutcome = await runWith(
+    () => sseStream([hugeLine], ""),
+    { format },
+  );
+  expect(scanOutcome.verdict.ok).toBe(false);
+  expect(scanOutcome.verdict.status).toBe(502);
+  expect(scanOutcome.verdict.detail).toBeTruthy();
+  expect(scanOutcome.verdict.detail).toContain("exceeds");
+});
+
+test("anthropic-codec SSE error frame relays redacted upstream type and message", async () => {
+  const sse =
+    'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded for ops@example.com on projects/p-9"}}\n\n';
+  const converted = messagesSseAsChat(
+    new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    "anthropic/claude",
+  );
+  const text = await converted.text();
+  expect(text).toContain("overloaded_error");
+  expect(text).toContain("Overloaded");
+  expect(text).not.toContain("ops@example.com");
+  expect(text).not.toContain("p-9");
+});
+
+test("extension-fallback relays redacted error detail on stream error and request throw", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ext-fallback-test-"));
+  const tokenPath = join(dir, "token");
+  writeFileSync(tokenPath, "admin-tok");
+  try {
+    const makeHandler = (streamSimple) =>
+      withExtensionFallback(() => new Response("inner", { status: 418 }), {
+        tokenPath,
+        credentials: { async listAccounts() { return []; }, async resolve() { return undefined; } },
+        providers: new Map([
+          [
+            "extp",
+            {
+              api: "openai-completions",
+              baseUrl: "https://ext.example/v1",
+              models: [{ id: "m1" }],
+              resolveApiKey: async () => "ext-key",
+              streamSimple,
+            },
+          ],
+        ]),
+      });
+
+    const req = (stream) =>
+      new Request("http://127.0.0.1/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer admin-tok" },
+        body: JSON.stringify({ model: "extp/m1", stream, messages: [{ role: "user", content: "hi" }] }),
+      });
+
+    const throwHandler = makeHandler(async () => {
+      throw Object.assign(new Error("HTTP 503 upstream busy for dev@example.com"), { status: 503 });
+    });
+    const throwRes = await throwHandler(req(false), null);
+    expect(throwRes.status).toBe(503);
+    const throwJson = await throwRes.json();
+    expect(throwJson.error.message).toContain("upstream busy");
+    expect(throwJson.error.message).not.toContain("dev@example.com");
+
+    const streamHandler = makeHandler(async () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: "text_delta", delta: "hi" };
+        throw new Error("stream reset for dev@example.com Bearer sk-secret1234567890");
+      },
+    }));
+    const streamRes = await streamHandler(req(true), null);
+    expect(streamRes.status).toBe(200);
+    const streamText = await streamRes.text();
+    expect(streamText).toContain("stream reset");
+    expect(streamText).not.toContain("dev@example.com");
+    expect(streamText).not.toContain("sk-secret1234567890");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

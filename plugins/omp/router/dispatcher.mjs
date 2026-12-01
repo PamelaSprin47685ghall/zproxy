@@ -11,6 +11,7 @@
 // buffered without limit.
 
 import { readFileSync } from "node:fs";
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { withCredentialPin } from "../shim/contracts.mjs";
 import { copyBodyCache } from "../shim/inbound.mjs";
 import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../shim/sse.mjs";
@@ -34,15 +35,20 @@ const NETWORK_STATUS = 502;
 const MAX_HELD_BYTES = 8 * 1024 * 1024;
 
 /** The verdict for an attempt whose provider never answered within the deadline. */
-const timedOut = () => ({
-  ok: false,
-  status: TIMEOUT_STATUS,
-  source: VERDICT_SOURCE.TIMEOUT,
-  message: "no upstream headers within the header timeout",
-});
+const timedOut = (detail) => {
+  const message = "no upstream headers within the header timeout";
+  return {
+    ok: false,
+    status: TIMEOUT_STATUS,
+    source: VERDICT_SOURCE.TIMEOUT,
+    message,
+    detail: redactErrorText(String(detail || message), 1000) || message,
+  };
+};
 
 /** Map a thrown provider failure to the verdict the router benches on. */
-function thrownFailure(kind) {
+function thrownFailure(kind, error) {
+  const detail = extractErrorText(error?.detail ?? error?.message ?? String(error ?? "thrown failure"), 1000);
   if (kind === FAILURE.QUOTA) {
     return {
       ok: false,
@@ -50,6 +56,7 @@ function thrownFailure(kind) {
       source: VERDICT_SOURCE.UPSTREAM,
       message: "upstream 429 Too Many Requests",
       category: "quota",
+      detail,
     };
   }
   if (kind === FAILURE.CREDENTIAL) {
@@ -58,6 +65,7 @@ function thrownFailure(kind) {
       status: 401,
       source: VERDICT_SOURCE.CREDENTIAL,
       message: "upstream 401 Unauthorized",
+      detail,
     };
   }
   return {
@@ -66,6 +74,7 @@ function thrownFailure(kind) {
     source: VERDICT_SOURCE.NETWORK,
     message: "upstream connection failed",
     category: "network",
+    detail,
   };
 }
 
@@ -189,20 +198,26 @@ export class GatewayDispatcher {
       const first = await Promise.race([verdict, settled, deadline.promise]);
 
       if (first.kind === "timeout") {
-        return this.#abandon(attempt, controller, pending, timedOut());
+        return this.#abandon(
+          attempt,
+          controller,
+          pending,
+          timedOut(`no upstream headers within ${headerTimeoutMs}ms header timeout`),
+        );
       }
       if (first.kind === "error") {
-        return this.#abandon(attempt, controller, pending, thrownFailure(classifyThrownFailure(first.error)));
+        return this.#abandon(attempt, controller, pending, thrownFailure(classifyThrownFailure(first.error), first.error));
       }
       if (first.kind === "verdict") {
         if (!first.verdict.ok) return this.#abandon(attempt, controller, pending, first.verdict);
         const next = await settled;
         if (next.kind === "error") {
-          return this.#abandon(attempt, controller, pending, thrownFailure(classifyThrownFailure(next.error)));
+          return this.#abandon(attempt, controller, pending, thrownFailure(classifyThrownFailure(next.error), next.error));
         }
         return await this.#judgeResponse(attempt, next.response, controller, pending, {
           format,
           deadline: deadline.promise,
+          headerTimeoutMs,
           onOutput,
         });
       }
@@ -211,6 +226,7 @@ export class GatewayDispatcher {
       return await this.#judgeResponse(attempt, first.response, controller, pending, {
         verdict,
         deadline: deadline.promise,
+        headerTimeoutMs,
         format,
         onOutput,
       });
@@ -252,6 +268,7 @@ export class GatewayDispatcher {
         source: VERDICT_SOURCE.GATEWAY,
         message: error.message,
         category: error.category,
+        detail: error.detail,
         ...(refusal ? { refusal: "request" } : {}),
         ...(blocked ? { refusal: "blocked" } : {}),
       });
@@ -295,6 +312,7 @@ export class GatewayDispatcher {
                 source: VERDICT_SOURCE.UPSTREAM,
                 message: "upstream quota exhausted",
                 category: "quota",
+                detail: extractErrorText(text, 1000),
               });
             }
           }
@@ -332,12 +350,14 @@ export class GatewayDispatcher {
           reader.cancel().catch(() => {});
           const raw = payload !== undefined ? JSON.stringify(payload?.error ?? payload) : frame.data;
           const quota = quotaWording(raw);
+          const detail = extractErrorText(payload !== undefined ? (payload?.error ?? payload) : frame.data, 1000);
           return this.#abandon(attempt, controller, pending, {
             ok: false,
             status: streamErrorStatus(payload, quota),
             source: VERDICT_SOURCE.STREAM,
             message: "upstream stream reported an error",
             category: quota ? "quota" : "stream",
+            detail,
           });
         }
         const output =
@@ -368,7 +388,12 @@ export class GatewayDispatcher {
 
       if (next.kind === "timeout") {
         reader.cancel().catch(() => {});
-        return this.#abandon(attempt, controller, pending, timedOut());
+        return this.#abandon(
+          attempt,
+          controller,
+          pending,
+          timedOut(`no upstream stream output within ${waiting.headerTimeoutMs ?? this.headerTimeoutMs}ms header timeout`),
+        );
       }
       if (next.kind === "verdict") {
         if (!next.verdict.ok) {
@@ -388,6 +413,7 @@ export class GatewayDispatcher {
           source: VERDICT_SOURCE.STREAM,
           message: "upstream stream failed",
           category: "network",
+          detail: extractErrorText(next.error?.detail ?? next.error?.message ?? String(next.error), 1000),
         });
       }
       if (next.read.done) {
@@ -397,11 +423,13 @@ export class GatewayDispatcher {
           tail = scanner.flush();
         } catch (error) {
           reader.cancel().catch(() => {});
+          const detail = redactErrorText(String(error?.message ?? error), 1000);
           return this.#abandon(attempt, controller, pending, {
             ok: false,
             status: NETWORK_STATUS,
             source: VERDICT_SOURCE.STREAM,
-            message: String(error?.message ?? error),
+            message: detail || "upstream stream flush failed",
+            detail: detail || "upstream stream flush failed",
           });
         }
         const failure = inspectBlocks(tail);
@@ -418,6 +446,7 @@ export class GatewayDispatcher {
           status: NETWORK_STATUS,
           source: VERDICT_SOURCE.STREAM,
           message: `upstream stream exceeded the ${this.maxHeldBytes}-byte hold limit`,
+          detail: `upstream stream exceeded the ${this.maxHeldBytes}-byte hold limit`,
         });
       }
 
@@ -426,11 +455,13 @@ export class GatewayDispatcher {
         blocks = scanner.push(next.read.value);
       } catch (error) {
         reader.cancel().catch(() => {});
+        const detail = redactErrorText(String(error?.message ?? error), 1000);
         return this.#abandon(attempt, controller, pending, {
           ok: false,
           status: NETWORK_STATUS,
           source: VERDICT_SOURCE.STREAM,
-          message: String(error?.message ?? error),
+          message: detail || "upstream stream parse failed",
+          detail: detail || "upstream stream parse failed",
         });
       }
       const failure = inspectBlocks(blocks);

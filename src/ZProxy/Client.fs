@@ -98,6 +98,10 @@ module Client =
                 CryptographicOperations.ZeroMemory(credential.Key.AsSpan())
                 lifetime.Dispose()
 
+    /// Keep a safe diagnostic without logging exception data or credentials.
+    let private logFailure (error: exn) =
+        eprintfn "zproxy: client request failed (%s)" (error.GetType().Name)
+
     let private proxy (handler: ProxyHandler) (context: HttpContext) = task {
         let token = context.RequestAborted
         try
@@ -139,7 +143,8 @@ module Client =
                         do! context.Response.Body.FlushAsync(token)
         with
         | :? OperationCanceledException when token.IsCancellationRequested -> context.Abort()
-        | _ ->
+        | error ->
+            logFailure error
             if context.Response.HasStarted then context.Abort()
             else
                 context.Response.Clear()

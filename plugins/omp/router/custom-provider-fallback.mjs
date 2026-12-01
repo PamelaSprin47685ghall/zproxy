@@ -4,6 +4,7 @@
 // endpoint. A provider is usable only when it declares HTTPS, no URL
 // credentials/query/hash, a supported API, and a key resolver.
 
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { NO_AUTH_SENTINEL } from "../shim/contracts.mjs";
 import * as hostBridge from "../shim/host-bridge.mjs";
 import { readJson } from "../shim/inbound.mjs";
@@ -30,46 +31,45 @@ const ANTHROPIC_VERSION = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 
 /**
- * A deterministic client failure for one upstream status. The provider body
- * never leaves this function: it can carry billing text, a provider URL, or an
- * account identifier. The real status goes to the internal log only.
+ * Return a redacted upstream error response while preserving quota classification
+ * and real HTTP status codes.
  */
-function upstreamFailure(status, quota = false) {
-  // An exhausted account keeps its real status: 402 and 429 are quota signals
+function upstreamFailure(status, quota = false, rawText = "") {
+  const detail = extractErrorText(rawText, 2000);
+  // An exhausted account keeps a quota status: 402 and 429 are quota signals
   // the router reads directly, so the candidate is benched instead of retried.
-  // The body still never carries provider text; a fixed quota phrase is enough
-  // for the wording check and leaks nothing about the account or the provider.
   if (quota) {
     const status402or429 = status === 402 || status === 429 ? status : 429;
     return Response.json(
       {
         error: {
           type: "insufficient_quota",
-          message: "upstream quota exhausted",
+          message: detail || "upstream quota exhausted",
         },
       },
       { status: status402or429, headers: { "cache-control": "no-store" } },
     );
   }
-  const unavailable = status === 401 || status === 402 || status === 403 || status === 429 || status === 503;
+  const httpStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
   return Response.json(
     {
       error: {
-        type: unavailable ? "lazy_router_unavailable" : "upstream_error",
-        message: unavailable ? "no healthy candidate could serve this request" : "Custom provider request failed",
+        type: "upstream_error",
+        message: detail || "Custom provider request failed",
       },
     },
-    { status: unavailable ? 503 : 502, headers: { "cache-control": "no-store" } },
+    { status: httpStatus, headers: { "cache-control": "no-store" } },
   );
 }
 
 /** One deterministic adapter failure. The request never reaches the provider. */
-function adapterFailure() {
+function adapterFailure(error) {
+  const detail = redactErrorText(String(error?.message ?? ""), 500);
   return Response.json(
     {
       error: {
         type: "adapter_unsupported",
-        message: "adapter_unsupported: this model adapter cannot represent the request",
+        message: detail || "adapter_unsupported: this model adapter cannot represent the request",
       },
     },
     { status: 502, headers: { "cache-control": "no-store" } },
@@ -214,8 +214,8 @@ export function withCustomProviderFallback(
                 include: path === "/v1/responses" ? body.include : undefined,
               })
             : { ...chat, model: found.model.id };
-      } catch {
-        return adapterFailure();
+      } catch (error) {
+        return adapterFailure(error);
       }
     }
 
@@ -231,16 +231,23 @@ export function withCustomProviderFallback(
         body: JSON.stringify(upstreamBody),
         signal: request.signal,
       });
-    } catch {
+    } catch (error) {
+      const detail = extractErrorText(error?.detail ?? error?.message ?? String(error ?? ""), 2000);
       return Response.json(
-        { error: { type: "upstream_error", message: "Custom provider request failed" } },
+        {
+          error: {
+            type: "upstream_error",
+            message: detail ? `Custom provider request failed: ${detail}` : "Custom provider request failed",
+          },
+        },
         { status: 502, headers: { "cache-control": "no-store" } },
       );
     }
     if (!upstream.ok) {
-      const quota = quotaWording(await errorSnippet(upstream));
+      const rawText = await errorSnippet(upstream);
+      const quota = quotaWording(rawText);
       upstream.body?.cancel().catch(() => {});
-      return upstreamFailure(upstream.status, quota);
+      return upstreamFailure(upstream.status, quota, rawText);
     }
     if (anthropic) {
       if (passthrough) return rewriteResponseModel(FORMATS["/v1/messages"], upstream, body.model);

@@ -7,13 +7,14 @@ import { parseAntigravityIdentity, getAntigravityModelWireProfile } from "./ag-c
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { clampThinkingLevelForModel, defaultSupportedEffort, mapEffortToGoogleThinkingLevel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { mapRequestToolIds, serializeRecipe } from "./contract.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS, redactErrorText } from "./error-redact.mjs";
 import { admit, framed, usageTap } from "./remote-handoff.mjs";
 import { continueGoogle } from "./remote-google.mjs";
 
 const PROVIDER = "google-antigravity";
 const FAMILIES = Object.freeze({ anthropic: "anthropic", gemini: "google", openai: "openai", "gpt-oss": "openai" });
 const PROVIDERS = Object.freeze({ google: "MODEL_PROVIDER_GOOGLE", anthropic: "MODEL_PROVIDER_ANTHROPIC", openai: "MODEL_PROVIDER_OPENAI" });
-const LEVELS = Object.freeze({ LOW: 1, MEDIUM: 2, HIGH: 3, xhigh: 100 });
+const LEVELS = Object.freeze({ MINIMAL: 1, LOW: 1, MEDIUM: 2, HIGH: 3, xhigh: 100 });
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 const HANDLE_DOMAIN = "zproxy-ag-official-handle-v1";
@@ -40,22 +41,28 @@ export function antigravityModel(model, request, identity) {
   if (effort === undefined && model.reasoning && model.thinking?.requiresEffort && !model.thinking.suppressWhenOff) {
     effort = defaultSupportedEffort(model);
   }
-  let wireId = resolveWireModelId(model, effort);
-  // OMP 19.3.0 dropped thinking.effortRouting/requestModelId from the
-  // antigravity-cli catalog, so resolution falls back to the logical id. The
-  // official wire still names the tiered id (base-effort); rebuild it here,
-  // only when the id is the bare logical one (no tier word, no routing).
-  if (wireId === model.id && model.provider === "antigravity-cli"
-      && effort !== undefined && ["low", "medium", "high", "xhigh"].includes(effort)
-      && !/-(low|medium|high|xhigh|tiered|capped)(-[a-z0-9]+)?$/.test(wireId)
-      && (model.thinking?.efforts ?? []).includes(effort)) {
-    wireId = `${model.id}-${effort}`;
-  }
-  const id = name(wireId, 256, "model id");
   const accountKey = oauthAccountKey(identity);
   const access = accountKey === undefined ? undefined : model.accountAccess?.[accountKey];
   if (model.accountAccess && !access) throw reject(403, "The selected account does not have this Antigravity model.");
   const accountProfiles = access?.antigravityWireProfiles;
+  let wireId = resolveWireModelId(model, effort);
+  // OMP 19.3.0+ dropped thinking.effortRouting/requestModelId (and 19.4 retired
+  // google-antigravity), so resolution falls back to the bare logical id.
+  // Only splice a tiered wire id here when the selected account explicitly
+  // supplies antigravityWireProfiles that contains the tiered key and not the
+  // bare key. Without account profiles, keep the bare logical id so the Go
+  // worker resolves the exact wire id against the account's live catalog.
+  if (wireId === model.id && (model.provider === "antigravity-cli" || model.provider === PROVIDER)
+      && effort !== undefined && ["low", "medium", "high", "xhigh"].includes(effort)
+      && !/-(low|medium|high|xhigh|tiered|capped)(-[a-z0-9]+)?$/.test(wireId)
+      && (model.thinking?.efforts ?? []).includes(effort)
+      && accountProfiles !== undefined) {
+    const tiered = `${model.id}-${effort}`;
+    if (Object.hasOwn(accountProfiles, tiered) && !Object.hasOwn(accountProfiles, model.id)) {
+      wireId = tiered;
+    }
+  }
+  const id = name(wireId, 256, "model id");
   if (accountProfiles && !Object.hasOwn(accountProfiles, id)) throw reject(403, "The selected account does not have this Antigravity model tier.");
   const profile = getAntigravityModelWireProfile(id, accountProfiles, model.antigravityWireProfiles);
   const catalog = {
@@ -105,15 +112,40 @@ function retryAfter(response) {
   return header && header.length <= 128 ? header : undefined;
 }
 
+async function readErrorBody(response, limit = 16384) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      text += decoder.decode(next.value, { stream: true });
+      if (text.length >= limit) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch {}
+  }
+  return `${text}${decoder.decode()}`.slice(0, limit);
+}
+
+async function logErrorBody(response) {
+  try {
+    const text = extractErrorText(await readErrorBody(response), MAX_ERROR_DETAIL_CHARS);
+    if (text) process.stderr.write(`zproxy-ag: upstream error body: ${JSON.stringify(text)}\n`);
+    return text;
+  } catch {
+    // Logging must never change the response path.
+    return "";
+  }
+}
+
 /**
- * Name one rejection for the caller and the outer route.
- *
- * The worker answers a refusal with a status and one fixed sentence that
- * describes the private exchange, and it never relays an upstream body here.
- * This adapter therefore classifies by status alone and answers with its own
- * sentence, so no worker or provider text can reach the caller. An exhausted
- * account and a rate limit both answer 429, and credit answers 402, which is
- * what the public error type reports.
+ * Fallback sentence for one rejection when no upstream or worker error text
+ * is available. An exhausted account and a rate limit both answer 429, and
+ * credit answers 402, which is what the public error type reports.
  */
 function callerMessage(status) {
   switch (status) {
@@ -159,9 +191,21 @@ function rejection(status, retryAfter, refusal) {
  * somewhere it does not belong. The worker itself builds exactly these fields,
  * so this check is about the private reply, not about the caller's input.
  */
+const EXPLICIT_TIER_SUFFIX = /-(low|medium|high|xhigh|thinking)$/;
+const FAMILY_VARIANTS = new Set(["low", "medium", "high", "xhigh", "thinking"]);
+
+function matchesEnvelopeModel(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string" || !actual.length || !expected.length) return false;
+  if (CONTROL.test(actual) || Buffer.byteLength(actual) > 256) return false;
+  if (actual === expected) return true;
+  if (EXPLICIT_TIER_SUFFIX.test(expected)) return false;
+  if (!actual.startsWith(`${expected}-`)) return false;
+  return FAMILY_VARIANTS.has(actual.slice(expected.length + 1));
+}
+
 function validEnvelope(body, project, id) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  if (body.project !== project || body.model !== id || body.requestType !== "agent") return false;
+  if (body.project !== project || !matchesEnvelopeModel(body.model, id) || body.requestType !== "agent") return false;
   return Boolean(body.request) && typeof body.request === "object" && !Array.isArray(body.request);
 }
 
@@ -280,7 +324,10 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
         if (typeof identity.email !== "string") throw reject(502, "The Antigravity device profile is unavailable.");
         let device;
         try { device = await devices.get({ credentialId: deviceId, email: identity.email }); }
-        catch { throw reject(502, "The Antigravity device profile is unavailable."); }
+        catch (cause) {
+          const detail = extractErrorText(cause?.detail ?? cause?.message ?? "", MAX_ERROR_DETAIL_CHARS);
+          throw Object.assign(reject(502, "The Antigravity device profile is unavailable."), ...(detail ? [{ detail }] : []));
+        }
         const exchange = { version: 1, handle, device, accessToken: identity.accessToken, expiresAt: identity.expiresAt ?? 0 };
         // The first prepare may wait for a cold start, and the first send waits
         // for the upstream's headers. Both share one header deadline and this
@@ -307,16 +354,16 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
             controller.signal);
           observer.onContact?.(model.baseUrl);
           if (!response.ok) {
-            // The refused body is discarded unread: the worker already reduced
-            // it to a fixed sentence, and this adapter answers with its own.
+            const detail = await logErrorBody(response);
             await response.body?.cancel().catch(() => {});
             failure = rejection(response.status, retryAfter(response), response.headers.get(REFUSAL_HEADER));
             if (failure.refusal === "blocked") observer.onAccountRefused?.();
-            throw reject(response.status, callerMessage(response.status));
+            throw Object.assign(reject(response.status, callerMessage(response.status)), ...(detail ? [{ detail }] : []));
           }
           if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
-            await response.body?.cancel();
-            throw reject(502, "The Antigravity upstream did not return a response stream.");
+            const detail = await logErrorBody(response);
+            await response.body?.cancel().catch(() => {});
+            throw Object.assign(reject(502, "The Antigravity upstream did not return a response stream."), ...(detail ? [{ detail }] : []));
           }
           // The worker hands back the upstream bytes as they arrived: it sets no
           // content-encoding, so this adapter must neither decode nor re-label
@@ -326,9 +373,10 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
             event => typeof (event?.response ?? event)?.promptFeedback?.blockReason === "string");
           response = checked.response ?? checked.error;
           if (!response.ok) {
+            const detail = await logErrorBody(response);
             await response.body?.cancel().catch(() => {});
             failure = rejection(response.status, retryAfter(response));
-            throw reject(response.status, callerMessage(response.status));
+            throw Object.assign(reject(response.status, callerMessage(response.status)), ...(detail ? [{ detail }] : []));
           }
           // A Google generation may be split into authenticated segments. Every
           // later segment re-sends the same envelope through the same account,
@@ -349,10 +397,10 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
               return send({ ...exchange, body: envelope, continuationToken: token }, { signal: init.signal });
             },
             signal: controller.signal, headerTimeoutMs: config.headerTimeoutMs, idleTimeoutMs: config.idleTimeoutMs });
-          return { response: rawResponse, catalog, family };
+          return { response: rawResponse, catalog, family, wireModel: envelope.model };
         } finally { clearTimeout(timer); }
       }, { signal: controller.signal, isAuthError: error => error?.status === 401 });
-      const recipe = serializeRecipe({ api: "antigravity2api", provider: PROVIDER, id: result.catalog.id,
+      const recipe = serializeRecipe({ api: "antigravity2api", provider: PROVIDER, id: result.wireModel,
         reasoning: model.reasoning === true, input: model.input ?? ["text"], contextWindow: result.catalog.maxTokens,
         maxTokens: result.catalog.maxOutputTokens, compat: { agProvider: result.family } });
       const alias = typeof body.model === "string" && Buffer.byteLength(body.model) <= 128 && !CONTROL.test(body.model) ? body.model : "";
@@ -382,8 +430,15 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
       // it to skip account accounting, and no public layer forwards it.
       if (failure?.refusal === "request") headers.set(REFUSAL_HEADER, "request");
       else if (failure?.refusal === "blocked") headers.set(REFUSAL_HEADER, "blocked");
+      const rawDetail = typeof error?.detail === "string" && error.detail ? error.detail : undefined;
+      const upstreamDetail = rawDetail ? extractErrorText(rawDetail, MAX_ERROR_DETAIL_CHARS) : undefined;
+      const fallbackMessage = timedOut
+        ? callerMessage(504)
+        : error?.publicMessage ?? (error instanceof Error && error.message ? redactErrorText(error.message) : undefined) ?? callerMessage(status);
+      const message = upstreamDetail || fallbackMessage;
       return Response.json({ error: { type: failure?.type ?? (status < 500 ? "invalid_request_error" : "upstream_error"),
-        message: error?.publicMessage ?? callerMessage(status) } }, { status, headers });
+        message,
+        ...(upstreamDetail ? { detail: upstreamDetail } : {}) } }, { status, headers });
     }
   };
 }

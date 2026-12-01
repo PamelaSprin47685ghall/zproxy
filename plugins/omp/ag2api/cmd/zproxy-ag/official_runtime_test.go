@@ -727,10 +727,10 @@ func TestOfficialRuntimeHubStoreRefusesALinkedStateFile(t *testing.T) {
 	}
 }
 
-func TestOfficialBootFailureKeepsNoAccountDetail(t *testing.T) {
+func TestOfficialBootFailureKeepsSanitizedUpstreamDetail(t *testing.T) {
 	body, err := json.Marshal(map[string]any{"error": map[string]any{
 		"status":  "RESOURCE_EXHAUSTED",
-		"message": "quota exhausted for person@example.com",
+		"message": "quota exhausted for person@example.com in projects/secret-proj-1 project_number=123456789",
 		"details": []map[string]any{{"reason": "RATE_LIMITED"}},
 	}})
 	if err != nil {
@@ -744,12 +744,12 @@ func TestOfficialBootFailureKeepsNoAccountDetail(t *testing.T) {
 	if !errors.As(failure, &status) || status.Status != 429 || status.Reason != "RATE_LIMITED" {
 		t.Fatalf("the failure kept no typed status: %#v", status)
 	}
-	for _, want := range []string{"upstream 429", "RATE_LIMITED"} {
+	for _, want := range []string{"upstream 429", "RESOURCE_EXHAUSTED", "RATE_LIMITED", "quota exhausted for ***", "projects/***"} {
 		if !strings.Contains(failure.Error(), want) {
 			t.Fatalf("%q is missing from %q", want, failure.Error())
 		}
 	}
-	for _, secret := range []string{"person@example.com", "quota exhausted", "RESOURCE_EXHAUSTED", officialTestToken} {
+	for _, secret := range []string{"person@example.com", "secret-proj-1", "123456789", officialTestToken} {
 		if strings.Contains(failure.Error(), secret) {
 			t.Fatalf("the failure repeats %q: %q", secret, failure.Error())
 		}
@@ -760,9 +760,9 @@ func TestOfficialBootFailureKeepsNoAccountDetail(t *testing.T) {
 }
 
 func TestOfficialBootFailureCarriesTheUpstreamStatus(t *testing.T) {
-	// A rejected credential is the case a caller must distinguish, so 401
-	// reaches it as a typed status and never as response text.
-	body := []byte(`{"error":{"message":"invalid token fixture-access-token"}}`)
+	// A rejected credential carries its 401 status and sanitized real message
+	// while stripping bearer/Google tokens, emails, and project references.
+	body := []byte(`{"error":{"message":"invalid token Bearer ya29.secret-token-value for person@example.com"}}`)
 	failure := officialBootFailure(&antigravity.UpstreamError{Status: 401, Body: body})
 	var status *officialBootStatus
 	if !errors.As(failure, &status) || status.Status != 401 {
@@ -771,11 +771,16 @@ func TestOfficialBootFailureCarriesTheUpstreamStatus(t *testing.T) {
 	if status.Reason != "" {
 		t.Fatalf("a body without a reason reported %q", status.Reason)
 	}
-	if strings.Contains(failure.Error(), officialTestToken) || strings.Contains(failure.Error(), "invalid token") {
-		t.Fatalf("the failure repeated the body: %q", failure.Error())
+	if !strings.Contains(failure.Error(), "invalid token") {
+		t.Fatalf("a 401 dropped its real upstream message: %q", failure.Error())
 	}
-	// A reason that is not an uppercase protocol token is dropped instead of
-	// repeated, because it could carry account text.
+	for _, secret := range []string{"ya29.secret-token-value", "person@example.com"} {
+		if strings.Contains(failure.Error(), secret) {
+			t.Fatalf("the failure repeated %q: %q", secret, failure.Error())
+		}
+	}
+	// A reason that is not an uppercase protocol token is dropped from Reason
+	// and sanitized in Detail so account text never leaks.
 	unsafe := officialBootFailure(&antigravity.UpstreamError{Status: 500, Body: []byte(
 		`{"error":{"details":[{"reason":"failed for person@example.com"}]}}`)})
 	if strings.Contains(unsafe.Error(), "person@example.com") {
@@ -783,6 +788,154 @@ func TestOfficialBootFailureCarriesTheUpstreamStatus(t *testing.T) {
 	}
 	if !errors.As(unsafe, &status) || status.Status != 500 || status.Reason != "" {
 		t.Fatalf("an unsafe reason was kept: %#v", status)
+	}
+}
+
+func TestOfficialRuntimeRedactsEchoedTokenOnBootFailure(t *testing.T) {
+	runtime, _ := officialTestRuntime(t)
+	boot := &officialTestBoot{err: &antigravity.UpstreamError{
+		Status: 401,
+		Body:   []byte(`{"error":{"status":"UNAUTHENTICATED","message":"rejected token ` + officialTestToken + `"}}`),
+	}}
+	runtime.boot = boot.start
+	_, err := runtime.get(context.Background(), officialTestHandle("echo-token"), officialTestDevice, officialTestToken, 0)
+	if !errors.Is(err, errOfficialBoot) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "rejected token ***") {
+		t.Fatalf("missing sanitized real text: %q", err.Error())
+	}
+	if strings.Contains(err.Error(), officialTestToken) {
+		t.Fatalf("leaked access token in boot failure: %q", err.Error())
+	}
+}
+
+func TestOfficialAccountResolveModelMatrix(t *testing.T) {
+	runtime, _ := officialTestRuntime(t)
+	catalog := antigravity.Catalog{Models: map[string]antigravity.CatalogModel{
+		// 1. gemini-4-argon: tiered (-low/-medium/-high), plus a disabled -xhigh
+		"models/gemini-4-argon-low":    {ID: "gemini-4-argon-low", ThinkingLevel: 1},
+		"models/gemini-4-argon-medium": {ID: "gemini-4-argon-medium", ThinkingLevel: 2},
+		"models/gemini-4-argon-high":   {ID: "gemini-4-argon-high", ThinkingLevel: 3},
+		"models/gemini-4-argon-xhigh":  {ID: "gemini-4-argon-xhigh", ThinkingLevel: 100, Disabled: true},
+		// 2. gemini-3.1-flash-lite: bare only
+		"models/gemini-3.1-flash-lite": {ID: "gemini-3.1-flash-lite"},
+		// 3. claude-sonnet-5-5: tiered (-low/-medium/-high)
+		"models/claude-sonnet-5-5-low":    {ID: "claude-sonnet-5-5-low"},
+		"models/claude-sonnet-5-5-medium": {ID: "claude-sonnet-5-5-medium"},
+		"models/claude-sonnet-5-5-high":   {ID: "claude-sonnet-5-5-high"},
+		// 4. claude-opus-4-6: -thinking only
+		"models/claude-opus-4-6-thinking": {ID: "claude-opus-4-6-thinking"},
+		// 5. claude-sonnet-4-6: bare only
+		"models/claude-sonnet-4-6": {ID: "claude-sonnet-4-6"},
+		// 6. gemini-2.5-flash: bare + -thinking; gemini-2.5-flash-lite: bare only
+		"models/gemini-2.5-flash":          {ID: "gemini-2.5-flash"},
+		"models/gemini-2.5-flash-thinking": {ID: "gemini-2.5-flash-thinking"},
+		"models/gemini-2.5-flash-lite":     {ID: "gemini-2.5-flash-lite"},
+		// 7. gpt-oss-120b: single variant -medium only (plus disabled -high)
+		"models/gpt-oss-120b-medium": {ID: "gpt-oss-120b-medium"},
+		"models/gpt-oss-120b-high":   {ID: "gpt-oss-120b-high", Disabled: true},
+		// 8. multi-variant missing requested tier (only medium + high)
+		"models/multi-gap-medium": {ID: "multi-gap-medium"},
+		"models/multi-gap-high":   {ID: "multi-gap-high"},
+		// 9. disabled bare entry
+		"models/disabled-bare": {ID: "disabled-bare", Disabled: true},
+	}}
+	boot := &officialTestBoot{catalog: &catalog}
+	runtime.boot = boot.start
+	account, err := runtime.get(context.Background(), officialTestHandle("resolve-matrix"), officialTestDevice, officialTestToken, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		id       string
+		effort   string
+		disabled bool
+		wantID   string
+		wantOK   bool
+	}{
+		{"empty id", "", "", false, "", false},
+		{"argon default -> medium", "gemini-4-argon", "", false, "gemini-4-argon-medium", true},
+		{"argon low", "models/gemini-4-argon", "low", false, "gemini-4-argon-low", true},
+		{"argon high", "gemini-4-argon", "high", false, "gemini-4-argon-high", true},
+		{"argon xhigh downgrades to high when xhigh disabled", "gemini-4-argon", "xhigh", false, "gemini-4-argon-high", true},
+		{"argon explicit low exact", "gemini-4-argon-low", "high", false, "gemini-4-argon-low", true},
+		{"argon explicit disabled xhigh never switches tier", "gemini-4-argon-xhigh", "high", false, "", false},
+		{"flash-lite empty effort -> bare", "gemini-3.1-flash-lite", "", false, "gemini-3.1-flash-lite", true},
+		{"flash-lite explicit low -> bare", "gemini-3.1-flash-lite", "low", false, "gemini-3.1-flash-lite", true},
+		{"flash-lite explicit high -> bare", "gemini-3.1-flash-lite", "high", false, "gemini-3.1-flash-lite", true},
+		{"claude-5.5 empty effort -> medium", "claude-sonnet-5-5", "", false, "claude-sonnet-5-5-medium", true},
+		{"claude-5.5 low", "claude-sonnet-5-5", "low", false, "claude-sonnet-5-5-low", true},
+		{"claude-5.5 xhigh downgrades to high", "claude-sonnet-5-5", "xhigh", false, "claude-sonnet-5-5-high", true},
+		{"claude-opus-4-6 default -> thinking", "claude-opus-4-6", "", false, "claude-opus-4-6-thinking", true},
+		{"claude-opus-4-6 high -> thinking", "claude-opus-4-6", "high", false, "claude-opus-4-6-thinking", true},
+		{"claude-opus-4-6 thinkingDisabled refuses thinking", "claude-opus-4-6", "low", true, "", false},
+		{"claude-sonnet-4-6 high -> bare", "claude-sonnet-4-6", "high", false, "claude-sonnet-4-6", true},
+		{"gemini-2.5-flash enabled -> thinking", "gemini-2.5-flash", "", false, "gemini-2.5-flash-thinking", true},
+		{"gemini-2.5-flash disabled -> bare", "gemini-2.5-flash", "low", true, "gemini-2.5-flash", true},
+		{"gemini-2.5-flash-lite medium -> bare", "gemini-2.5-flash-lite", "medium", false, "gemini-2.5-flash-lite", true},
+		{"gpt-oss-120b empty -> medium", "gpt-oss-120b", "", false, "gpt-oss-120b-medium", true},
+		{"gpt-oss-120b low -> sole variant medium", "gpt-oss-120b", "low", false, "gpt-oss-120b-medium", true},
+		{"gpt-oss-120b high -> sole variant medium", "gpt-oss-120b", "high", false, "gpt-oss-120b-medium", true},
+		{"gpt-oss-120b explicit high -> miss", "gpt-oss-120b-high", "high", false, "", false},
+		{"multi-gap low -> miss (ambiguous 2 active variants)", "multi-gap", "low", false, "", false},
+		{"multi-gap empty -> medium", "multi-gap", "", false, "multi-gap-medium", true},
+		{"disabled bare -> miss", "disabled-bare", "", false, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := account.resolveModel(tc.id, tc.effort, tc.disabled)
+			if ok != tc.wantOK || (ok && got.ID != tc.wantID) {
+				t.Fatalf("resolveModel(%q, %q, %v) = (%q, %v), want (%q, %v)",
+					tc.id, tc.effort, tc.disabled, got.ID, ok, tc.wantID, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestOfficialAccountResolveModelTiersPrefersProjectionTier(t *testing.T) {
+	runtime, _ := officialTestRuntime(t)
+	catalog := antigravity.Catalog{Models: map[string]antigravity.CatalogModel{
+		"models/gemini-4-argon-low":    {ID: "gemini-4-argon-low", ThinkingLevel: 1},
+		"models/gemini-4-argon-medium": {ID: "gemini-4-argon-medium", ThinkingLevel: 2},
+		"models/gemini-4-argon-high":   {ID: "gemini-4-argon-high", ThinkingLevel: 3},
+		"models/gemini-3.1-flash-lite": {ID: "gemini-3.1-flash-lite"},
+		"models/multi-gap-medium":      {ID: "multi-gap-medium"},
+		"models/multi-gap-high":        {ID: "multi-gap-high"},
+		"models/dual-bare":             {ID: "dual-bare"},
+		"models/dual-bare-low":         {ID: "dual-bare-low", ThinkingLevel: 1},
+	}}
+	boot := &officialTestBoot{catalog: &catalog}
+	runtime.boot = boot.start
+	account, err := runtime.get(context.Background(), officialTestHandle("resolve-flexible"), officialTestDevice, officialTestToken, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		id       string
+		effort   string
+		flexible bool
+		disabled bool
+		wantID   string
+		wantOK   bool
+	}{
+		{"projected low tier is preferred first", "gemini-4-argon", "low", true, false, "gemini-4-argon-low", true},
+		{"projected medium tier", "gemini-4-argon", "medium", true, false, "gemini-4-argon-medium", true},
+		{"missing projected tier falls through to medium", "multi-gap", "low", true, false, "multi-gap-medium", true},
+		{"explicit tier never falls through", "multi-gap", "low", false, false, "", false},
+		{"bare model still answers after flexible fallthrough", "gemini-3.1-flash-lite", "high", true, false, "gemini-3.1-flash-lite", true},
+		{"disabled thinking prefers the bare id", "dual-bare", "low", true, true, "dual-bare", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := account.resolveModelTiers(tc.id, tc.effort, tc.flexible, tc.disabled)
+			if ok != tc.wantOK || (ok && got.ID != tc.wantID) {
+				t.Fatalf("resolveModelTiers(%q, %q, %v, %v) = (%q, %v), want (%q, %v)",
+					tc.id, tc.effort, tc.flexible, tc.disabled, got.ID, ok, tc.wantID, tc.wantOK)
+			}
+		})
 	}
 }
 

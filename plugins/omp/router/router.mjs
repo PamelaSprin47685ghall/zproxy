@@ -17,6 +17,7 @@
 import { randomBytes } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 import { hostname } from "node:os";
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { PROBE_STATE, report } from "../shim/contracts.mjs";
 import { refreshExtensionProviders } from "../shim/host-bridge.mjs";
 import { withBody } from "../shim/inbound.mjs";
@@ -77,10 +78,17 @@ const CLIENT_REJECTION_STATUS = new Set([400, 413, 422]);
 
 /** True for a client-side rejection that says nothing about account health. */
 function isGatewayRequestRejection(outcome) {
-  const { status, message = "" } = outcome.verdict;
+  const { status, message = "", detail = "" } = outcome.verdict;
   if (!CLIENT_REJECTION_STATUS.has(status)) return false;
   if (!outcome.upstreamContacted) return true;
-  return /GenerateContentRequest\.contents: contents is not specified/i.test(message);
+  return /GenerateContentRequest\.contents: contents is not specified/i.test(detail || message);
+}
+
+/** Format a candidate model identifier without duplicating an existing provider prefix. */
+function candidateModelName(candidate) {
+  const model = String(candidate?.model ?? "");
+  if (model.includes("/")) return model;
+  return candidate?.provider ? `${candidate.provider}/${model}` : model;
 }
 
 /** Same response, plus the served-by headers. */
@@ -838,6 +846,7 @@ export class LazyRouter {
       temperature: this.settings.routing?.temperature,
     });
 
+    const attempted = [];
     const context = {
       route,
       info,
@@ -846,6 +855,7 @@ export class LazyRouter {
       body,
       request,
       requested,
+      attempted,
       transcript,
       digests,
       epoch,
@@ -886,10 +896,12 @@ export class LazyRouter {
       const result = await this.#serveWith(candidate, claim.slot, context);
       if (result.response) return result.response;
       lastFailure = result.failure;
-      if (result.failure?.kind === FAILURE.ADAPTER) rejectedModels.add(candidate.model);
-      if (result.failure?.kind === FAILURE.REQUEST) {
+      if (result.failure?.kind === FAILURE.ADAPTER || result.failure?.kind === FAILURE.REQUEST) {
         rejectedModels.add(candidate.model);
-        minimumContext = Math.max(minimumContext, requestContextRequirement(result.failure.verdict.message));
+        minimumContext = Math.max(
+          minimumContext,
+          requestContextRequirement(result.failure.verdict.detail || result.failure.verdict.message || ""),
+        );
       }
     }
 
@@ -914,13 +926,14 @@ export class LazyRouter {
       lastFailure = result.failure;
       if (result.failure?.kind === FAILURE.ADAPTER || result.failure?.kind === FAILURE.REQUEST) {
         rejectedModels.add(candidate.model);
-      }
-      if (result.failure?.kind === FAILURE.REQUEST) {
-        minimumContext = Math.max(minimumContext, requestContextRequirement(result.failure.verdict.message));
+        minimumContext = Math.max(
+          minimumContext,
+          requestContextRequirement(result.failure.verdict.detail || result.failure.verdict.message || ""),
+        );
       }
     }
 
-    return this.#exhausted(format, route, period, lastFailure);
+    return this.#exhausted(format, route, period, lastFailure, attempted, candidates);
   }
 
   /** True when the catalog says this candidate can serve the request. */
@@ -1076,17 +1089,21 @@ export class LazyRouter {
         this.emit("attempt-error", {
           ...where,
           try: tries,
-          error: String(error?.message ?? error),
+          error: redactErrorText(String(error?.message ?? error), 300),
         });
+        const detail = extractErrorText(error?.detail ?? error?.message ?? String(error ?? ""), 1000);
         const verdict = {
           ok: false,
           status: 502,
           source: VERDICT_SOURCE.NETWORK,
           message: "attempt failed before a response",
           category: "network",
+          detail,
         };
         this.emit("attempt-failed", { ...where, try: tries, failure: FAILURE.UNIT, ...this.#describe(verdict) });
-        return { failure: { candidate, verdict, kind: FAILURE.UNIT } };
+        const failure = { candidate, verdict, kind: FAILURE.UNIT };
+        context.attempted?.push(failure);
+        return { failure };
       }
 
       if (outcome.verdict.ok) {
@@ -1095,6 +1112,8 @@ export class LazyRouter {
 
       attemptSlot.release();
       const kind = classifyFailure(outcome, request.signal);
+      const failure = { candidate, verdict: outcome.verdict, kind };
+      context.attempted?.push(failure);
       if (kind === FAILURE.CLIENT_GONE) {
         this.speed?.observe(candidate.model, {
           elapsedMs: Date.now() - attemptStartedAt,
@@ -1104,29 +1123,32 @@ export class LazyRouter {
         return { response: this.#clientGone(format, where) };
       }
       if (tries === 1 && isGatewayRequestRejection(outcome)) {
-        return { response: this.#rejected(where, outcome, format) };
+        // Keep failing over across other models/providers while skipping repeat
+        // attempts against the same model and preserving every prior attempt.
+        failure.kind = FAILURE.ADAPTER;
+        this.emit("rejected", { ...where, ...this.#describe(outcome.verdict) });
+        return { failure };
       }
       // zproxy: the official endpoint refused this request's content. The
       // worker classifies that privately, and the pinned service answers it
       // without cooling the account because every account would refuse the
-      // same content. So this ends the request with the upstream status and
-      // one fixed sentence: no cooldown, no probe, no other account, and no
-      // provider text, reason, project, or retry moment.
+      // same content.
       if (outcome.verdict?.refusal === "request") {
         this.emit("refused", where);
         const id = this.modelIdOf(route);
+        const reason = redactErrorText(outcome.verdict?.detail || outcome.verdict?.message || "", 1000);
         return { response: jsonResponse(429,
-          format.errorBody(`${id}: the request was refused by the provider`, "rate_limit_error")) };
+          format.errorBody(`${id}: the request was refused by the provider${reason ? `: ${reason}` : ""}`, "rate_limit_error")) };
       }
       this.emit("attempt-failed", { ...where, try: tries, failure: kind, ...this.#describe(outcome.verdict) });
       if (kind === FAILURE.REQUEST || kind === FAILURE.ADAPTER) {
-        return { failure: { candidate, verdict: outcome.verdict, kind } };
+        return { failure };
       }
 
       const recovery = tries === 1 ? await this.#recovery(kind, candidate) : undefined;
       if (!recovery?.retry) {
         if (recovery?.bench !== false) this.#bench(candidate, kind, outcome.verdict);
-        return { failure: { candidate, verdict: outcome.verdict, kind } };
+        return { failure };
       }
       if (request.signal?.aborted) return { response: this.#clientGone(format, where) };
       this.emit(recovery.event, where);
@@ -1135,7 +1157,7 @@ export class LazyRouter {
       const nextSlot = this.capacity.slot(scope.key);
       if (!nextSlot.granted) {
         // The retry is owed, but the global limit still wins.
-        return { failure: { candidate, verdict: outcome.verdict, kind } };
+        return { failure };
       }
       attemptSlot = nextSlot;
       attemptStartedAt = Date.now();
@@ -1300,27 +1322,56 @@ export class LazyRouter {
     return jsonResponse(CLIENT_CLOSED_STATUS, format.errorBody("client closed request", "request_aborted"));
   }
 
-  /** A request-level rejection that belongs to conversion, not health. */
-  #rejected(where, outcome, format) {
-    this.emit("rejected", { ...where, ...this.#describe(outcome.verdict) });
-    // The upstream status and body stay internal. A provider rejection must
-    // never reach the client as a provider-authored error.
-    const id = this.modelIdOf(where.route);
-    return jsonResponse(
-      NO_CANDIDATE_STATUS,
-      format.errorBody(`${id}: request rejected before any provider could serve it`, "lazy_router_unavailable"),
-    );
+  /** Redacted summary of cooling/unavailable candidates when none could be attempted. */
+  #coolingSummary(candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return "";
+    const entries = [];
+    const seen = new Set();
+    for (const candidate of candidates) {
+      const key = this.#candidateKey(candidate);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row =
+        this.health?.readRow?.(candidate.unitKey, candidate.model) ??
+        this.health?.localRow?.(candidate.unitKey, candidate.model) ??
+        null;
+      const local = this.cooling.get(key);
+      const state = row?.state ?? this.#healthState(candidate);
+      if (state === PROBE_STATE.ALIVE && !local) continue;
+      const rawReason = row?.reason || local?.reason || state || "unavailable";
+      const reason = redactErrorText(String(rawReason), 240) || "unavailable";
+      const untilMs = Number(row?.until || local?.nextProbeAt || 0);
+      const untilText = Number.isFinite(untilMs) && untilMs > 0 ? ` until ${new Date(untilMs).toISOString()}` : "";
+      const unitLabel = redactErrorText(String(candidate?.unit?.label ?? ""), 120) || "unit";
+      entries.push(`${candidateModelName(candidate)} (${unitLabel}): ${reason}${untilText}`);
+    }
+    if (entries.length === 0) return "";
+    const entryCap = Math.min(400, Math.max(40, Math.floor(7000 / entries.length)));
+    return entries.map((line) => (line.length > entryCap ? `${line.slice(0, entryCap - 1)}…` : line)).join("; ");
   }
 
   /** No candidate could serve the request. The id is the client-facing id. */
-  #exhausted(format, routeId, period, lastFailure) {
+  #exhausted(format, routeId, period, lastFailure, attempted = [], candidates = []) {
     const id = this.modelIdOf(routeId);
-    if (!lastFailure) {
+    const list = attempted.length > 0 ? attempted : lastFailure ? [lastFailure] : [];
+    const entryCap = Math.min(1000, Math.max(40, Math.floor(7000 / Math.max(list.length, 1))));
+    const failureText = (failure) => {
+      const { candidate, verdict } = failure;
+      const raw = redactErrorText(String(verdict?.detail || verdict?.message || ""), entryCap + 1);
+      const text = raw.length > entryCap ? `${raw.slice(0, entryCap - 1)}…` : raw;
+      const unitLabel = redactErrorText(String(candidate?.unit?.label ?? ""), 120) || "unit";
+      return `${candidateModelName(candidate)} (${unitLabel}): ${text || "no error detail"}`;
+    };
+    if (!lastFailure && attempted.length === 0) {
       this.emit("exhausted", { route: routeId, period, reason: "no alive candidate" });
-      const message = `${id}: every candidate is cooling or unavailable; see the status page for the next probe times`;
+      const coolingDetails = this.#coolingSummary(candidates);
+      const message = coolingDetails
+        ? `${id}: every candidate is cooling or unavailable: ${coolingDetails}`.slice(0, 8000)
+        : `${id}: every candidate is cooling or unavailable; see the status page for the next probe times`;
       return jsonResponse(NO_CANDIDATE_STATUS, format.errorBody(message, "lazy_router_unavailable"));
     }
-    const { candidate, verdict, kind } = lastFailure;
+    const summaryFailure = lastFailure ?? list.at(-1);
+    const { candidate, verdict, kind } = summaryFailure;
     this.emit("exhausted", {
       route: routeId,
       period,
@@ -1328,16 +1379,17 @@ export class LazyRouter {
       failure: kind,
       ...this.#describe(verdict),
     });
-    if (kind === FAILURE.REQUEST) {
-      const message = `${id}: request is incompatible with available models`;
+    const allRequest = list.length > 0 && list.every((entry) => entry.kind === FAILURE.REQUEST);
+    if (allRequest) {
+      const lines = list.map(failureText).join("; ");
+      const message = `${id}: request is incompatible with available models: ${lines}`.slice(0, 8000);
       return jsonResponse(400, format.errorBody(message, "invalid_request_error"));
     }
-    // Quota, credential and every other exhausted path answer with one
-    // deterministic status and message. No provider status, URL, account, or
-    // billing text may reach the client.
+    const lines = list.map(failureText).join("; ");
+    const message = `${id}: no healthy candidate could serve this request. Attempts: ${lines}`.slice(0, 8000);
     return jsonResponse(
       NO_CANDIDATE_STATUS,
-      format.errorBody(`${id}: no healthy candidate could serve this request`, "lazy_router_unavailable"),
+      format.errorBody(message, "lazy_router_unavailable"),
     );
   }
 
@@ -1346,7 +1398,8 @@ export class LazyRouter {
     return {
       status: verdict.status,
       source: verdict.source,
-      error: (verdict.message ?? "").slice(0, 300),
+      error: redactErrorText(String(verdict.message ?? ""), 300),
+      detail: redactErrorText(String(verdict.detail ?? ""), 1000),
     };
   }
 

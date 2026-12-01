@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STATUS_CODES } from "node:http";
+import { extractErrorText } from "../error-redact.mjs";
 import { matchHttpsHost, report } from "../shim/contracts.mjs";
 import { requestBody, requestUrl, withRequestBody } from "../shim/outbound.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
@@ -87,14 +88,15 @@ export function genericUpstreamMessage(status) {
 }
 
 /**
- * Read a bounded error body and return only a category and a generic message.
- * Raw provider text never enters a verdict.
+ * Read a bounded error body, classify quota wording on raw text, and extract
+ * redacted real error text into detail without double-escaped JSON wrapping.
  */
 export async function readErrorVerdict(response) {
   const text = await errorSnippet(response);
   return {
     message: genericUpstreamMessage(response.status),
     category: quotaWording(text) ? "quota" : "error",
+    detail: extractErrorText(text, 1000),
   };
 }
 
@@ -371,6 +373,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
       response = await next(call.target, call.init);
     } catch (error) {
       const kind = classifyThrownFailure(error);
+      const thrownDetail = extractErrorText(error?.detail ?? error?.message ?? String(error), 1000);
       attempt.settle(
         kind === FAILURE.QUOTA
           ? {
@@ -379,6 +382,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
               source: VERDICT_SOURCE.UPSTREAM,
               message: "upstream 429 Too Many Requests",
               category: "quota",
+              detail: thrownDetail,
             }
           : kind === FAILURE.CREDENTIAL
             ? {
@@ -386,6 +390,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
                 status: 401,
                 source: VERDICT_SOURCE.CREDENTIAL,
                 message: "upstream 401 Unauthorized",
+                detail: thrownDetail,
               }
             : {
                 ok: false,
@@ -393,6 +398,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
                 source: VERDICT_SOURCE.NETWORK,
                 message: "upstream connection failed",
                 category: "network",
+                detail: thrownDetail,
               },
       );
       throw error;
@@ -408,6 +414,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
         source: VERDICT_SOURCE.UPSTREAM,
         message: error.message,
         category: error.category,
+        detail: error.detail,
       });
     }
     return response;

@@ -1,7 +1,11 @@
 // Run the official OMP response adapters against one supplied response.
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { parseRequest, encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
+import { normalizeResponsesSse, normalizeToolEvents } from "./responses-shim.mjs";
 
 const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
@@ -80,8 +84,17 @@ export function jsonResponse(value, status = 200) {
   });
 }
 
-export function errorResponse(message, status = 502) {
-  return jsonResponse({ error: { message, type: status < 500 ? "invalid_request_error" : "upstream_error" } }, status);
+export function errorResponse(message, status = 502, detail) {
+  const safeStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+  const cleanDetail = typeof detail === "string" && detail ? extractErrorText(detail, MAX_ERROR_DETAIL_CHARS) : undefined;
+  const cleanMessage = (typeof message === "string" && message ? extractErrorText(message, MAX_ERROR_DETAIL_CHARS) : "")
+    || cleanDetail
+    || "The local OMP parser failed.";
+  return jsonResponse({ error: {
+    message: cleanMessage,
+    type: safeStatus < 500 ? "invalid_request_error" : "upstream_error",
+    ...(cleanDetail ? { detail: cleanDetail } : {}),
+  } }, safeStatus);
 }
 
 function localModel(recipe) {
@@ -139,20 +152,38 @@ function responseBody(source, controller, limit) {
   });
 }
 
+function restoreToolId(id, mapping) {
+  if (typeof id !== "string" || mapping.size === 0) return id;
+  if (mapping.has(id)) return mapping.get(id);
+  const sep = id.indexOf("|");
+  if (sep > 0) {
+    const prefix = id.slice(0, sep);
+    if (mapping.has(prefix)) return `${mapping.get(prefix)}${id.slice(sep)}`;
+  }
+  return id;
+}
+
 function restoreIds(message, mapping) {
-  if (!message?.content) return;
+  if (!message?.content || mapping.size === 0) return;
   for (const block of message.content) {
-    if (block.type === "toolCall" && mapping.has(block.id)) block.id = mapping.get(block.id);
+    if (block.type === "toolCall") block.id = restoreToolId(block.id, mapping);
   }
 }
 
 function restoredEvent(event, mapping) {
   if (mapping.size === 0) return event;
   const copy = { ...event };
+  if (event.toolCall?.type === "toolCall") {
+    const restored = restoreToolId(event.toolCall.id, mapping);
+    if (restored !== event.toolCall.id) copy.toolCall = { ...event.toolCall, id: restored };
+  }
   for (const key of ["partial", "message", "error"]) {
     if (!event[key]?.content) continue;
-    copy[key] = { ...event[key], content: event[key].content.map(block =>
-      block.type === "toolCall" && mapping.has(block.id) ? { ...block, id: mapping.get(block.id) } : block) };
+    copy[key] = { ...event[key], content: event[key].content.map(block => {
+      if (block.type !== "toolCall") return block;
+      const restored = restoreToolId(block.id, mapping);
+      return restored !== block.id ? { ...block, id: restored } : block;
+    }) };
   }
   return copy;
 }
@@ -298,7 +329,12 @@ export async function decodeUpstream({ path, request, recipe: recipeText, body, 
   try {
     if (status < 200 || status >= 300) throw new Error("A raw OMP response must be successful.");
     const streamProvider = await PROVIDERS[recipe.api]();
-    const source = new Response(responseBody(body, controller, maxResponseBytes), { status, headers });
+    const boundedBody = responseBody(body, controller, maxResponseBytes);
+    const contentType = (new Headers(headers).get("content-type") ?? "").toLowerCase();
+    const normalizedBody = recipe.api === "openai-responses" && !contentType.includes("application/json")
+      ? normalizeResponsesSse(boundedBody)
+      : boundedBody;
+    const source = new Response(normalizedBody, { status, headers });
     let used = false;
     const fetchOnce = async () => {
       if (used || controller.signal.aborted) {
@@ -312,13 +348,18 @@ export async function decodeUpstream({ path, request, recipe: recipeText, body, 
     // The request builder receives public tool definitions and fixed local data.
     // Its fetch hook consumes the supplied body; no request leaves this process.
     const context = { messages: [{ role: "user", content: "Decode the supplied response.", timestamp: 0 }], tools: parsed.context.tools };
-    const events = streamProvider(localModel(recipe), context, {
+    const model = localModel(recipe);
+    const rawEvents = streamProvider(model, context, {
       apiKey: recipe.api === "google-gemini-cli" ? JSON.stringify({ token: PARSER_VALUE, projectId: PARSER_VALUE }) : PARSER_VALUE,
       fetch: fetchOnce, signal: controller.signal, maxHttpAttempts: 1, codexSseMaxAttempts: 1,
-      acceptEmptyResponse: true, transport: "sse", stateful: false, cacheRetention: "none",
+      acceptEmptyResponse: true, transport: "sse", statefulResponses: false, cacheRetention: "none",
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
+    const normalizedEvents = normalizeToolEvents(rawEvents);
+    const events = reachesOfficialEndpoint({ ...model, provider: recipe.provider })
+      ? normalizedEvents
+      : wrapLeakedThinkingStream(normalizedEvents);
     if (!parsed.stream) {
       let message;
       for await (const event of events) {

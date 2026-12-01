@@ -7,6 +7,7 @@
 // caller. No answer text is retained after it reaches a frame.
 
 import { randomUUID } from "node:crypto";
+import { extractErrorText, redactErrorText } from "../error-redact.mjs";
 import { rebuildResponse, serializeSseFrame, transformSseStream } from "../shim/sse.mjs";
 
 const ERROR = "adapter_unsupported: anthropic messages";
@@ -426,7 +427,13 @@ export function messagesSseAsChat(response, model) {
       }
       if (type === "error") {
         ensureRole(emitBytes);
-        emit(emitBytes, { error: { type: "upstream_error", message: "Anthropic upstream reported a failure" } });
+        const err = event.error;
+        const errType = typeof err?.type === "string" ? redactErrorText(err.type, 100) : "";
+        const errMsg = extractErrorText(err ?? event, 1000);
+        const message = errMsg
+          ? (errType && !errMsg.includes(errType) ? `${errType}: ${errMsg}` : errMsg)
+          : (errType || "Anthropic upstream reported a failure");
+        emit(emitBytes, { error: { type: errType || "upstream_error", message } });
         done = true;
       }
     },

@@ -161,6 +161,31 @@ describe("official remote OMP gateway", () => {
       if (streaming) expect(text).toContain("data: [DONE]");
     }
   });
+  test("remote handle catch preserves real status and redacted error detail", async () => {
+    const config = { ...gatewayConfig, authDatabase: join(dir, "auth-err-detail.db") };
+    const init = { ...gatewayInit, routingFactory: () => ({
+      async dispatch() {
+        throw Object.assign(new Error("boom"), {
+          status: 503,
+          detail: "upstream failed for user@fixture.invalid in projects/p-123 Bearer ya29.secret_remote_token_999",
+        });
+      },
+      close: () => {},
+    }) };
+    const failing = await createRemoteGateway(config, init);
+    try {
+      const response = await failing.handle(new Request("http://private/v1/chat/completions", {
+        method: "POST", headers, body: JSON.stringify({ model: "friendly", messages: [{ role: "user", content: "hi" }] }),
+      }));
+      expect(response.status).toBe(503);
+      const body = await response.json();
+      expect(body.error.message).toBe("upstream failed for *** in projects/*** Bearer ***");
+      expect(body.error.detail).toBe("upstream failed for *** in projects/*** Bearer ***");
+      expect(JSON.stringify(body)).not.toMatch(/user@fixture\.invalid|p-123|ya29\.secret_remote_token/);
+    } finally {
+      await failing.close();
+    }
+  });
 });
 
 describe("admin routing snapshot", () => {

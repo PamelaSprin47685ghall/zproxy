@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { decodeUpstream, errorResponse, finishBody, jsonResponse } from "./local-codec.mjs";
 import { parseRecipe } from "./contract.mjs";
 import { createAgWorker } from "./ag-worker.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 
 const MAX_ENVELOPE = 65536;
@@ -113,7 +114,15 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
       if (stopping) return errorResponse("The local codec is stopping.", 503);
       if (!ag.started) return new Response(request.body, { headers: { "content-type": "application/json" } });
       try { return await ag.augment(request.body, request.signal); }
-      catch { return errorResponse("The Antigravity request context could not be restored.", 502); }
+      catch (error) {
+        const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
+        const raw = typeof error?.detail === "string" && error.detail ? error.detail
+          : error instanceof Error && error.message ? error.message : "";
+        const detail = raw ? extractErrorText(raw, MAX_ERROR_DETAIL_CHARS) : undefined;
+        const message = detail || "The Antigravity request context could not be restored.";
+        process.stderr.write(`zproxy-omp local /request error status=${status}: ${JSON.stringify(message)}\n`);
+        return errorResponse(message, status, detail);
+      }
     }
     if (request.method !== "POST" || path !== "/decode") return errorResponse("Unknown local decoder route.", 404);
     if (stopping) return errorResponse("The local OMP parser is stopping.", 503);
@@ -134,7 +143,12 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
     } catch (error) {
       release();
       await decode?.body.cancel(error).catch(() => {});
-      return errorResponse(error instanceof Error ? error.message : "The response could not be decoded.", 400);
+      const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
+      const raw = typeof error?.detail === "string" && error.detail ? error.detail
+        : error instanceof Error && error.message ? error.message : "";
+      const detail = raw ? extractErrorText(raw, MAX_ERROR_DETAIL_CHARS) : undefined;
+      const message = detail || "The response could not be decoded.";
+      return errorResponse(message, status, detail);
     }
   };
   const server = Bun.serve({

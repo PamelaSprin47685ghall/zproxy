@@ -74,6 +74,11 @@ const maxOfficialRetryAfter = 6 * time.Hour
 // handed a test one.
 var officialHop = (*antigravity.Client).ZProxyRaw
 
+// officialPrepareBuild is the one official envelope builder. Production uses
+// api.ZProxyOfficialPrepare unchanged; a test may wrap it to substitute a
+// network-free companion while exercising the full HTTP route and model lookup.
+var officialPrepareBuild = api.ZProxyOfficialPrepare
+
 // officialPrepareInput is the private prepare exchange. It carries the account
 // selection, the caller request, the public model projection, and the short
 // lived access token that never leaves the remote process.
@@ -227,15 +232,18 @@ func officialFailure(err error) (int, string) {
 	var boot *officialBootStatus
 	if errors.As(err, &boot) {
 		if boot.Status >= 400 && boot.Status <= 599 {
-			return boot.Status, errOfficialBoot.Error()
+			return boot.Status, boot.Error()
 		}
-		return 502, errOfficialBoot.Error()
+		return 502, boot.Error()
 	}
 	if errors.Is(err, errOfficialBoot) {
 		return 502, errOfficialBoot.Error()
 	}
 	var upstream *antigravity.UpstreamError
 	if errors.As(err, &upstream) && upstream.Status >= 400 && upstream.Status <= 599 {
+		if text := api.ZProxyUpstreamMessage(upstream); text != "" {
+			return upstream.Status, text
+		}
 		return upstream.Status, officialMessageUpstream
 	}
 	// ZProxyOfficialPrepare reports every client fault as a *service.Error with
@@ -285,19 +293,50 @@ func officialBlocked(err error) bool {
 // officialDiagnose writes one fixed diagnostic line to stderr for an official
 // answer the worker classified as an account-level refusal candidate. It exists
 // so an operator can tell an upstream reason code apart from a transport fault
-// without any of that text reaching a caller: the line carries only the status,
-// the ErrorInfo reason, and whether the retry moment was present. No body, no
-// project, no handle, no device, no token, and no mailbox is written.
-func officialDiagnose(err error) {
+// without any of that text reaching a caller: the line carries the status, the
+// ErrorInfo reason, and the upstream error body itself, bounded so one answer
+// cannot flood the log. No project, handle, device, token, or mailbox is
+// written.
+func officialDiagnose(err error, accessToken string) {
 	var upstream *antigravity.UpstreamError
-	if !errors.As(err, &upstream) {
+	if errors.As(err, &upstream) {
+		reason := upstream.Reason()
+		if reason != "" {
+			reason = plainReason(reason)
+		}
+		fmt.Fprintf(os.Stderr, "zproxy-ag: upstream status=%d reason=%q body=%s\n",
+			upstream.Status, reason, api.ZProxySanitizeText(officialRedactToken(string(upstream.Body), accessToken)))
 		return
 	}
-	reason := upstream.Reason()
-	if reason != "" {
-		reason = plainReason(reason)
+	var boot *officialBootStatus
+	if errors.As(err, &boot) {
+		fmt.Fprintf(os.Stderr, "zproxy-ag: boot status=%d reason=%q body=%s\n",
+			boot.Status, plainReason(boot.Reason), officialLogBody([]byte(boot.Detail)))
 	}
-	fmt.Fprintf(os.Stderr, "zproxy-ag: upstream status=%d reason=%q\n", upstream.Status, reason)
+}
+
+// officialLogBody keeps the exact upstream body for operator diagnosis while
+// stripping control bytes that could forge or break a log line. It does not
+// parse, redact, or interpret the body.
+func officialLogBody(body []byte) string {
+	const limit = 2000
+	if len(body) > limit {
+		body = body[:limit]
+	}
+	var out strings.Builder
+	for _, b := range body {
+		switch {
+		case b == '\n':
+			out.WriteString("\\n")
+		case b == '\r':
+			out.WriteString("\\r")
+		case b < 32 || b == 127:
+			fmt.Fprintf(&out, "\\x%02x", b)
+		default:
+			out.WriteByte(b)
+		}
+	}
+	return out.String()
 }
 
 // plainReason keeps only the characters an upstream reason code is made of, so
@@ -341,15 +380,23 @@ func officialRetryAfter(err error) string {
 }
 
 // officialFailureReply writes one official rejection. A refusal of the request
-// content carries the private classification, so the Bun owner keeps it out of
-// its account accounting; any other 429 carries the upstream retry moment when
-// it named a bounded future one. Both keep the status and the fixed sentence,
-// and neither repeats a reason, a body, a project, a handle, or a token.
+// content or an account block carries the private classification header, and a
+// bounded 429 retry moment is forwarded as Retry-After. Every upstream failure
+// is diagnosed to stderr, and the reply carries the redacted real error text.
 func officialFailureReply(w http.ResponseWriter, err error) {
-	status, message := officialFailure(err)
-	if status >= 500 || status == http.StatusForbidden {
-		officialDiagnose(err)
+	officialFailureReplyRedacted(w, err, "")
+}
+
+func officialFailureReplyRedacted(w http.ResponseWriter, err error, accessToken string) {
+	messageErr := err
+	var upstream *antigravity.UpstreamError
+	if accessToken != "" && errors.As(err, &upstream) {
+		copy := *upstream
+		copy.Body = []byte(officialRedactToken(string(upstream.Body), accessToken))
+		messageErr = &copy
 	}
+	status, message := officialFailure(messageErr)
+	officialDiagnose(err, accessToken)
 	if officialBlocked(err) {
 		w.Header().Set(officialRefusalHeader, officialBlockedContent)
 	} else if officialRefused(err) {
@@ -357,7 +404,7 @@ func officialFailureReply(w http.ResponseWriter, err error) {
 	} else if retry := officialRetryAfter(err); retry != "" {
 		w.Header().Set("Retry-After", retry)
 	}
-	officialReply(w, status, message)
+	officialReply(w, status, officialRedactToken(message, accessToken))
 }
 
 // officialPrepare builds the envelope for one selected account. The runtime
@@ -379,20 +426,64 @@ func (worker *worker) officialPrepare(w http.ResponseWriter, r *http.Request) {
 	}
 	account, err := worker.official.get(r.Context(), input.Handle, input.Device, input.AccessToken, input.ExpiresAt)
 	if err != nil {
-		officialDiagnose(err)
-		officialFailureReply(w, err)
+		officialFailureReplyRedacted(w, err, input.AccessToken)
 		return
 	}
-	officialModel, ok := account.model(input.Model.ID)
+	effort, reqThinkingDisabled, err := api.ZProxyReadEffort(input.Request, input.Model.ModelProvider)
+	if err != nil {
+		msg := api.ZProxySanitizeText(err.Error())
+		if msg == "" {
+			msg = officialMessageInput
+		}
+		officialReply(w, 400, officialRedactToken(msg, input.AccessToken))
+		return
+	}
+	// A request-level "none" only disables thinking when the projection itself
+	// named no tier. A model that requires thinking reports its tier through the
+	// projection, and that tier must survive the request-level flag: turning it
+	// off would send a shape the upstream refuses.
+	thinkingDisabled := input.Model.ThinkingDisabled || (reqThinkingDisabled && input.Model.ThinkingLevel == 0)
+	// The projection tier is the account-relative truth when the projection
+	// defaulted it or clamped a request tier the model does not support. Prefer
+	// it, and let the account fall through related tiers instead of failing.
+	preferred := effort
+	flexible := effort == "" && !thinkingDisabled
+	if !thinkingDisabled {
+		if projected := zproxyProjectionEffort(input.Model.ThinkingLevel); projected != "" && projected != effort {
+			preferred = projected
+			flexible = true
+		}
+	}
+	officialModel, ok := account.resolveModelTiers(input.Model.ID, preferred, flexible, thinkingDisabled)
 	if !ok {
-		officialReply(w, 503, officialMessageModel)
+		trimmed := strings.TrimPrefix(strings.TrimSpace(input.Model.ID), "models/")
+		account.mu.RLock()
+		count := len(account.catalog.Models)
+		bare := false
+		if m, exists := account.catalog.Models["models/"+trimmed]; exists && !m.Disabled {
+			bare = true
+		} else if m, exists := account.catalog.Models[trimmed]; exists && !m.Disabled {
+			bare = true
+		}
+		account.mu.RUnlock()
+		fmt.Fprintf(os.Stderr, "zproxy-ag: model unavailable id=%q catalog_count=%d bare_match=%t\n", input.Model.ID, count, bare)
+		officialReply(w, 503, fmt.Sprintf("%s: model %q (catalog_count=%d bare_match=%t)", officialMessageModel, input.Model.ID, count, bare))
 		return
 	}
-	envelope, err := api.ZProxyOfficialPrepare(r.Context(), input.Request, input.Model, officialModel,
+	projection := input.Model
+	if thinkingDisabled {
+		projection.ThinkingDisabled = true
+	}
+	if projection.ThinkingLevel == 0 {
+		switch officialModel.ThinkingLevel {
+		case 1, 2, 3, 100:
+			projection.ThinkingLevel = officialModel.ThinkingLevel
+		}
+	}
+	envelope, err := officialPrepareBuild(r.Context(), input.Request, projection, officialModel,
 		input.Scope, input.Project, account.device, worker.official.sessions, account.client)
 	if err != nil {
-		officialDiagnose(err)
-		officialFailureReply(w, err)
+		officialFailureReplyRedacted(w, err, input.AccessToken)
 		return
 	}
 	body, err := json.Marshal(envelope)
@@ -434,13 +525,12 @@ func (worker *worker) officialSend(w http.ResponseWriter, r *http.Request) {
 	}
 	account, err := worker.official.get(r.Context(), input.Handle, input.Device, input.AccessToken, input.ExpiresAt)
 	if err != nil {
-		status, message := officialFailure(err)
-		officialReply(w, status, message)
+		officialFailureReplyRedacted(w, err, input.AccessToken)
 		return
 	}
 	response, err := officialHop(account.client, r.Context(), envelope)
 	if err != nil {
-		officialFailureReply(w, err)
+		officialFailureReplyRedacted(w, err, input.AccessToken)
 		return
 	}
 	worker.streamOfficial(w, response)

@@ -639,3 +639,172 @@ func TestZProxyOfficialPrepareRejectsPrivateContextAndRequest(t *testing.T) {
 		t.Fatal("a malformed request reached the official session")
 	}
 }
+
+func TestZProxySanitizeSecretFields(t *testing.T) {
+	input := `{"access_token":"alpha", "refresh_token":"bravo", "api_key":"charlie", "client_secret":"delta", "authorization":"echo", "message":"visible"}`
+	got := ZProxySanitizeText(input)
+	for _, secret := range []string{"alpha", "bravo", "charlie", "delta", "echo"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret leaked: %q", got)
+		}
+	}
+	if !strings.Contains(got, "visible") {
+		t.Fatalf("message lost: %q", got)
+	}
+}
+
+func TestZProxyReadEffort(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		wantEffort   string
+		wantDisabled bool
+	}{
+		{"absent", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, "", false},
+		{"none", `{"model":"m","reasoning_effort":"none","messages":[]}`, "low", true},
+		{"minimal", `{"model":"m","reasoning_effort":"minimal","messages":[]}`, "low", false},
+		{"low", `{"model":"m","reasoning_effort":"low","messages":[]}`, "low", false},
+		{"medium", `{"model":"m","reasoning_effort":"medium","messages":[]}`, "medium", false},
+		{"high", `{"model":"m","reasoning_effort":"high","messages":[]}`, "high", false},
+		{"xhigh", `{"model":"m","reasoning_effort":"xhigh","messages":[]}`, "xhigh", false},
+		{"max", `{"model":"m","reasoning_effort":"max","messages":[]}`, "xhigh", false},
+		{"gemini enum", `{"model":"m","reasoning_effort":"THINKING_LEVEL_HIGH","messages":[]}`, "high", false},
+		{"reasoning object", `{"model":"m","reasoning":{"effort":"medium"},"messages":[]}`, "medium", false},
+		{"google thinking level", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_level":"THINKING_LEVEL_LOW"}}},"messages":[]}`, "low", false},
+		{"budget zero disables", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":0}}},"messages":[]}`, "low", true},
+		{"budget 1024", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":1024}}},"messages":[]}`, "low", false},
+		{"budget 8192", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":8192}}},"messages":[]}`, "medium", false},
+		{"budget 16384", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":16384}}},"messages":[]}`, "high", false},
+		{"budget 24576", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":24576}}},"messages":[]}`, "xhigh", false},
+		{"budget negative dynamic", `{"model":"m","extra_body":{"google":{"thinking_config":{"thinking_budget":-1}}},"messages":[]}`, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			effort, disabled, err := ZProxyReadEffort([]byte(tc.raw), antigravity.ProviderGoogle)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if effort != tc.wantEffort || disabled != tc.wantDisabled {
+				t.Fatalf("got (%q, %v), want (%q, %v)", effort, disabled, tc.wantEffort, tc.wantDisabled)
+			}
+		})
+	}
+}
+
+func TestZProxyOfficialPrepareAcceptsSameFamilyTierVariants(t *testing.T) {
+	raw := []byte(`{"model":"friendly","messages":[{"role":"user","content":"Hello"}]}`)
+	for _, tc := range []struct {
+		name       string
+		projection string
+		model      string
+		wantOK     bool
+	}{
+		{"bare to low", "gemini-4-argon", "gemini-4-argon-low", true},
+		{"bare to medium", "gemini-4-argon", "gemini-4-argon-medium", true},
+		{"bare to high", "gemini-4-argon", "gemini-4-argon-high", true},
+		{"bare to xhigh", "gemini-4-argon", "gemini-4-argon-xhigh", true},
+		{"bare to thinking", "claude-opus-4-6", "claude-opus-4-6-thinking", true},
+		{"prefixed bare to tiered", "models/gemini-4-argon", "models/gemini-4-argon-high", true},
+		{"explicit suffix exact", "gemini-4-argon-low", "gemini-4-argon-low", true},
+		{"explicit suffix refuses sibling tier", "gemini-4-argon-low", "gemini-4-argon-high", false},
+		{"explicit suffix refuses bare", "gemini-4-argon-low", "gemini-4-argon", false},
+		{"bare refuses unknown suffix", "gemini-4-argon", "gemini-4-argon-ultra", false},
+		{"bare refuses another family", "gemini-4-argon", "gemini-4-neon-low", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projection := zproxyOfficialTestProjection()
+			projection.ID = tc.projection
+			model := zproxyOfficialTestCatalog()
+			model.ID = tc.model
+			_, err := ZProxyOfficialPrepare(context.Background(), raw, projection, model, "scope", "project",
+				zproxyOfficialTestDevice(), zproxyOfficialTestSessions(t), &zproxyFakeCompanion{})
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected acceptance, got %v", err)
+			}
+			if !tc.wantOK && zproxyOfficialStatus(err) != 400 {
+				t.Fatalf("expected 400 mismatch, got %v", err)
+			}
+		})
+	}
+}
+
+func TestZProxyOfficialPreparedAndCompositionKeepSanitizedRealText(t *testing.T) {
+	prepared := zproxyOfficialPrepared(&service.Error{
+		Status:  400,
+		Message: "images unsupported for person@example.com in projects/secret-proj-1",
+	})
+	if zproxyOfficialStatus(prepared) != 400 {
+		t.Fatalf("unexpected status %d", zproxyOfficialStatus(prepared))
+	}
+	if !strings.Contains(prepared.Error(), "images unsupported for *** in projects/***") {
+		t.Fatalf("missing sanitized real message: %q", prepared.Error())
+	}
+	for _, secret := range []string{"person@example.com", "secret-proj-1"} {
+		if strings.Contains(prepared.Error(), secret) {
+			t.Fatalf("leaked %q in %q", secret, prepared.Error())
+		}
+	}
+	emptyFault := zproxyOfficialPrepared(&service.Error{Status: 400, Message: "   "})
+	if emptyFault.Error() != zproxyOfficialInvalidRequest {
+		t.Fatalf("empty fault message mapped to %q", emptyFault.Error())
+	}
+
+	upstream := &antigravity.UpstreamError{
+		Status: 503,
+		Body:   []byte(`{"error":{"status":"UNAVAILABLE","message":"backend overloaded for person@example.com with Bearer secrettoken12345"}}`),
+	}
+	composed := zproxyOfficialComposition(upstream)
+	if zproxyOfficialStatus(composed) != 503 {
+		t.Fatalf("unexpected composition status %d", zproxyOfficialStatus(composed))
+	}
+	if !strings.Contains(composed.Error(), "backend overloaded for *** with Bearer ***") {
+		t.Fatalf("composition dropped real upstream text: %q", composed.Error())
+	}
+	for _, secret := range []string{"person@example.com", "secrettoken12345"} {
+		if strings.Contains(composed.Error(), secret) {
+			t.Fatalf("composition leaked %q in %q", secret, composed.Error())
+		}
+	}
+	nonUpstream := zproxyOfficialComposition(errors.New("internal template err"))
+	if nonUpstream.Error() != zproxyOfficialUnavailable {
+		t.Fatalf("non-upstream composition error mapped to %q", nonUpstream.Error())
+	}
+}
+
+func TestZProxyOfficialPrepareRestoresGoogleThoughtSignature(t *testing.T) {
+	cache := NewZProxyCache()
+	first := `{"model":"friendly","messages":[{"role":"user","content":"original prompt"}]}`
+	decoded := zproxyDecodeFixture(t, first, zproxyFrame(`[{"text":"answer","thoughtSignature":"owned-fixture-thought-signature"}]`)+zproxyEnd(),
+		"google", "/v1/chat/completions", false, cache)
+	if decoded.Code != 200 {
+		t.Fatalf("decode failed: %d %s", decoded.Code, decoded.Body.String())
+	}
+	next := `{"model":"friendly","messages":[{"role":"user","content":"original prompt"},{"role":"assistant","content":"answer"},{"role":"user","content":"followup"}]}`
+	augmented, err := cache.Augment([]byte(next))
+	if err != nil || !strings.Contains(string(augmented), "_zproxy_ag") {
+		t.Fatalf("augment failed: %s %v", augmented, err)
+	}
+	projection := zproxyOfficialTestProjection()
+	projection.ID = "gemini-3.8-flash"
+	model := zproxyOfficialTestCatalog()
+	model.ID = "gemini-3.8-flash-low"
+	envelope, err := ZProxyOfficialPrepare(context.Background(), augmented, projection, model, "scope", "project",
+		zproxyOfficialTestDevice(), zproxyOfficialTestSessions(t), &zproxyFakeCompanion{})
+	if err != nil {
+		t.Fatalf("official prepare failed: %v", err)
+	}
+	restored := false
+	for _, content := range envelope.Request.Contents {
+		if content.Role != "model" {
+			continue
+		}
+		for _, part := range content.Parts {
+			if part.ThoughtSignature == "owned-fixture-thought-signature" {
+				restored = true
+			}
+		}
+	}
+	if !restored {
+		t.Fatalf("official prepare dropped matching Google thought signature: %+v", envelope.Request.Contents)
+	}
+}

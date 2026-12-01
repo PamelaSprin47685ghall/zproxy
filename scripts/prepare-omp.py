@@ -50,11 +50,22 @@ def link_native():
         print(f"Warning: the published native addon is {installed} but the OMP source is "
               f"{expected}; linking the published binaries anyway.")
     # OMP treats its source tree as a workspace and checks the native directory first.
-    for variant in ("baseline", "modern"):
-        source = PLUGIN / f"node_modules/@oh-my-pi/pi-natives-linux-x64/pi_natives.linux-x64-{variant}.node"
+    addon_dir = PLUGIN / "node_modules/@oh-my-pi/pi-natives-linux-x64"
+    baseline = addon_dir / "pi_natives.linux-x64-baseline.node"
+    modern = addon_dir / "pi_natives.linux-x64-modern.node"
+    for source in (baseline, modern):
         if not source.is_file():
             raise RuntimeError("The Linux native addons were not installed.")
-        destination = PLUGIN / "vendor/omp/packages/natives/native" / source.name
+    # OMP 19.4 resolves the default name, while the published leaf still ships
+    # only baseline and modern. Use the baseline binary for that lookup.
+    default_source = addon_dir / "pi_natives.linux-x64.node"
+    links = [
+        (baseline.name, baseline),
+        (modern.name, modern),
+        ("pi_natives.linux-x64.node", default_source if default_source.is_file() else baseline),
+    ]
+    for name, source in links:
+        destination = PLUGIN / "vendor/omp/packages/natives/native" / name
         destination.unlink(missing_ok=True)
         destination.symlink_to(os.path.relpath(source, destination.parent))
 

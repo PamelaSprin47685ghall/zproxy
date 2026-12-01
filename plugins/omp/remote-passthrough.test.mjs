@@ -187,3 +187,48 @@ test("the private passthrough marker never enters the core HTTP bridge", async (
   expect(publicResponse.headers.has("x-zproxy-passthrough")).toBe(false);
   expect(await publicResponse.text()).toBe(event);
 });
+
+test("passthrough failures and 200 JSON quota errors return redacted real bodies", async () => {
+  const makeScope = name => ({
+    name, completionPath: "/v1/chat/completions", allows: () => true,
+    credentialSessionId: () => `err-${name}`,
+    retain() { return () => {}; },
+  });
+  const httpFail = createPassthrough({
+    config: { passthroughProviders: ["fixture"], headerTimeoutMs: 1000, idleTimeoutMs: 1000 },
+    storage: gateway.storage, registry: gateway.registry,
+    resolveModel: () => gateway.registry.find("fixture", "demo"),
+    fetch: async () => Response.json(
+      { error: { message: "Backend overloaded in projects/proj-9 for ops@fixture.invalid Bearer sk-pass-secret123456" } },
+      { status: 503, headers: { "retry-after": "7" } },
+    ),
+  });
+  const res1 = await httpFail(new Request("http://private/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "fixture/demo", messages: [] }),
+  }), makeScope("u1"));
+  expect(res1.status).toBe(503);
+  expect(res1.headers.get("retry-after")).toBe("7");
+  const body1 = await res1.json();
+  expect(body1.error.type).toBe("upstream_error");
+  expect(body1.error.message).toBe("Backend overloaded in projects/*** for *** Bearer ***");
+  expect(body1.error.detail).toBe("Backend overloaded in projects/*** for *** Bearer ***");
+
+  const quota200 = createPassthrough({
+    config: { passthroughProviders: ["fixture"], headerTimeoutMs: 1000, idleTimeoutMs: 1000 },
+    storage: gateway.storage, registry: gateway.registry,
+    resolveModel: () => gateway.registry.find("fixture", "demo"),
+    fetch: async () => Response.json(
+      { error: { type: "billing_error", message: "Insufficient credits for alice@fixture.invalid. Purchase more credits." } },
+      { status: 200 },
+    ),
+  });
+  const res2 = await quota200(new Request("http://private/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "fixture/demo", messages: [] }),
+  }), makeScope("u2"));
+  expect(res2.status).toBe(429);
+  const body2 = await res2.json();
+  expect(body2.error.type).toBe("insufficient_quota");
+  expect(body2.error.message).toContain("Purchase more credits.");
+  expect(body2.error.detail).toContain("Purchase more credits.");
+  expect(JSON.stringify(body2)).not.toContain("alice@fixture.invalid");
+});
