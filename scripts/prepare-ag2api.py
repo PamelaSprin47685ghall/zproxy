@@ -18,6 +18,41 @@ from bundle_support import (PLUGIN, ROOT, download, read_source_commit, read_ups
 TEST_PACKAGES = ("./cmd/zproxy-ag", "./internal/api", "./internal/service", "./internal/antigravity")
 GO_VERSION = re.compile(r"^go version go(\d+\.\d+(?:\.\d+)?) linux/amd64$")
 
+# The pinned AG2API compiles a client's JSON Schema once per request: for a strict or
+# validated function declaration, and for a response_format schema it then checks the
+# answer against. The codec overlay forwards both schemas upstream and leaves the
+# judgement to the caller, so those compilations protect nothing, cost CPU on every
+# request, and answer 400 for a schema the compiler cannot load (for example $ref).
+# Each edit is an exact anchor and its replacement: a missing or ambiguous anchor
+# fails preparation instead of shipping the previous, over-strict behavior.
+SOURCE_PATCHES = ((
+    "internal/service/request.go", (
+        ("\tcontract := &toolContract{required: config.Mode == \"required\", names: map[string]bool{}, "
+         "arguments: map[string][]string{}, schemas: map[string]*schemaValidator{}}",
+         "\tcontract := &toolContract{required: config.Mode == \"required\", names: map[string]bool{}, "
+         "arguments: map[string][]string{}}"),
+        ("\t\tif !declaration.Strict && config.Mode != \"validated\" {\n"
+         "\t\t\tcontinue\n"
+         "\t\t}\n"
+         "\t\tvalidator, err := compileSchema(schema)\n"
+         "\t\tif err != nil {\n"
+         "\t\t\treturn request, nil, &Error{Status: http.StatusBadRequest, "
+         "Message: fmt.Sprintf(\"function %q parameters: %v\", name, err)}\n"
+         "\t\t}\n"
+         "\t\tcontract.schemas[name] = validator\n"
+         "\t}\n"
+         "\tfor _, name := range config.AllowedFunctionNames {",
+         "\t}\n"
+         "\tfor _, name := range config.AllowedFunctionNames {"),
+        ("\tvalidator, err := compileSchema(config.ResponseSchema)\n"
+         "\tif err != nil {\n"
+         "\t\treturn request, nil, &Error{Status: http.StatusBadRequest, Message: \"response schema: \" + err.Error()}\n"
+         "\t}\n"
+         "\treturn requireOutput(request, &jsonOutput{schema: validator}, schemaInstruction+string(config.ResponseSchema))",
+         "\treturn requireOutput(request, &jsonOutput{}, schemaInstruction+string(config.ResponseSchema))"),
+    ),
+),)
+
 
 def output(arguments, **options):
     return subprocess.check_output([str(value) for value in arguments], text=True, **options)
@@ -70,6 +105,26 @@ def go_environment(binary, cache):
         "GOPRIVATE": "", "GONOPROXY": "", "GONOSUMDB": "", "GOINSECURE": "",
     })
     return environment
+
+
+def patch_sources(source):
+    """Apply the vendored source patches and return the provenance of every patched file."""
+    patched = []
+    for relative, edits in SOURCE_PATCHES:
+        path = source / relative
+        text = path.read_text()
+        for anchor, replacement in edits:
+            if text.count(anchor) == 1:
+                text = text.replace(anchor, replacement)
+            elif text.count(anchor) == 0 and replacement in text:
+                continue  # An already patched snapshot stays as it is.
+            else:
+                kind = "ambiguous" if anchor in text else "missing"
+                raise RuntimeError(f"The AG2API source patch anchor is {kind} in {relative}: "
+                                   f"{anchor.splitlines()[0].strip()}")
+        path.write_text(text)
+        patched.append({"path": relative, "sha256": sha256(path)})
+    return patched
 
 
 def copy_overlay(source, required):
@@ -143,7 +198,7 @@ def check_static(binary):
         raise RuntimeError("The AG2API codec worker must be a static Linux executable.")
 
 
-def build(go, source, config, commit, overlay, cache):
+def build(go, source, config, commit, patches, overlay, cache):
     environment = go_environment(go, cache)
     run([go, "test", "-mod=readonly", "-p=2", "-count=1", "-timeout=120s", *TEST_PACKAGES],
         cwd=source, env=environment)
@@ -166,6 +221,7 @@ def build(go, source, config, commit, overlay, cache):
         manifest = {
             "schema": 1, "target": "linux-amd64", "static": True,
             "source": {"repository": config["repository"], "commit": commit},
+            "sourcePatches": patches,
             "toolchain": {"version": go_version(go, environment)},
             "workerSha256": sha256(binary), "overlaySha256": overlay,
             "licenseSha256": {path.relative_to(notices).as_posix(): sha256(path)
@@ -200,11 +256,12 @@ def main():
     commit = read_source_commit(source)
     if not (source / "LICENSE").is_file():
         raise RuntimeError("The AG2API license is missing.")
+    patches = patch_sources(source)
     overlay = copy_overlay(source, required=not arguments.prepare_only)
     print(f"AG2API source {config['ag2api']['repository']} at {commit}: {source}", flush=True)
     print(f"Go {toolchain}: {go}", flush=True)
     if not arguments.prepare_only:
-        build(go, source, config["ag2api"], commit, overlay, cache)
+        build(go, source, config["ag2api"], commit, patches, overlay, cache)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,15 @@ func ZProxyPrepare(request antigravity.GenerateRequest, model antigravity.Catalo
 	// see as the call it got. The caller owns that judgement, so disable the tool
 	// contract check and forward every call unchanged.
 	state.tools = nil
+	// Upstream also drops every call it receives for a request without function
+	// declarations and reports UNEXPECTED_TOOL_CALL. A client that declared no tools
+	// still owns what it does with a call the model made, so keep the call.
+	state.noFunctions = false
+	// Upstream checks a response_format body against the client's JSON Schema while
+	// the answer streams and fails the whole response with 502 on a mismatch the
+	// caller can judge itself. The prepared request still carries the client's format
+	// and the instruction written for it; only the rejection is dropped.
+	state.json = nil
 	return prepared, &ZProxyOutput{state: state}, nil
 }
 

@@ -89,6 +89,45 @@ func zproxyArguments(t *testing.T, raw string) any {
 	return value
 }
 
+// zproxyContent returns the answer text a client received, streamed or not.
+func zproxyContent(t *testing.T, stream bool, text string) string {
+	t.Helper()
+	record := func(body map[string]any) string {
+		var answer strings.Builder
+		choices, _ := body["choices"].([]any)
+		for _, choice := range choices {
+			choice, _ := choice.(map[string]any)
+			message, _ := choice["delta"].(map[string]any)
+			if message == nil {
+				message, _ = choice["message"].(map[string]any)
+			}
+			if value, _ := message["content"].(string); value != "" {
+				answer.WriteString(value)
+			}
+		}
+		return answer.String()
+	}
+	if !stream {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(text), &body); err != nil {
+			t.Fatalf("the unary response is not JSON: %v %s", err, text)
+		}
+		return record(body)
+	}
+	var answer strings.Builder
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatalf("the stream frame is not JSON: %v %s", err, line)
+		}
+		answer.WriteString(record(chunk))
+	}
+	return answer.String()
+}
+
 func TestZProxyPrepareUsesThePinnedToolAndSchemaRules(t *testing.T) {
 	raw := []byte(`{"model":"friendly","messages":[{"role":"user","content":"Find a book"}],"tools":[{"type":"function","function":{"name":"find.book","parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},"strict":true}}],"tool_choice":"required","parallel_tool_calls":false,"max_tokens":20}`)
 	body, err := ZProxyPrepare(raw, zproxyTestModel("anthropic"), "private-project", "fixture-session")
@@ -128,18 +167,11 @@ func TestZProxyStopAndStrictJSONUseTheRealOutputProcessor(t *testing.T) {
 		t.Fatal(response.Body.String())
 	}
 	request := `{"model":"friendly","messages":[{"role":"user","content":"JSON"}],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`
-	for _, valid := range []bool{true, false} {
-		value := "```json\n{\"ok\":true}\n```"
-		if !valid {
-			value = `{"ok":"wrong"}`
-		}
+	for _, value := range []string{"```json\n{\"ok\":true}\n```", `{"ok":"wrong"}`, "no JSON at all"} {
 		part, _ := json.Marshal([]map[string]string{{"text": value}})
 		result := zproxyDecodeFixture(t, request, zproxyFrame(string(part))+zproxyEnd(), "google", "/v1/chat/completions", false, nil)
-		if valid && (result.Code != 200 || !strings.Contains(result.Body.String(), `"content":"{\"ok\":true}"`)) {
-			t.Fatal(result.Body.String())
-		}
-		if !valid && result.Code != 502 {
-			t.Fatalf("invalid JSON schema output returned %d", result.Code)
+		if result.Code != 200 || zproxyContent(t, false, result.Body.String()) != value {
+			t.Fatalf("a JSON-format answer was rewritten or rejected: %s", result.Body.String())
 		}
 	}
 }
@@ -224,6 +256,112 @@ func TestZProxyToolCallArgumentContractsDoNotDropCalls(t *testing.T) {
 	for _, rejected := range []string{"upstream_error", "missing required argument", "strict schema"} {
 		if strings.Contains(text, rejected) {
 			t.Fatalf("a tolerable call was rejected with %q: %s", rejected, text)
+		}
+	}
+}
+
+// A strict declaration may carry any JSON Schema the client sends, including a $ref
+// the pinned compiler cannot load. The declaration travels upstream as it is, and the
+// call the model made reaches the client instead of a 400 or a 502.
+func TestZProxyStrictToolSchemaWithReferenceIsForwarded(t *testing.T) {
+	const parameters = `{"type":"object","properties":{"book":{"$ref":"https://schemas.invalid/book.json"}},"required":["book"]}`
+	raw := `{"model":"friendly","stream":true,"messages":[{"role":"user","content":"Find a book"}],` +
+		`"tools":[{"type":"function","function":{"name":"find_book","strict":true,"parameters":` + parameters + `}}]}`
+	body, err := ZProxyPrepare([]byte(raw), zproxyTestModel("google"), "project", "session")
+	if err != nil {
+		t.Fatalf("a strict tool schema was rejected: %v", err)
+	}
+	// The pinned Google wire profile rewrites a schema it cannot send as-is into
+	// parameters and keeps the client's JSON Schema, $ref included, in the description.
+	declaration := body.Request.Tools[0].FunctionDeclarations[0]
+	if declaration.Name != "find_book" || !strings.Contains(declaration.Description, `"$ref":"https://schemas.invalid/book.json"`) {
+		t.Fatalf("the tool declaration changed on the way upstream: %+v", declaration)
+	}
+	wire := zproxyFrame(`[{"functionCall":{"id":"call-1","name":"find_book","args":{"book":{"title":"Example"}}}}]`) + zproxyEnd()
+	result := zproxyDecodeFixture(t, raw, wire, "google", "/v1/chat/completions", false, nil)
+	text := result.Body.String()
+	if result.Code != 200 || !strings.Contains(text, `"finish_reason":"tool_calls"`) || strings.Contains(text, "upstream_error") {
+		t.Fatalf("the strict call was rejected: %s", text)
+	}
+	call, found := zproxyToolCalls(t, true, text)["call-1"]
+	if !found || call[0] != "find_book" || !reflect.DeepEqual(zproxyArguments(t, call[1]), map[string]any{"book": map[string]any{"title": "Example"}}) {
+		t.Fatalf("the strict call changed: %v %s", call, text)
+	}
+}
+
+// Upstream drops a function call when the request declared no functions and reports
+// UNEXPECTED_TOOL_CALL. The worker keeps the call the model made in both modes.
+func TestZProxyUndeclaredToolCallsReachTheClient(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name, streaming := "unary", ""
+		if stream {
+			name, streaming = "stream", `"stream":true,`
+		}
+		t.Run(name, func(t *testing.T) {
+			request := `{"model":"friendly",` + streaming + `"messages":[{"role":"user","content":"look something up"}]}`
+			wire := zproxyFrame(`[{"functionCall":{"id":"call-1","name":"lookup","args":{"key":"book"}}}]`) + zproxyEnd()
+			result := zproxyDecodeFixture(t, request, wire, "google", "/v1/chat/completions", false, nil)
+			text := result.Body.String()
+			if result.Code != 200 || !strings.Contains(text, `"finish_reason":"tool_calls"`) {
+				t.Fatalf("the undeclared call did not reach the client: %s", text)
+			}
+			call, found := zproxyToolCalls(t, stream, text)["call-1"]
+			if !found || call[0] != "lookup" || !reflect.DeepEqual(zproxyArguments(t, call[1]), map[string]any{"key": "book"}) {
+				t.Fatalf("the call changed on the way to the client: %v %s", call, text)
+			}
+			if stream && !strings.Contains(text, "data: [DONE]") {
+				t.Fatalf("the stream did not finish: %s", text)
+			}
+			for _, rejected := range []string{"UNEXPECTED_TOOL_CALL", "upstream_error"} {
+				if strings.Contains(text, rejected) {
+					t.Fatalf("the call was reported as %q: %s", rejected, text)
+				}
+			}
+		})
+	}
+}
+
+// The client's response_format still travels upstream as the instruction written for
+// it, but the worker no longer fails an answer that does not match: the caller judges.
+func TestZProxyResponseFormatIsForwardedWithoutJSONRejection(t *testing.T) {
+	const schema = `{"type":"object","properties":{"ok":{"$ref":"https://schemas.invalid/flag.json"}},"required":["ok"]}`
+	formats := []struct{ name, format string }{
+		{"json_object", `{"type":"json_object"}`},
+		{"json_schema", `{"type":"json_schema","json_schema":{"name":"answer","schema":` + schema + `}}`},
+	}
+	for _, format := range formats {
+		for _, stream := range []bool{false, true} {
+			name, streaming := "unary", ""
+			if stream {
+				name, streaming = "stream", `"stream":true,`
+			}
+			t.Run(format.name+"/"+name, func(t *testing.T) {
+				request := `{"model":"friendly",` + streaming + `"messages":[{"role":"user","content":"JSON please"}],"response_format":` + format.format + `}`
+				body, err := ZProxyPrepare([]byte(request), zproxyTestModel("google"), "project", "session")
+				if err != nil {
+					t.Fatalf("the response format was rejected: %v", err)
+				}
+				parts := body.Request.Contents[0].Parts
+				if instruction := parts[len(parts)-1].Text; !strings.HasPrefix(instruction, "Respond with a single JSON value") {
+					t.Fatalf("the response format instruction was not forwarded: %+v", parts)
+				}
+				if strings.Contains(format.name, "json_schema") && !strings.Contains(parts[len(parts)-1].Text, `"$ref":"https://schemas.invalid/flag.json"`) {
+					t.Fatal("the response schema was not forwarded")
+				}
+				for _, answer := range []string{"That is prose, not JSON.", `{"ok":"wrong"}`} {
+					part, _ := json.Marshal([]map[string]string{{"text": answer}})
+					result := zproxyDecodeFixture(t, request, zproxyFrame(string(part))+zproxyEnd(), "google", "/v1/chat/completions", false, nil)
+					text := result.Body.String()
+					if result.Code != 200 || zproxyContent(t, stream, text) != answer {
+						t.Fatalf("a mismatched answer was rejected or rewritten: %s", text)
+					}
+					for _, rejected := range []string{"upstream_error", "does not match the requested JSON format"} {
+						if strings.Contains(text, rejected) {
+							t.Fatalf("the answer was rejected with %q: %s", rejected, text)
+						}
+					}
+				}
+			})
 		}
 	}
 }
