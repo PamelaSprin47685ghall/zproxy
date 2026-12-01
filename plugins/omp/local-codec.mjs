@@ -140,16 +140,175 @@ function sanitizeEventTools(event) {
   return copy ?? event;
 }
 
+function validJsonObject(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/** Tap an SSE stream strictly for metadata-only trace summaries (never mutates bytes). */
+function tapSse(source, onData) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  const feed = block => {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length) onData(dataLines.join("\n"));
+  };
+  return source.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      pending += decoder.decode(chunk, { stream: true });
+      const blocks = pending.split(/\r?\n\r?\n/);
+      pending = blocks.pop() ?? "";
+      for (const block of blocks) if (block.trim()) feed(block);
+      controller.enqueue(chunk);
+    },
+    flush() {
+      pending += decoder.decode();
+      if (pending.trim()) feed(pending);
+    },
+  }));
+}
+
+function createDecodeTrace(meta) {
+  const upstreamCounts = Object.create(null);
+  const upstreamTools = new Map();
+  const upstreamPhases = new Set();
+  const downstreamTools = new Map();
+  const state = {
+    ...meta,
+    chatId: null,
+    upstreamResponseId: null,
+    upstreamStatus: null,
+    upstreamTextChars: 0,
+    downstreamTextChars: 0,
+    downstreamFinishReason: null,
+    sawDone: false,
+    irStopReason: null,
+    irToolCount: 0,
+    flushed: false,
+  };
+  const touchUpTool = (key, init) => {
+    let cur = upstreamTools.get(key);
+    if (!cur) {
+      cur = { id: init.id ?? null, callId: init.callId ?? null, name: init.name ?? null, deltaBytes: 0, argsLen: 0, validJson: false };
+      upstreamTools.set(key, cur);
+    }
+    if (init.id && !cur.id) cur.id = init.id;
+    if (init.callId && !cur.callId) cur.callId = init.callId;
+    if (init.name && !cur.name) cur.name = init.name;
+    return cur;
+  };
+  const onUpstreamData = raw => {
+    if (raw === "[DONE]") { upstreamCounts["[DONE]"] = (upstreamCounts["[DONE]"] ?? 0) + 1; return; }
+    let obj;
+    try { obj = JSON.parse(raw); } catch { return; }
+    const type = typeof obj?.type === "string" ? obj.type : "chunk";
+    upstreamCounts[type] = (upstreamCounts[type] ?? 0) + 1;
+    if (obj?.response?.id && !state.upstreamResponseId) state.upstreamResponseId = obj.response.id;
+    if (obj?.response?.status) state.upstreamStatus = obj.response.status;
+    if (type === "response.output_text.delta" && typeof obj.delta === "string") state.upstreamTextChars += obj.delta.length;
+    if (type === "response.output_item.added" || type === "response.output_item.done") {
+      const item = obj.item;
+      if (item?.phase) upstreamPhases.add(item.phase);
+      if (item?.type === "function_call" || item?.type === "custom_tool_call") {
+        const key = item.id || item.call_id || `idx:${obj.output_index}`;
+        const cur = touchUpTool(key, { id: item.id, callId: item.call_id, name: item.name });
+        const args = item.type === "custom_tool_call" ? item.input : item.arguments;
+        if (typeof args === "string" && args.length) { cur.argsLen = args.length; cur.validJson = validJsonObject(args); }
+      }
+    } else if (type === "response.function_call_arguments.delta" || type === "response.custom_tool_call_input.delta") {
+      const key = obj.item_id || obj.call_id || `idx:${obj.output_index}`;
+      const cur = touchUpTool(key, { id: obj.item_id, callId: obj.call_id, name: obj.name });
+      if (typeof obj.delta === "string") cur.deltaBytes += obj.delta.length;
+    } else if (type === "response.function_call_arguments.done" || type === "response.custom_tool_call_input.done") {
+      const key = obj.item_id || obj.call_id || `idx:${obj.output_index}`;
+      const cur = touchUpTool(key, { id: obj.item_id, callId: obj.call_id, name: obj.name });
+      const args = type === "response.custom_tool_call_input.done" ? obj.input : obj.arguments;
+      if (typeof args === "string") { cur.argsLen = args.length; cur.validJson = validJsonObject(args); }
+    } else if ((type === "response.completed" || type === "response.incomplete" || type === "response.done") && Array.isArray(obj.response?.output)) {
+      for (const item of obj.response.output) {
+        if (item?.phase) upstreamPhases.add(item.phase);
+        if (item?.type === "function_call" || item?.type === "custom_tool_call") {
+          const key = item.id || item.call_id || `out:${upstreamTools.size}`;
+          const cur = touchUpTool(key, { id: item.id, callId: item.call_id, name: item.name });
+          const args = item.type === "custom_tool_call" ? item.input : item.arguments;
+          if (typeof args === "string") { cur.argsLen = args.length; cur.validJson = validJsonObject(args); }
+        }
+      }
+    }
+  };
+  const onDownstreamData = raw => {
+    if (raw === "[DONE]") { state.sawDone = true; return; }
+    let chunk;
+    try { chunk = JSON.parse(raw); } catch { return; }
+    if (typeof chunk?.id === "string" && !state.chatId) state.chatId = chunk.id;
+    const choice = chunk?.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) state.downstreamFinishReason = choice.finish_reason;
+    if (typeof choice.delta?.content === "string") state.downstreamTextChars += choice.delta.content.length;
+    for (const tc of choice.delta?.tool_calls ?? []) {
+      const cur = downstreamTools.get(tc.index) ?? { index: tc.index, id: "", name: "", args: "" };
+      if (typeof tc.id === "string") cur.id += tc.id;
+      if (typeof tc.function?.name === "string") cur.name += tc.function.name;
+      if (typeof tc.function?.arguments === "string") cur.args += tc.function.arguments;
+      downstreamTools.set(tc.index, cur);
+    }
+  };
+  const onDownstreamJson = encoded => {
+    if (typeof encoded?.id === "string") state.chatId = encoded.id;
+    const choice = encoded?.choices?.[0];
+    state.downstreamFinishReason = choice?.finish_reason ?? null;
+    state.downstreamTextChars = typeof choice?.message?.content === "string" ? choice.message.content.length : 0;
+    for (let i = 0; i < (choice?.message?.tool_calls?.length ?? 0); i++) {
+      const tc = choice.message.tool_calls[i];
+      downstreamTools.set(i, { index: i, id: tc.id ?? "", name: tc.function?.name ?? "", args: tc.function?.arguments ?? "" });
+    }
+  };
+  const flush = () => {
+    if (state.flushed) return;
+    state.flushed = true;
+    process.stderr.write(`zproxy-omp trace ${JSON.stringify({
+      requestId: state.requestId,
+      chatId: state.chatId,
+      model: state.model,
+      api: state.api,
+      stream: state.stream,
+      toolsCount: state.toolsCount,
+      hasGoalTool: state.hasGoalTool,
+      upstreamResponseId: state.upstreamResponseId,
+      upstreamStatus: state.upstreamStatus,
+      upstreamPhases: [...upstreamPhases],
+      upstreamTextChars: state.upstreamTextChars,
+      upstreamEventCounts: upstreamCounts,
+      upstreamToolCalls: [...upstreamTools.values()],
+      irStopReason: state.irStopReason,
+      irToolCount: state.irToolCount,
+      downstreamFinishReason: state.downstreamFinishReason,
+      downstreamTextChars: state.downstreamTextChars,
+      downstreamToolCalls: [...downstreamTools.values()].sort((a, b) => a.index - b.index).map(c => ({
+        index: c.index, id: c.id, name: c.name, argsLen: c.args.length, validJson: validJsonObject(c.args),
+      })),
+      sawDone: state.sawDone,
+    })}\n`);
+  };
+  return { onUpstreamData, onDownstreamData, onDownstreamJson, state, flush };
+}
+
 /**
  * Protocol-agnostic IR guard over OMP's AssistantMessageEventStream:
  * - prevents `stringifyArgs(null)` crashes on null tool arguments
  * - ensures paired `toolcall_start`/`toolcall_end` before non-truncated `done`
- * - emits metadata-only diagnostics when `ZPROXY_OMP_TRACE=1`
  */
-async function* guardIrEvents(events, traceContext) {
+async function* guardIrEvents(events, trace) {
   const started = new Set();
   const ended = new Set();
-  const trace = process.env.ZPROXY_OMP_TRACE === "1";
   let terminalMessage;
   for await (const rawEvent of events) {
     const event = sanitizeEventTools(rawEvent);
@@ -197,21 +356,10 @@ async function* guardIrEvents(events, traceContext) {
     }
     yield event;
   }
-  if (trace && traceContext) {
+  if (trace) {
     const content = Array.isArray(terminalMessage?.content) ? terminalMessage.content : [];
-    const toolCalls = content
-      .filter(b => b?.type === "toolCall")
-      .map(b => {
-        const serialized = JSON.stringify(b.arguments ?? {});
-        return { id: b.id, name: b.name, argsLen: serialized.length, emptyArgs: serialized === "{}" };
-      });
-    const textChars = content.filter(b => b?.type === "text").reduce((n, b) => n + (b.text?.length ?? 0), 0);
-    process.stderr.write(`zproxy-omp trace ${JSON.stringify({
-      ...traceContext,
-      stopReason: terminalMessage?.stopReason ?? null,
-      textChars,
-      toolCalls,
-    })}\n`);
+    trace.state.irStopReason = terminalMessage?.stopReason ?? null;
+    trace.state.irToolCount = content.filter(b => b?.type === "toolCall").length;
   }
 }
 
@@ -438,7 +586,18 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
   try {
     if (status < 200 || status >= 300) throw new Error("A raw OMP response must be successful.");
     const streamProvider = await PROVIDERS[recipe.api]();
-    const source = new Response(responseBody(body, controller, maxResponseBytes), { status, headers });
+    const trace = process.env.ZPROXY_OMP_TRACE === "1"
+      ? createDecodeTrace({
+          requestId: metadata?.requestId ?? null,
+          model: `${recipe.provider}/${recipe.id}`,
+          api: recipe.api,
+          stream: parsed.stream,
+          toolsCount: parsed.context.tools?.length ?? 0,
+          hasGoalTool: parsed.context.tools?.some(t => t.name === "goal") ?? false,
+        })
+      : null;
+    const boundedBody = responseBody(body, controller, maxResponseBytes);
+    const source = new Response(trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody, { status, headers });
     let used = false;
     const fetchOnce = async () => {
       if (used || controller.signal.aborted) {
@@ -460,15 +619,7 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
-    const traceContext = {
-      requestId: metadata?.requestId ?? null,
-      model: `${recipe.provider}/${recipe.id}`,
-      api: recipe.api,
-      stream: parsed.stream,
-      toolsCount: parsed.context.tools?.length ?? 0,
-      hasGoalTool: parsed.context.tools?.some(t => t.name === "goal") ?? false,
-    };
-    const guardedEvents = guardIrEvents(rawEvents, traceContext);
+    const guardedEvents = guardIrEvents(rawEvents, trace);
     const events = reachesOfficialEndpoint(model)
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);
@@ -481,10 +632,13 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
       if (!message) throw new Error("The OMP parser did not produce a final result.");
       restoreIds(message, mapping);
       if (message.stopReason === "error" || message.stopReason === "aborted") {
+        trace?.flush();
         finish();
         return errorResponse(message.errorMessage ?? "The upstream response could not be decoded.");
       }
       const encoded = encodeResponse(message, parsed.modelId);
+      trace?.onDownstreamJson(encoded);
+      trace?.flush();
       finish();
       return jsonResponse(path === "/v1/completions" ? legacyResponse(encoded) : encoded);
     }
@@ -493,8 +647,9 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
       // the output. Only output cancellation stops the encoder itself.
       onCancel: reason => controller.abort(reason),
     });
+    if (trace) encoded = tapSse(encoded, trace.onDownstreamData);
     if (path === "/v1/completions") encoded = legacyStream(encoded);
-    return new Response(finishBody(encoded, finish), { headers: {
+    return new Response(finishBody(encoded, () => { trace?.flush(); finish(); }), { headers: {
       "content-type": "text/event-stream", "cache-control": "no-cache", "x-accel-buffering": "no",
     } });
   } catch (error) {

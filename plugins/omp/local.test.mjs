@@ -624,4 +624,45 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     const result = await collectChatSse(await decodeMuse(events, true));
     expect(result.finishReason).toBe("length");
   });
+
+  test("ZPROXY_OMP_TRACE=1 emits correlated upstream and downstream frame summaries without prompt text", async () => {
+    const events = [
+      { type: "response.created", response: { id: "resp_trace_1", status: "in_progress", output: [] } },
+      { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", phase: "commentary", role: "assistant", status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "SECRET_PROMPT_TEXT" },
+      { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", phase: "commentary", role: "assistant", status: "completed", content: [{ type: "output_text", text: "SECRET_PROMPT_TEXT", annotations: [] }] } },
+      { type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "fc_t1", call_id: "call_t1", name: "mcp__omp__goal", arguments: "" } },
+      { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_t1", delta: '{"op":"complete"}' },
+      { type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "fc_t1", call_id: "call_t1", name: "mcp__omp__goal", arguments: '{"op":"complete"}' } },
+      { type: "response.completed", response: { id: "resp_trace_1", status: "completed", output: [{ type: "function_call", id: "fc_t1", call_id: "call_t1", name: "mcp__omp__goal", arguments: '{"op":"complete"}' }] } },
+    ];
+    const lines = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    const prev = process.env.ZPROXY_OMP_TRACE;
+    process.env.ZPROXY_OMP_TRACE = "1";
+    process.stderr.write = (chunk, ...rest) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      const result = await collectChatSse(await decodeMuse(events, true, { metadata: { requestId: "reqtrace123" } }));
+      expect(result.finishReason).toBe("tool_calls");
+    } finally {
+      process.stderr.write = origWrite;
+      if (prev === undefined) delete process.env.ZPROXY_OMP_TRACE;
+      else process.env.ZPROXY_OMP_TRACE = prev;
+    }
+    const traceLine = lines.find(l => l.startsWith("zproxy-omp trace "));
+    expect(traceLine).toBeDefined();
+    expect(traceLine).not.toContain("SECRET_PROMPT_TEXT");
+    const parsed = JSON.parse(traceLine.slice("zproxy-omp trace ".length));
+    expect(parsed.requestId).toBe("reqtrace123");
+    expect(parsed.chatId).toMatch(/^chatcmpl-/);
+    expect(parsed.upstreamResponseId).toBe("resp_trace_1");
+    expect(parsed.upstreamPhases).toEqual(["commentary"]);
+    expect(parsed.upstreamToolCalls).toEqual([{ id: "fc_t1", callId: "call_t1", name: "mcp__omp__goal", deltaBytes: 17, argsLen: 17, validJson: true }]);
+    expect(parsed.downstreamFinishReason).toBe("tool_calls");
+    expect(parsed.downstreamToolCalls).toEqual([{ index: 0, id: "call_t1|fc_t1", name: "goal", argsLen: 17, validJson: true }]);
+    expect(parsed.sawDone).toBe(true);
+  });
 });

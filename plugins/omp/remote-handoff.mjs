@@ -419,10 +419,28 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       transferred = true;
       clearTimeout(deadline);
       deadline = undefined;
+      let upstreamTrace;
+      if (process.env.ZPROXY_OMP_TRACE === "1") {
+        let reqMeta;
+        try {
+          const sent = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+          const tools = Array.isArray(sent?.tools) ? sent.tools : [];
+          const toolNames = tools.map(t => t?.name ?? t?.function?.name).filter(Boolean);
+          reqMeta = {
+            upstreamModel: sent?.model ?? null,
+            toolsCount: tools.length,
+            hasGoalWireTool: toolNames.some(n => n === "goal" || n.endsWith("__goal") || n === "_goal"),
+            toolChoice: sent?.tool_choice ?? null,
+            reasoning: sent?.reasoning ?? null,
+            maxOutputTokens: sent?.max_output_tokens ?? sent?.max_tokens ?? null,
+          };
+        } catch { reqMeta = {}; }
+        upstreamTrace = { host: url.host, path: url.pathname, status: response.status, ...reqMeta };
+      }
       capture({ response: await wrapRaw(admitted.response, {
         model: turn.model, input, init: { ...init, headers }, fetch: base,
         signal: controller.signal, headerTimeoutMs, idleTimeoutMs,
-      }), recipe });
+      }), recipe, upstreamTrace });
       // Success never resolves to the server-side provider parser.
       return await abortable(controller.signal);
     };
@@ -456,13 +474,24 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         const message = detail || "The upstream request failed before a response was transferred.";
         return Response.json({ error: { type, message, ...(detail ? { detail } : {}) } }, init);
       }
-      const { response, recipe } = outcome.raw;
+      const { response, recipe, upstreamTrace } = outcome.raw;
       const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";
       const metadata = {
         decoder: "omp-response", version: 1, modelAlias: publicAlias,
         requestId: randomUUID().replaceAll("-", ""), attempt: Math.min(attempts, 65535),
         isStreaming: turn.parsed.stream, recipe: serializeRecipe(recipe),
       };
+      if (upstreamTrace) {
+        process.stderr.write(`zproxy-omp remote-trace ${JSON.stringify({
+          requestId: metadata.requestId,
+          model: `${turn.model.provider}/${turn.model.id}`,
+          api: recipe.api,
+          toolNamePrefix: recipe.compat?.toolNamePrefix ?? null,
+          stream: turn.parsed.stream,
+          attempt: metadata.attempt,
+          ...upstreamTrace,
+        })}\n`);
+      }
       const headers = new Headers();
       for (const name of SAFE_HEADERS) if (response.headers.has(name)) headers.set(name, response.headers.get(name));
       headers.set("X-Zproxy-Decode", "1");
