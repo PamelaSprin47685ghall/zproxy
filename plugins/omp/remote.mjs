@@ -66,6 +66,14 @@ function applyMistralRequestOptions({ model, options, parsed }) {
   options.headers = Object.fromEntries(headers);
 }
 
+function normalizeMuseCodeModel(model) {
+  // Muse Code models drop tool arguments frequently (~75%) under single-underscore
+  // tool names like `_bash`/`_read`, while Muse Code's native `mcp__<server>__<tool>`
+  // prefix avoids client attestation 403s and keeps tool arguments intact.
+  if (model?.provider !== "muse-code" || model.compat?.toolNamePrefix !== "_") return model;
+  return { ...model, compat: { ...model.compat, toolNamePrefix: "mcp__omp__" } };
+}
+
 function plain(value, max, label) {
   if (typeof value !== "string" || value.length === 0 || utf8.encode(value).length > max || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw new Error(`Invalid ${label}.`);
@@ -182,7 +190,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       await features.refresh();
       await registry.refresh(config.discovery);
       if (registry.getError()) throw new Error("The server models file is invalid.");
-      const models = registry.getAll("chat").filter(model => !disabled.has(model.provider));
+      const models = registry.getAll("chat").filter(model => !disabled.has(model.provider)).map(normalizeMuseCodeModel);
       index = indexModelsByRequestId(models, new Set(models.map(model => model.provider)), config.providerOrder);
     })().finally(() => { refreshing = undefined; });
     await refresh();

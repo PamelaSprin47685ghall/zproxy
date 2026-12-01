@@ -444,7 +444,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     input: ["text"],
     contextWindow: 200000,
     maxTokens: 524288,
-    compat: { toolNamePrefix: "_" },
+    compat: { toolNamePrefix: "mcp__omp__" },
   });
   const museRequest = (stream = true) => ({
     model: "muse-code/muse-ember-1.0",
@@ -536,10 +536,10 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       { type: "response.content_part.added", output_index: 1, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
       { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: "Closing your goal now." },
       { type: "response.output_item.done", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Closing your goal now.", annotations: [] }] } },
-      { type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: "" } },
+      { type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "mcp__omp__goal", arguments: "" } },
       { type: "response.function_call_arguments.delta", output_index: 2, item_id: "fc_1", delta: '{"op":"complete"}' },
-      { type: "response.function_call_arguments.done", output_index: 2, item_id: "fc_1", name: "_goal", arguments: '{"op":"complete"}' },
-      { type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: '{"op":"complete"}' } },
+      { type: "response.function_call_arguments.done", output_index: 2, item_id: "fc_1", name: "mcp__omp__goal", arguments: '{"op":"complete"}' },
+      { type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "mcp__omp__goal", arguments: '{"op":"complete"}' } },
       { type: "response.completed", response: { id: "resp_meta", status: "completed", usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 } } },
       { type: "response.subscription_usage" },
       "[DONE]",
@@ -558,7 +558,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       {
         type: "response.output_item.done",
         output_index: 0,
-        item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "_goal", arguments: '{"op":"complete"}' },
+        item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "mcp__omp__goal", arguments: '{"op":"complete"}' },
       },
       { type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 10, output_tokens: 5 } } },
     ];
@@ -575,7 +575,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       {
         type: "response.output_item.added",
         output_index: 0,
-        item: { type: "function_call", id: "fc_5", call_id: "call_5", name: "_goal", arguments: "" },
+        item: { type: "function_call", id: "fc_5", call_id: "call_5", name: "mcp__omp__goal", arguments: "" },
       },
       { type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_5", arguments: '{"op":"complete"}' },
       { type: "response.completed", response: { id: "resp_5", status: "completed" } },
@@ -593,7 +593,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       {
         type: "response.output_item.done",
         output_index: 0,
-        item: { type: "function_call", id: "fc_7", call_id: "call_7", name: "_read", arguments: "null" },
+        item: { type: "function_call", id: "fc_7", call_id: "call_7", name: "mcp__omp__read", arguments: "null" },
       },
       { type: "response.completed", response: { id: "resp_7", status: "completed" } },
     ];
@@ -613,7 +613,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       {
         type: "response.output_item.added",
         output_index: 0,
-        item: { type: "function_call", id: "fc_8", call_id: "call_8", name: "_read", arguments: "" },
+        item: { type: "function_call", id: "fc_8", call_id: "call_8", name: "mcp__omp__read", arguments: "" },
       },
       { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_8", delta: '{"path":"trunc' },
       {
