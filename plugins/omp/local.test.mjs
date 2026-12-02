@@ -544,6 +544,41 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect((await collectChatSse(new Response(text))).finishReason).toBe("stop");
   });
 
+  test("recovers custom and computer calls from terminal output", async () => {
+    const custom = { type: "custom_tool_call", id: "custom_1", call_id: "call_custom", name: "apply_patch", input: "patch body" };
+    const computer = { type: "computer_call", id: "computer_1", call_id: "call_computer", action: { type: "click", x: 1, y: 2 }, pending_safety_checks: [] };
+    const terminal = (output, incomplete = false) => ({ type: incomplete ? "response.incomplete" : "response.completed", response: { status: incomplete ? "incomplete" : "completed", output } });
+    const done = (item, output_index) => ({ type: "response.output_item.done", output_index, item });
+    const added = (item, output_index) => ({ type: "response.output_item.added", output_index, item: item.type === "custom_tool_call" ? { ...item, input: "" } : item });
+    const cases = [
+      [terminal([custom, computer])],
+      [added(custom, 0), added(computer, 1), terminal([custom, computer])],
+      [added(custom, 0), { type: "response.custom_tool_call_input.delta", output_index: 0, item_id: custom.id, delta: "patch " }, { type: "response.custom_tool_call_input.delta", output_index: 0, item_id: custom.id, delta: "body" }, terminal([custom])],
+      [done(custom, 0), terminal([custom, computer])],
+      [done(computer, 0), terminal([computer, custom], true)],
+      [done(custom, 0), terminal([custom, { ...custom, call_id: "other_call" }])],
+      [done(computer, 0), terminal([computer, { ...computer, id: "other_item" }])],
+    ];
+    for (const events of cases) {
+      for (const stream of [false, true]) {
+        const response = await decodeMuse(events, stream);
+        const calls = stream ? (await collectChatSse(response)).toolCalls.map(c => ({ id: c.id, name: c.name, args: JSON.parse(c.arguments) }))
+          : (await response.json()).choices[0].message.tool_calls.map(c => ({ id: c.id, name: c.function.name, args: JSON.parse(c.function.arguments) }));
+        const output = events.at(-1).response.output;
+        expect(calls.map(c => c.id)).toEqual(output.map(c => `${c.call_id}|${c.id}`));
+        expect(calls.map(c => c.name)).toEqual(output.map(c => c.type === "computer_call" ? "computer" : "apply_patch"));
+        expect(calls.map(c => c.args)).toEqual(output.map(c => c.type === "computer_call" ? {} : { input: "patch body" }));
+      }
+    }
+  });
+
+  test("does not apply SSE terminal recovery to non-SSE bodies", async () => {
+    const payload = JSON.stringify({ type: "response.completed", response: { status: "completed", output: [{ type: "custom_tool_call", id: "c", call_id: "call", name: "apply_patch", input: "body" }] } });
+    const response = await decodeMuse([], false, { body: new Response(payload).body, headers: [["content-type", "application/json"]] });
+    expect(response.status).toBe(502);
+    expect((await response.json()).error).toBeDefined();
+  });
+
   test("preserves standard Responses tool call IDs without hashing while shortening oversized IDs", () => {
     const responsesId = "call_01a2305e23d777439e95987284d6642a|fc_01a2305e23d777439e95987284d6642a";
     const hugeId = "call_with_a_long_shared_prefix_".repeat(4);
@@ -697,13 +732,11 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect(traceLine).toBeDefined();
     expect(traceLine).not.toContain("SECRET_PROMPT_TEXT");
     const parsed = JSON.parse(traceLine.slice("zproxy-omp trace ".length));
-    expect(parsed.requestId).toBe("reqtrace123");
-    expect(parsed.chatId).toMatch(/^chatcmpl-/);
-    expect(parsed.upstreamResponseId).toBe("resp_trace_1");
-    expect(parsed.upstreamPhases).toEqual(["commentary"]);
-    expect(parsed.upstreamToolCalls).toEqual([{ id: "fc_t1", callId: "call_t1", name: "mcp__omp__goal", deltaBytes: 17, argsLen: 17, validJson: true }]);
-    expect(parsed.downstreamFinishReason).toBe("tool_calls");
-    expect(parsed.downstreamToolCalls).toEqual([{ index: 0, id: "call_t1|fc_t1", name: "goal", argsLen: 17, validJson: true }]);
+    expect(traceLine).not.toContain("reqtrace123");
+    expect(traceLine).not.toContain("resp_trace_1");
+    expect(traceLine).not.toContain("call_t1");
+    expect(parsed.upstreamToolCalls).toEqual([{ deltaBytes: 17, argsLen: 17, validJson: true }]);
+    expect(parsed.downstreamToolCalls).toEqual([{ index: 0, argsLen: 17, validJson: true }]);
     expect(parsed.sawDone).toBe(true);
   });
 

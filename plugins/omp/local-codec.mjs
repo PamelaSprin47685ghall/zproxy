@@ -10,6 +10,7 @@ const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_VISIBLE_BYTES = 16 * 1024 * 1024;
 const PARSER_VALUE = "zproxy-local-response-parser";
+const RESPONSE_CALL_TYPES = new Set(["function_call", "custom_tool_call", "computer_call"]);
 
 // The bundled Responses decoder does not inspect terminal response.output.
 // Complete only calls that did not already receive output_item.done.
@@ -40,22 +41,29 @@ function recoverResponsesCalls(stream) {
     let event;
     try { event = JSON.parse(data); } catch { return block; }
     const item = event.item;
-    if ((event.type === "response.output_item.added" || event.type === "response.output_item.done") && item?.type === "function_call") {
+    if ((event.type === "response.output_item.added" || event.type === "response.output_item.done") && RESPONSE_CALL_TYPES.has(item?.type)) {
       if (event.type === "response.output_item.added" && !item.id && !item.call_id && !Number.isInteger(event.output_index) && anonymous?.done) anonymous = undefined;
       const entry = track(item.id, item.call_id, event.output_index);
       if (event.type === "response.output_item.done") entry.done = true;
     } else if (event.type === "response.function_call_arguments.delta" || event.type === "response.function_call_arguments.done") {
       const entry = track(event.item_id, event.call_id, event.output_index);
       if (event.type.endsWith(".delta") && typeof event.delta === "string") entry.deltas = (entry.deltas ?? "") + event.delta;
+    } else if (event.type === "response.custom_tool_call_input.delta" && typeof event.delta === "string") {
+      const entry = track(event.item_id, event.call_id, event.output_index);
+      entry.input = (entry.input ?? "") + event.delta;
+      // OMP emits raw custom input deltas, but the chat encoder expects JSON
+      // argument deltas. Keep the final input in the decoder and let its done
+      // event serialize the complete {input: ...} argument object instead.
+      return `data: ${JSON.stringify({ type: "response.custom_tool_call_input.done", output_index: event.output_index, item_id: event.item_id, input: entry.input })}`;
     }
     if (!["response.completed", "response.incomplete", "response.done"].includes(event.type) || !Array.isArray(event.response?.output)) return block;
     let before = "";
     for (const [index, call] of event.response.output.entries()) {
-      if (call?.type !== "function_call") continue;
+      if (!RESPONSE_CALL_TYPES.has(call?.type)) continue;
       const entry = track(call.id, call.call_id, index, true);
       if (entry.done) continue;
       entry.done = true;
-      const outputIndex = entry.index ?? index;
+      const outputIndex = entry.index ?? -index - 1;
       const complete = { ...call, id: call.id ?? entry.id, call_id: call.call_id ?? entry.callId };
       if (entry.deltas && typeof call.arguments === "string" && call.arguments.startsWith(entry.deltas) && call.arguments.length > entry.deltas.length) {
         before += `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) })}\n\n`;
@@ -342,25 +350,15 @@ function createDecodeTrace(meta) {
     if (state.flushed) return;
     state.flushed = true;
     process.stderr.write(`zproxy-omp trace ${JSON.stringify({
-      requestId: state.requestId,
-      chatId: state.chatId,
-      model: state.model,
-      api: state.api,
       stream: state.stream,
       toolsCount: state.toolsCount,
       hasGoalTool: state.hasGoalTool,
-      upstreamResponseId: state.upstreamResponseId,
-      upstreamStatus: state.upstreamStatus,
-      upstreamPhases: [...upstreamPhases],
       upstreamTextChars: state.upstreamTextChars,
-      upstreamEventCounts: upstreamCounts,
-      upstreamToolCalls: [...upstreamTools.values()],
-      irStopReason: state.irStopReason,
+      upstreamToolCalls: [...upstreamTools.values()].map(({ deltaBytes, argsLen, validJson }) => ({ deltaBytes, argsLen, validJson })),
       irToolCount: state.irToolCount,
-      downstreamFinishReason: state.downstreamFinishReason,
       downstreamTextChars: state.downstreamTextChars,
       downstreamToolCalls: [...downstreamTools.values()].sort((a, b) => a.index - b.index).map(c => ({
-        index: c.index, id: c.id, name: c.name, argsLen: c.args.length, validJson: validJsonObject(c.args),
+        index: c.index, argsLen: c.args.length, validJson: validJsonObject(c.args),
       })),
       sawDone: state.sawDone,
     })}\n`);

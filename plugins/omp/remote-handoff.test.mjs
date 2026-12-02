@@ -46,6 +46,29 @@ function unpack(bytes) {
 const handoff = options => createRawHandoff({ descriptorFor, serializeRecipe, headerTimeoutMs: 1000, idleTimeoutMs: 1000, ...options });
 
 describe("remote raw response ownership", () => {
+  test("remote tracing excludes identifiers and request payloads", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE;
+    const write = process.stderr.write;
+    const lines = [];
+    process.env.ZPROXY_OMP_TRACE = "1";
+    process.stderr.write = chunk => { lines.push(String(chunk)); return true; };
+    try {
+      const fixture = turnFor(async () => new Response(result + done, { headers: { "content-type": "text/event-stream" } }));
+      const response = await handoff()(fixture.turn);
+      await response.arrayBuffer();
+      const trace = lines.find(line => line.startsWith("zproxy-omp remote-trace "));
+      expect(trace).toBeDefined();
+      expect(trace).not.toContain("secret");
+      expect(trace).not.toContain("fixture-model");
+      expect(trace).not.toContain("requestId");
+      expect(JSON.parse(trace.slice("zproxy-omp remote-trace ".length))).toMatchObject({ status: 200, stream: true, attempt: 1 });
+    } finally {
+      process.stderr.write = write;
+      if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE;
+      else process.env.ZPROXY_OMP_TRACE = prior;
+    }
+  });
+
   test("sends raw bytes before OMP parses, then releases the official lease", async () => {
     let upstream;
     const stream = new ReadableStream({ start(controller) { upstream = controller; controller.enqueue(Buffer.from(result)); } });

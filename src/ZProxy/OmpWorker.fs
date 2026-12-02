@@ -108,7 +108,7 @@ module OmpWorker =
             info.WorkingDirectory <- Path.GetFullPath(options.Directory)
             if role = "local" then
                 let environment =
-                    [ "PATH"; "LD_LIBRARY_PATH"; "TMPDIR"; "TEMP"; "LANG"; "LC_ALL"; "TZ" ]
+                    [ "PATH"; "LD_LIBRARY_PATH"; "TMPDIR"; "TEMP"; "LANG"; "LC_ALL"; "TZ"; "ZPROXY_OMP_TRACE" ]
                     |> List.choose (fun key -> match info.Environment.TryGetValue(key) with true, value -> Some(key, value) | _ -> None)
                 info.Environment.Clear()
                 for key, value in environment do info.Environment[key] <- value

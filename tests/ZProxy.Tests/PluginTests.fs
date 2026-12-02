@@ -1,6 +1,9 @@
 namespace ZProxy.Tests
 
+open System
 open System.IO
+open System.Text
+open System.Text.Json
 open System.Net
 open System.Net.Http
 open System.Threading
@@ -71,6 +74,61 @@ module PluginTests =
                 member _.Decode(_, _, _, _) = failwith "This decoder must not run." }
         let! _ = Assert.ThrowsAsync<InvalidDataException>(fun () -> Plugins.decode [ decoder ] request raw CancellationToken.None :> Task)
         Assert.True(content.Closed)
+    }
+
+    [<Fact>]
+    let ``Local worker forwards trace but isolates unrelated environment`` () = task {
+        if OperatingSystem.IsLinux() then
+            let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+            let bundle = Path.Combine(root, "plugins/omp")
+            let bun = Path.Combine(bundle, "bin/bun")
+            let directory = Path.Combine(Path.GetTempPath(), "zproxy-worker-test-" + Guid.NewGuid().ToString("N"))
+            Directory.CreateDirectory(directory) |> ignore
+            let marker = Path.Combine(directory, "environment.json")
+            let localModule = Uri(Path.Combine(bundle, "local.mjs")).AbsoluteUri
+            let script = String.concat "\n" [
+                "import { writeFileSync, appendFileSync } from 'node:fs';"
+                "import { startLocal } from " + JsonSerializer.Serialize(localModule) + ";"
+                "const marker = " + JsonSerializer.Serialize(marker) + ";"
+                "const stderr = process.stderr.write.bind(process.stderr);"
+                "process.stderr.write = (chunk, ...args) => { appendFileSync(marker + '.log', chunk); return stderr(chunk, ...args); };"
+                "writeFileSync(marker, JSON.stringify({ trace: process.env.ZPROXY_OMP_TRACE, secret: process.env.ZPROXY_TEST_SECRET ?? null }));"
+                "await startLocal(process.argv[process.argv.indexOf('--socket') + 1], { onShutdown: () => process.exit(0) });"
+                "console.log('READY');"
+            ]
+            File.WriteAllText(Path.Combine(directory, "local.mjs"), script)
+            let previousTrace = Environment.GetEnvironmentVariable("ZPROXY_OMP_TRACE")
+            let previousSecret = Environment.GetEnvironmentVariable("ZPROXY_TEST_SECRET")
+            Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE", "1")
+            Environment.SetEnvironmentVariable("ZPROXY_TEST_SECRET", "private-fixture")
+            let worker = new OmpWorker.Worker({ Directory = directory; Bun = bun; Config = None; ReasoningOrder = false }, "local")
+            try
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+                do! worker.StartAsync(deadline.Token)
+                use env = JsonDocument.Parse(File.ReadAllText(marker))
+                Assert.Equal("1", env.RootElement.GetProperty("trace").GetString())
+                Assert.Equal(JsonValueKind.Null, env.RootElement.GetProperty("secret").ValueKind)
+                let request = Encoding.UTF8.GetBytes("""{"model":"fixture","messages":[{"role":"user","content":"hello"}]}""")
+                let recipe = """{"api":"openai-completions","provider":"fixture","id":"fixture","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"compat":{}}"""
+                let envelope = JsonSerializer.SerializeToUtf8Bytes({| version = 1; path = "/v1/chat/completions"; requestBytes = request.Length; metadata = {| decoder = "omp-response"; version = 1; recipe = recipe |}; status = 200; headers = [| [| "content-type"; "text/event-stream" |] |] |})
+                let prefix = Array.zeroCreate<byte> 4
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(prefix, envelope.Length)
+                let wire = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                let! response, _ = worker.SendAsync("/decode", [], (fun stream ct -> task {
+                    do! stream.WriteAsync(prefix.AsMemory(), ct)
+                    do! stream.WriteAsync(envelope.AsMemory(), ct)
+                    do! stream.WriteAsync(request.AsMemory(), ct)
+                    do! stream.WriteAsync(wire.AsMemory(), ct)
+                }), deadline.Token)
+                use response = response
+                let! text = response.Content.ReadAsStringAsync(deadline.Token)
+                Assert.Contains("hello", text)
+                Assert.Contains("zproxy-omp trace ", File.ReadAllText(marker + ".log"))
+            finally
+                (worker :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
+                Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE", previousTrace)
+                Environment.SetEnvironmentVariable("ZPROXY_TEST_SECRET", previousSecret)
+                Directory.Delete(directory, true)
     }
 
     [<Fact>]
