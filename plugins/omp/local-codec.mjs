@@ -350,15 +350,25 @@ function createDecodeTrace(meta) {
     if (state.flushed) return;
     state.flushed = true;
     process.stderr.write(`zproxy-omp trace ${JSON.stringify({
+      requestId: state.requestId,
+      chatId: state.chatId,
+      model: state.model,
+      api: state.api,
       stream: state.stream,
       toolsCount: state.toolsCount,
       hasGoalTool: state.hasGoalTool,
+      upstreamResponseId: state.upstreamResponseId,
+      upstreamStatus: state.upstreamStatus,
+      upstreamPhases: [...upstreamPhases],
       upstreamTextChars: state.upstreamTextChars,
-      upstreamToolCalls: [...upstreamTools.values()].map(({ deltaBytes, argsLen, validJson }) => ({ deltaBytes, argsLen, validJson })),
+      upstreamEventCounts: upstreamCounts,
+      upstreamToolCalls: [...upstreamTools.values()],
+      irStopReason: state.irStopReason,
       irToolCount: state.irToolCount,
+      downstreamFinishReason: state.downstreamFinishReason,
       downstreamTextChars: state.downstreamTextChars,
       downstreamToolCalls: [...downstreamTools.values()].sort((a, b) => a.index - b.index).map(c => ({
-        index: c.index, argsLen: c.args.length, validJson: validJsonObject(c.args),
+        index: c.index, id: c.id, name: c.name, argsLen: c.args.length, validJson: validJsonObject(c.args),
       })),
       sawDone: state.sawDone,
     })}\n`);

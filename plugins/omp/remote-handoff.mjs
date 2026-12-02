@@ -431,11 +431,18 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           const tools = Array.isArray(sent?.tools) ? sent.tools : [];
           const toolNames = tools.map(t => t?.name ?? t?.function?.name).filter(Boolean);
           reqMeta = {
+            upstreamModel: sent?.model ?? null,
             toolsCount: tools.length,
             hasGoalWireTool: toolNames.some(n => n === "goal" || n.endsWith("__goal") || n === "_goal"),
+            toolChoice: typeof sent?.tool_choice === "string" ? sent.tool_choice : sent?.tool_choice && {
+              type: sent.tool_choice.type, name: sent.tool_choice.name,
+              ...(sent.tool_choice.function ? { function: { name: sent.tool_choice.function.name } } : {}),
+            },
+            reasoning: sent?.reasoning && { effort: sent.reasoning.effort, summary: sent.reasoning.summary },
+            maxOutputTokens: sent?.max_output_tokens ?? sent?.max_tokens ?? null,
           };
         } catch { reqMeta = {}; }
-        upstreamTrace = { status: response.status, ...reqMeta };
+        upstreamTrace = { host: url.host, path: url.pathname, status: response.status, ...reqMeta };
       }
       capture({ response: await wrapRaw(admitted.response, {
         model: turn.model, input, init: { ...init, headers }, fetch: base,
@@ -483,11 +490,13 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       };
       if (upstreamTrace) {
         process.stderr.write(`zproxy-omp remote-trace ${JSON.stringify({
+          requestId: metadata.requestId,
+          model: `${turn.model.provider}/${turn.model.id}`,
+          api: recipe.api,
+          toolNamePrefix: recipe.compat?.toolNamePrefix ?? null,
           stream: turn.parsed.stream,
           attempt: metadata.attempt,
-          status: upstreamTrace.status,
-          toolsCount: upstreamTrace.toolsCount,
-          hasGoalWireTool: upstreamTrace.hasGoalWireTool,
+          ...upstreamTrace,
         })}\n`);
       }
       const headers = new Headers();

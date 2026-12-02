@@ -732,11 +732,13 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect(traceLine).toBeDefined();
     expect(traceLine).not.toContain("SECRET_PROMPT_TEXT");
     const parsed = JSON.parse(traceLine.slice("zproxy-omp trace ".length));
-    expect(traceLine).not.toContain("reqtrace123");
-    expect(traceLine).not.toContain("resp_trace_1");
-    expect(traceLine).not.toContain("call_t1");
-    expect(parsed.upstreamToolCalls).toEqual([{ deltaBytes: 17, argsLen: 17, validJson: true }]);
-    expect(parsed.downstreamToolCalls).toEqual([{ index: 0, argsLen: 17, validJson: true }]);
+    expect(parsed.requestId).toBe("reqtrace123");
+    expect(parsed.chatId).toMatch(/^chatcmpl-/);
+    expect(parsed.upstreamResponseId).toBe("resp_trace_1");
+    expect(parsed.upstreamPhases).toEqual(["commentary"]);
+    expect(parsed.upstreamToolCalls).toEqual([{ id: "fc_t1", callId: "call_t1", name: "mcp__omp__goal", deltaBytes: 17, argsLen: 17, validJson: true }]);
+    expect(parsed.downstreamFinishReason).toBe("tool_calls");
+    expect(parsed.downstreamToolCalls).toEqual([{ index: 0, id: "call_t1|fc_t1", name: "goal", argsLen: 17, validJson: true }]);
     expect(parsed.sawDone).toBe(true);
   });
 

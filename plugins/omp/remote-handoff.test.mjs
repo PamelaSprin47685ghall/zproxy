@@ -59,9 +59,10 @@ describe("remote raw response ownership", () => {
       const trace = lines.find(line => line.startsWith("zproxy-omp remote-trace "));
       expect(trace).toBeDefined();
       expect(trace).not.toContain("secret");
-      expect(trace).not.toContain("fixture-model");
-      expect(trace).not.toContain("requestId");
-      expect(JSON.parse(trace.slice("zproxy-omp remote-trace ".length))).toMatchObject({ status: 200, stream: true, attempt: 1 });
+      expect(trace).toContain("fixture-model");
+      const summary = JSON.parse(trace.slice("zproxy-omp remote-trace ".length));
+      expect(summary).toMatchObject({ status: 200, stream: true, attempt: 1, host: "127.0.0.1", path: "/v1/chat/completions" });
+      expect(summary.requestId).toMatch(/^[a-f0-9]{32}$/);
     } finally {
       process.stderr.write = write;
       if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE;
