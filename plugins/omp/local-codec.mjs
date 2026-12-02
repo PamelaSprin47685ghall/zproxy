@@ -10,6 +10,61 @@ const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_VISIBLE_BYTES = 16 * 1024 * 1024;
 const PARSER_VALUE = "zproxy-local-response-parser";
+
+// The bundled Responses decoder does not inspect terminal response.output.
+// Complete only calls that did not already receive output_item.done.
+function recoverResponsesCalls(stream) {
+  const decoder = new TextDecoder();
+  const byId = new Map(), byCall = new Map(), byIndex = new Map();
+  let pending = "";
+  const track = (id, callId, index) => {
+    let entry = (id && byId.get(id)) || (callId && byCall.get(callId)) || byIndex.get(index);
+    if (!entry) entry = {};
+    if (id) { entry.id = id; byId.set(id, entry); }
+    if (callId) { entry.callId = callId; byCall.set(callId, entry); }
+    if (Number.isInteger(index)) byIndex.set(index, entry);
+    return entry;
+  };
+  const frame = block => {
+    const data = block.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+    let event;
+    try { event = JSON.parse(data); } catch { return block; }
+    const item = event.item;
+    if ((event.type === "response.output_item.added" || event.type === "response.output_item.done") && item?.type === "function_call") {
+      const entry = track(item.id, item.call_id, event.output_index);
+      if (event.type === "response.output_item.done") entry.done = true;
+    } else if (event.type === "response.function_call_arguments.delta" || event.type === "response.function_call_arguments.done") {
+      const entry = track(event.item_id, event.call_id, event.output_index);
+      if (event.type.endsWith(".delta") && typeof event.delta === "string") entry.deltas = (entry.deltas ?? "") + event.delta;
+    }
+    if (!["response.completed", "response.incomplete", "response.done"].includes(event.type) || !Array.isArray(event.response?.output)) return block;
+    let before = "";
+    for (const [index, call] of event.response.output.entries()) {
+      if (call?.type !== "function_call") continue;
+      const entry = track(call.id, call.call_id, index);
+      if (entry.done) continue;
+      entry.done = true;
+      const complete = { ...call, id: call.id ?? entry.id, call_id: call.call_id ?? entry.callId };
+      if (entry.deltas && typeof call.arguments === "string" && call.arguments.startsWith(entry.deltas) && call.arguments.length > entry.deltas.length) {
+        before += `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: index, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) })}\n\n`;
+      }
+      before += `data: ${JSON.stringify({ type: "response.output_item.done", output_index: index, item: complete })}\n\n`;
+    }
+    return before + block;
+  };
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      pending += decoder.decode(chunk, { stream: true });
+      const blocks = pending.split(/\r?\n\r?\n/);
+      pending = blocks.pop() ?? "";
+      for (const block of blocks) if (block.trim()) controller.enqueue(utf8.encode(frame(block) + "\n\n"));
+    },
+    flush(controller) {
+      pending += decoder.decode();
+      if (pending.trim()) controller.enqueue(utf8.encode(frame(pending) + "\n\n"));
+    },
+  }));
+}
 function unwrapGoogleCliSse(stream) {
   const decoder = new TextDecoder();
   let pending = "";
@@ -638,7 +693,11 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
         })
       : null;
     const boundedBody = responseBody(body, controller, maxResponseBytes);
-    const source = new Response(trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody, { status, headers });
+    let upstream = trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody;
+    if (recipe.api === "openai-responses" && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "")) {
+      upstream = recoverResponsesCalls(upstream);
+    }
+    const source = new Response(upstream, { status, headers });
     let used = false;
     const fetchOnce = async () => {
       if (used || controller.signal.aborted) {

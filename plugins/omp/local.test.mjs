@@ -503,6 +503,36 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     ...extra,
   });
 
+  test("recovers terminal Responses calls without duplicating streamed calls", async () => {
+    const first = { type: "function_call", id: "fc_a", call_id: "call_a", name: "mcp__omp__goal", arguments: '{"op":"get"}' };
+    const second = { type: "function_call", id: "fc_b", call_id: "call_b", name: "mcp__omp__read", arguments: '{"path":"file"}' };
+    const terminal = output => ({ type: "response.completed", response: { id: "resp_terminal", status: "completed", output } });
+    const cases = [
+      { events: [...responseEvents.slice(0, -1), terminal([messageItem, first])], expected: [first] },
+      { events: [{ type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: first.arguments },
+        { type: "response.output_item.done", output_index: 0, item: first }, terminal([first, second])], expected: [first, second] },
+      { events: [{ type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: '{"op":' }, terminal([first])], expected: [first] },
+      { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...first, id: undefined }])], expected: [first] },
+      { events: [terminal([{ ...first, arguments: "" }])], expected: [{ ...first, arguments: "{}" }] },
+      { events: [{ type: "response.incomplete", response: { id: "resp_terminal", status: "incomplete", output: [first] } }], expected: [first], finish: "length" },
+    ];
+    for (const { events, expected, finish = "tool_calls" } of cases) {
+      const response = await decodeMuse(events);
+      const text = await response.text();
+      expect(text).toContain("data: [DONE]");
+      const result = await collectChatSse(new Response(text));
+      expect(result.finishReason).toBe(finish);
+      expect(result.toolCalls.map(call => ({ id: call.id, name: call.name, arguments: JSON.parse(call.arguments) }))).toEqual(
+        expected.map(call => ({ id: `${call.call_id}|${call.id}`, name: call.name.replace("mcp__omp__", ""), arguments: JSON.parse(call.arguments) })),
+      );
+    }
+    const text = await (await decodeMuse(responseEvents)).text();
+    expect(text).toContain("data: [DONE]");
+    expect((await collectChatSse(new Response(text))).finishReason).toBe("stop");
+  });
+
   test("preserves standard Responses tool call IDs without hashing while shortening oversized IDs", () => {
     const responsesId = "call_01a2305e23d777439e95987284d6642a|fc_01a2305e23d777439e95987284d6642a";
     const hugeId = "call_with_a_long_shared_prefix_".repeat(4);
