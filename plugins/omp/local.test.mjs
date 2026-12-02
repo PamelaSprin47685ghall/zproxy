@@ -515,6 +515,8 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       { events: [{ type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
         { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: '{"op":' }, terminal([first])], expected: [first] },
       { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([second])], expected: [first, second] },
+      { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...second, id: first.id }])], expected: [first, { ...second, id: first.id }] },
+      { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...second, call_id: first.call_id }])], expected: [first, { ...second, call_id: first.call_id }] },
       { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...second, id: undefined }])], expected: [first, { ...second, id: undefined }] },
       { events: [{ type: "response.output_item.added", output_index: 4, item: { ...first, arguments: "" } },
         { type: "response.function_call_arguments.delta", output_index: 4, item_id: first.id, delta: '{"op":' }, terminal([first])], expected: [first] },

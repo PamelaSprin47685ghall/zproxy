@@ -21,10 +21,11 @@ function recoverResponsesCalls(stream) {
     const indexed = Number.isInteger(index) ? byIndex.get(index) : undefined;
     // Array positions on terminal output are not reliable stream indices.
     // An index can connect missing identifiers only when they do not conflict.
-    const compatible = indexed && (!id || !indexed.id || id === indexed.id)
-      && (!callId || !indexed.callId || callId === indexed.callId);
-    let entry = (id && byId.get(id)) || (callId && byCall.get(callId))
-      || (compatible ? indexed : undefined);
+    const matches = entry => entry && (!id || !entry.id || id === entry.id)
+      && (!callId || !entry.callId || callId === entry.callId);
+    let entry = (id && byId.get(id)) || (callId && byCall.get(callId));
+    if (!matches(entry)) entry = undefined;
+    if (!entry && matches(indexed)) entry = indexed;
     if (!entry && !id && !callId && !Number.isInteger(index)) entry = anonymous;
     if (!entry && terminal && !id && !callId && anonymous) entry = anonymous;
     if (!entry) entry = {};
