@@ -16,13 +16,22 @@ const PARSER_VALUE = "zproxy-local-response-parser";
 function recoverResponsesCalls(stream) {
   const decoder = new TextDecoder();
   const byId = new Map(), byCall = new Map(), byIndex = new Map();
-  let pending = "";
-  const track = (id, callId, index) => {
-    let entry = (id && byId.get(id)) || (callId && byCall.get(callId)) || byIndex.get(index);
+  let pending = "", anonymous;
+  const track = (id, callId, index, terminal = false) => {
+    const indexed = Number.isInteger(index) ? byIndex.get(index) : undefined;
+    // Array positions on terminal output are not reliable stream indices.
+    // An index can connect missing identifiers only when they do not conflict.
+    const compatible = indexed && (!id || !indexed.id || id === indexed.id)
+      && (!callId || !indexed.callId || callId === indexed.callId);
+    let entry = (id && byId.get(id)) || (callId && byCall.get(callId))
+      || (compatible ? indexed : undefined);
+    if (!entry && !id && !callId && !Number.isInteger(index)) entry = anonymous;
+    if (!entry && terminal && !id && !callId && anonymous) entry = anonymous;
     if (!entry) entry = {};
     if (id) { entry.id = id; byId.set(id, entry); }
     if (callId) { entry.callId = callId; byCall.set(callId, entry); }
-    if (Number.isInteger(index)) byIndex.set(index, entry);
+    if (!terminal && Number.isInteger(index)) { entry.index = index; byIndex.set(index, entry); }
+    if (!id && !callId && !Number.isInteger(index)) anonymous = entry;
     return entry;
   };
   const frame = block => {
@@ -31,6 +40,7 @@ function recoverResponsesCalls(stream) {
     try { event = JSON.parse(data); } catch { return block; }
     const item = event.item;
     if ((event.type === "response.output_item.added" || event.type === "response.output_item.done") && item?.type === "function_call") {
+      if (event.type === "response.output_item.added" && !item.id && !item.call_id && !Number.isInteger(event.output_index) && anonymous?.done) anonymous = undefined;
       const entry = track(item.id, item.call_id, event.output_index);
       if (event.type === "response.output_item.done") entry.done = true;
     } else if (event.type === "response.function_call_arguments.delta" || event.type === "response.function_call_arguments.done") {
@@ -41,14 +51,15 @@ function recoverResponsesCalls(stream) {
     let before = "";
     for (const [index, call] of event.response.output.entries()) {
       if (call?.type !== "function_call") continue;
-      const entry = track(call.id, call.call_id, index);
+      const entry = track(call.id, call.call_id, index, true);
       if (entry.done) continue;
       entry.done = true;
+      const outputIndex = entry.index ?? index;
       const complete = { ...call, id: call.id ?? entry.id, call_id: call.call_id ?? entry.callId };
       if (entry.deltas && typeof call.arguments === "string" && call.arguments.startsWith(entry.deltas) && call.arguments.length > entry.deltas.length) {
-        before += `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: index, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) })}\n\n`;
+        before += `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) })}\n\n`;
       }
-      before += `data: ${JSON.stringify({ type: "response.output_item.done", output_index: index, item: complete })}\n\n`;
+      before += `data: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: complete })}\n\n`;
     }
     return before + block;
   };

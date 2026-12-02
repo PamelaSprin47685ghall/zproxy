@@ -514,6 +514,10 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
         { type: "response.output_item.done", output_index: 0, item: first }, terminal([first, second])], expected: [first, second] },
       { events: [{ type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
         { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: '{"op":' }, terminal([first])], expected: [first] },
+      { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([second])], expected: [first, second] },
+      { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...second, id: undefined }])], expected: [first, { ...second, id: undefined }] },
+      { events: [{ type: "response.output_item.added", output_index: 4, item: { ...first, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 4, item_id: first.id, delta: '{"op":' }, terminal([first])], expected: [first] },
       { events: [{ type: "response.output_item.done", output_index: 0, item: first }, terminal([{ ...first, id: undefined }])], expected: [first] },
       { events: [terminal([{ ...first, arguments: "" }])], expected: [{ ...first, arguments: "{}" }] },
       { events: [{ type: "response.incomplete", response: { id: "resp_terminal", status: "incomplete", output: [first] } }], expected: [first], finish: "length" },
@@ -524,9 +528,14 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
       expect(text).toContain("data: [DONE]");
       const result = await collectChatSse(new Response(text));
       expect(result.finishReason).toBe(finish);
-      expect(result.toolCalls.map(call => ({ id: call.id, name: call.name, arguments: JSON.parse(call.arguments) }))).toEqual(
-        expected.map(call => ({ id: `${call.call_id}|${call.id}`, name: call.name.replace("mcp__omp__", ""), arguments: JSON.parse(call.arguments) })),
+      const calls = result.toolCalls.map(call => ({ id: call.id, name: call.name, arguments: JSON.parse(call.arguments) }));
+      expect(calls.map(({ name, arguments: args }) => ({ name, arguments: args }))).toEqual(
+        expected.map(call => ({ name: call.name.replace("mcp__omp__", ""), arguments: JSON.parse(call.arguments) })),
       );
+      for (let i = 0; i < expected.length; i++) {
+        if (expected[i].id) expect(calls[i].id).toBe(`${expected[i].call_id}|${expected[i].id}`);
+        else expect(calls[i].id.startsWith(`${expected[i].call_id}|`)).toBe(true);
+      }
     }
     const text = await (await decodeMuse(responseEvents)).text();
     expect(text).toContain("data: [DONE]");
