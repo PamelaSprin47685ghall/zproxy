@@ -720,7 +720,12 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       const frames = recipe.api === "openai-responses"
         ? [{ type: "response.created", response: { id: value.id } },
           ...(value.output ?? []).flatMap((item, index) => item.type === "message"
-            ? (item.content ?? []).filter(part => part.type === "output_text").map(part => ({ type: "response.output_text.delta", output_index: index, content_index: 0, delta: part.text }))
+            ? [{ type: "response.output_item.added", output_index: index, item: { ...item, content: [] } },
+              ...(item.content ?? []).filter(part => part.type === "output_text").flatMap((part, contentIndex) => [
+                { type: "response.content_part.added", output_index: index, content_index: contentIndex, part: { type: "output_text", text: "", annotations: [] } },
+                { type: "response.output_text.delta", output_index: index, content_index: contentIndex, delta: part.text },
+              ]),
+              { type: "response.output_item.done", output_index: index, item }]
             : [{ type: "response.output_item.done", output_index: index, item }]),
           { type: "response.completed", response: value }]
         : [{ ...value, object: "chat.completion.chunk", choices: (value.choices ?? []).map(choice => ({

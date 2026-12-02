@@ -9,7 +9,7 @@ const event = value => `data: ${JSON.stringify(value)}\n\n`;
 const result = event({ choices: [{ delta: { content: "hello" } }] });
 const done = event({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 11, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 3 } } }) + "data: [DONE]\n\n";
 
-function turnFor(fetcher, selected = model, maxAttempts = 1) {
+function turnFor(fetcher, selected = model, maxAttempts = 1, path = "/v1/chat/completions") {
   let settled = 0;
   let parsed = false;
   let usage;
@@ -22,7 +22,7 @@ function turnFor(fetcher, selected = model, maxAttempts = 1) {
       const promise = (async () => {
         try {
           for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            const response = await options.fetch("http://127.0.0.1/v1/chat/completions", {
+            const response = await options.fetch(`http://127.0.0.1${path}`, {
               method: "POST", headers: { Authorization: "Bearer server-account-secret" }, body: "{}", signal: controller.signal,
             });
             if (!response.ok) { await response.body?.cancel(); continue; }
@@ -60,6 +60,20 @@ describe("remote raw response ownership", () => {
       expect(text).toContain('"lookup"');
       expect(text).toContain('"finish_reason":"tool_calls"');
       if (stream) expect(text).toContain("data: [DONE]");
+    }
+  });
+
+  test("decodes a non-SSE Responses Harmony fallback", async () => {
+    const selected = { ...model, provider: "muse-code", api: "openai-responses" };
+    for (const stream of [false, true]) {
+      const fixture = turnFor(async () => Response.json({ id: "resp_test", object: "response", status: "completed", model: "fixture-model",
+        output: [{ id: "msg_test", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>', annotations: [] }] }] }), selected, 1, "/v1/responses");
+      fixture.turn.parsed = { modelId: "public-alias", stream, options: {}, context: { messages: [], tools: [{ name: "lookup", description: "look up", parameters: { type: "object", properties: { city: { type: "string" } } } }] } };
+      const response = await handoff()(fixture.turn);
+      const text = await response.text();
+      expect(response.status).toBe(200);
+      expect(text).toContain('"finish_reason":"tool_calls"');
+      expect(text).toContain('"lookup"');
     }
   });
 
