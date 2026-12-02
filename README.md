@@ -234,7 +234,7 @@ server 与 client 命令分别在远端和本机执行，且沿用前文各自�
 
 当前本地解析覆盖 OpenAI chat、Responses（含适配到该线格式的 Codex/Azure）、Anthropic、Google（含 Vertex）与 Gemini CLI 的受支持 SSE 路径。远端先检查有界的首段事件以保留前置错误和重试机会，再交接原字节；随后只保留有界的用量、健康、时序及必要的流续接处理。它不会在成功交接后重新组装整段 OMP 消息再序列化。
 
-没有对应本地 codec、没有可拦截 fetch/SSE 边界或使用特殊传输的上游，继续走官方远端转换；具体例外以逐项盘点为准。不能据此声称所有 provider 的下行 CPU 都已迁到本机。一般 chat 流按官方事件顺序直接输出；client 可加 `--omp-reasoning-order`，把晚到的 reasoning 排在可见文字和工具输出之前。该选项会缓冲可见输出，可能显著推迟文字首字到达，最多保留 16 MiB。
+没有对应本地 codec、没有可拦截 fetch/SSE 边界或使用特殊传输的上游，继续走官方远端转换；具体例外以逐项盘点为准。不能据此声称所有 provider 的下行 CPU 都已迁到本机。流式解码始终将工具调用按首次出现顺序有界缓冲至完成前连续输出（最多 16 MiB），避免工具调用与正文、思考或并行兄弟调用交错；正文与思考默认即时流式输出。client 可另加 `--omp-reasoning-order`，与上述缓冲共享 16 MiB 上限，把晚到的 reasoning 排在可见文字和工具输出之前（会推迟文字首字到达）。
 
 OMP 的 `/v1/completions` 是 text prompt 到 chat 的兼容入口：只接受一个字符串 prompt（或单元素字符串数组）、一个结果 `n=1`，不支持 `echo=true`、`suffix`、`logprobs` 或 `best_of` 大于 1。原生 `/v1/chat/completions` 是主要接口。两个端点之外没有开放 OMP 的管理、模型枚举或其他 API。
 

@@ -265,8 +265,8 @@ func ZProxyDecode(w http.ResponseWriter, r *http.Request, path string, raw []byt
 				return ctx.Err()
 			}
 		}
-		if reasoningOrder && parsed.chat.Stream {
-			emit = zproxyReasoningFirst(emit)
+		if parsed.chat.Stream {
+			emit = zproxyOrderEvents(emit, reasoningOrder)
 		}
 		summary, decodeError := output.Decode(ctx, source, ZProxyResponseLimit, emit)
 		if summary.Complete && cache != nil {
@@ -313,28 +313,59 @@ func ZProxyDecode(w http.ResponseWriter, r *http.Request, path string, raw []byt
 	zproxyWriteStream(w, r.WithContext(ctx), parsed, ready)
 }
 
-func zproxyReasoningFirst(next func(antigravity.Event) error) func(antigravity.Event) error {
-	var held []antigravity.Event
+// zproxyOrderEvents keeps tool calls after non-tool output so they never
+// interleave with text or reasoning. When reasoningOrder is true, visible
+// output is also held until all reasoning finishes (reasoning -> text -> tools).
+func zproxyOrderEvents(next func(antigravity.Event) error, reasoningOrder bool) func(antigravity.Event) error {
+	var heldVisible []antigravity.Event
+	var heldTools []antigravity.Event
 	var size int64
-	return func(event antigravity.Event) error {
-		if event.Kind == antigravity.EventReasoning || event.Kind == antigravity.EventThoughtSignature {
-			return next(event)
-		}
-		if event.Kind == antigravity.EventFinish || event.Kind == antigravity.EventError {
-			for _, item := range held {
-				if err := next(item); err != nil {
-					return err
-				}
+	flush := func() error {
+		for _, item := range heldVisible {
+			if err := next(item); err != nil {
+				return err
 			}
-			held, size = nil, 0
-			return next(event)
 		}
-		size += service.ZProxyEventBytes(event)
-		if size > ZProxyResponseLimit {
-			return errors.New("the reasoning-order buffer exceeds its limit")
+		for _, item := range heldTools {
+			if err := next(item); err != nil {
+				return err
+			}
 		}
-		held = append(held, event)
+		heldVisible, heldTools, size = nil, nil, 0
 		return nil
+	}
+	return func(event antigravity.Event) error {
+		switch event.Kind {
+		case antigravity.EventFinish, antigravity.EventError:
+			if err := flush(); err != nil {
+				return err
+			}
+			return next(event)
+		case antigravity.EventToolCall:
+			size += service.ZProxyEventBytes(event)
+			if size > ZProxyResponseLimit {
+				heldVisible, heldTools, size = nil, nil, 0
+				if reasoningOrder {
+					return errors.New("the reasoning-order buffer exceeds its limit")
+				}
+				return errors.New("the tool-order buffer exceeds its limit")
+			}
+			heldTools = append(heldTools, event)
+			return nil
+		case antigravity.EventReasoning, antigravity.EventThoughtSignature, antigravity.EventUsage, antigravity.EventRestart:
+			return next(event)
+		default:
+			if !reasoningOrder {
+				return next(event)
+			}
+			size += service.ZProxyEventBytes(event)
+			if size > ZProxyResponseLimit {
+				heldVisible, heldTools, size = nil, nil, 0
+				return errors.New("the reasoning-order buffer exceeds its limit")
+			}
+			heldVisible = append(heldVisible, event)
+			return nil
+		}
 	}
 }
 

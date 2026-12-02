@@ -25,7 +25,7 @@ Mistral 的 `metadata` 是请求体协议的一部分。仅对上述官方端点
 | --- | --- | --- |
 | `gateway-compat` | 官方 OpenAI gateway 仍先按请求 schema 校验。可选顶层 `tools: null`、`metadata: null` 与“省略字段”并不等价。 | **保留小型入口规范化。** 只删除这两个顶层空值，保留消息里的合法 `content: null`，不遍历修改工具参数。见 `contract.mjs`。 |
 | `sse-heartbeat` | 官方 `openai-chat-server.encodeStream` 已每 15 秒输出 SSE 注释，并在完成或取消时停止计时器。 | **删除旧 shim，直接使用官方编码器。** 隧道保活与 SSE 注释属于不同层，不能互相代替。 |
-| `reasoning-order` | 官方保留 provider 的事件次序，不保证所有 reasoning 都先于可见文本。旧 shim 为保证这一点，会把文本和工具调用一直扣留到完成。 | **保留为本地显式选项。** 默认按官方顺序立即输出。客户端 `--omp-reasoning-order` 开启严格 reasoning 在前，缓冲上限 16 MiB，超限返回流错误。不会为了这一偏好使所有请求默认失去文本流式输出。 |
+| `reasoning-order` | 官方保留 provider 的事件次序，不保证所有 reasoning 都先于可见文本，也不阻止工具调用与正文/思考交错。旧 shim 为保证这一点，会把文本和工具调用一直扣留到完成。 | **工具调用默认后置不交错；reasoning 优先保留为本地显式选项。** 流式响应默认将工具调用按首次出现顺序分组缓冲至流结束前输出（最多 16 MiB），避免工具调用与正文、思考或兄弟调用交错，同时保持正文与思考即时流式输出。客户端 `--omp-reasoning-order` 与之共享 16 MiB 上限，进一步把晚到的 reasoning 排在可见文本与工具调用之前，超限返回流错误。 |
 | `tool-id-hash` | 官方已有 provider 对应的 ID 长度、字符和重复值规范化；这些处理不等于“对完整原 ID 做稳定哈希，并恢复调用方 ID”。 | **保留必要语义，移除旧共享 SQLite 映射。** 请求中规定的 `tool_calls[].id` 和 `tool_call_id` 使用完整原值的 SHA-256 派生 ID。本地用当前原请求建立恢复表。参数中的同名字符串保持不变。新 ID 长度为 34 个 ASCII 字符，映射跨重启稳定。只恢复当前请求中有依据的 ID，不猜测历史全局映射。 |
 | `antigravity` | 官方已有模型 wire profile、thinking 档位、CCA schema 规范化、流错误处理及带 `continuationToken` 的续传。旧“只有思考就追加提示”“工具调用畸形就自动重新提示”、把 system 改成 user、固定 Ultra/Pro 排空顺序，并非这些官方能力的同义实现。 | **拆分处理。** 使用官方请求构造与账户策略；保留协议规定的显式续传，远端用原凭据接续，本地只看到拼接的原始流。退出旧语义重提示、system 身份改写及第二套直接读写凭据的账户路由。已经交付的输出不自动重放；需要新生成时由调用方重试。这些是有意的行为变化，不声称完全等价。 |
 | `copilot-auto` | 官方提供 Copilot 凭据、请求头和协议适配；本次固定版本未提供旧 shim 的 `/auto` 会话协商行为。 | **保留远端功能。** Auto 请求先使用可解析的 bootstrap 模型，在真实上游请求的认证上下文内协商，使用官方请求构造器重新生成选中协议的请求。会话 token 留在远端；安全 recipe 描述实际返回的模型和协议。固定模型只在收到 `model_not_supported` 后协商。 |

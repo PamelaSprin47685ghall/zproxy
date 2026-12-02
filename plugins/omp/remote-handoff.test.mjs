@@ -414,3 +414,42 @@ test("admits Responses streams whose first useful event is output_item.done, arg
     await res.text();
   }
 });
+
+test("orders non-raw terminal fallback streaming events as thinking, text, then tool calls", async () => {
+  const controller = new AbortController();
+  const turn = {
+    model,
+    controller,
+    options: { signal: controller.signal, fetch: async () => new Response("unused") },
+    parsed: { modelId: "public-alias", stream: true },
+    settle() {},
+    observeUsage() {},
+    stream() {
+      return {
+        result: async () => ({
+          stopReason: "toolUse",
+          content: [
+            { type: "text", text: "Part1-" },
+            { type: "toolCall", id: "call_term", name: "lookup", arguments: { q: "x" } },
+            { type: "text", text: "Part2" },
+            { type: "thinking", thinking: "LateThink" },
+          ],
+          usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 7 },
+        }),
+      };
+    },
+  };
+  const response = await handoff()(turn);
+  expect(response.status).toBe(200);
+  const text = await response.text();
+  expect(text).toContain('"finish_reason":"tool_calls"');
+  expect(text).toContain("data: [DONE]");
+  const iThink = text.indexOf("LateThink");
+  const iPart1 = text.indexOf("Part1-");
+  const iPart2 = text.indexOf("Part2");
+  const iCall = text.indexOf("call_term");
+  expect(iThink).toBeGreaterThan(-1);
+  expect(iPart1).toBeGreaterThan(iThink);
+  expect(iPart2).toBeGreaterThan(iPart1);
+  expect(iCall).toBeGreaterThan(iPart2);
+});

@@ -472,36 +472,77 @@ function heldEventBytes(event, metadata) {
   }
   const part = event.toolCall ?? event.partial?.content?.[event.contentIndex];
   if (part?.type === "toolCall") {
+    const entry = metadata.get(event.contentIndex) ?? { meta: 0, hasDeltas: false, argsCharged: false };
+    if (event.type === "toolcall_delta" && typeof event.delta === "string" && event.delta.length > 0) {
+      entry.hasDeltas = true;
+    }
     const size = [part.id, part.name, part.thoughtSignature]
       .reduce((total, value) => total + (typeof value === "string" ? Buffer.byteLength(value) : 0), 0);
-    const previous = metadata.get(event.contentIndex) ?? 0;
-    bytes += Math.max(0, size - previous);
-    metadata.set(event.contentIndex, Math.max(previous, size));
+    bytes += Math.max(0, size - entry.meta);
+    entry.meta = Math.max(entry.meta, size);
+    if (event.type === "toolcall_end" && !entry.hasDeltas && !entry.argsCharged && part.arguments && typeof part.arguments === "object") {
+      entry.argsCharged = true;
+      try { bytes += Buffer.byteLength(JSON.stringify(part.arguments)); } catch {}
+    }
+    metadata.set(event.contentIndex, entry);
   }
   return bytes;
 }
-/** The only retained output shim: keep late reasoning before visible output. */
+/**
+ * Keep tool calls contiguous after non-tool output (grouped per call in
+ * first-seen order), and when `enabled` is true also hold visible text until
+ * all reasoning has finished.
+ */
 async function* orderedEvents(events, mapping, enabled, limit) {
-  const pending = [];
+  const pendingText = [];
+  const pendingTools = new Map();
   const metadata = new Map();
   let bytes = 0;
+
+  const charge = event => {
+    bytes += heldEventBytes(event, metadata);
+    if (bytes > limit) {
+      throw new Error(
+        enabled
+          ? "The reasoning-order buffer exceeds its byte limit."
+          : "The tool-order buffer exceeds its byte limit.",
+      );
+    }
+  };
+
+  function* flushPending() {
+    for (const held of pendingText) yield restoredEvent(held, mapping);
+    pendingText.length = 0;
+    for (const bucket of pendingTools.values()) {
+      for (const held of bucket) yield restoredEvent(held, mapping);
+    }
+    pendingTools.clear();
+    metadata.clear();
+    bytes = 0;
+  }
+
   for await (const event of events) {
-    const bodyEvent = event.type === "text_delta" || event.type.startsWith("toolcall_");
-    if (enabled && bodyEvent) {
-      bytes += heldEventBytes(event, metadata);
-      if (bytes > limit) throw new Error("The reasoning-order buffer exceeds its byte limit.");
-      pending.push(event);
+    if (event.type.startsWith("toolcall_")) {
+      charge(event);
+      let bucket = pendingTools.get(event.contentIndex);
+      if (!bucket) {
+        bucket = [];
+        pendingTools.set(event.contentIndex, bucket);
+      }
+      bucket.push(event);
+      continue;
+    }
+    if (enabled && event.type === "text_delta") {
+      charge(event);
+      pendingText.push(event);
       continue;
     }
     if (event.type === "done" || event.type === "error") {
-      for (const held of pending) yield restoredEvent(held, mapping);
-      pending.length = 0;
-      metadata.clear();
-      bytes = 0;
+      yield* flushPending();
     }
     yield restoredEvent(event, mapping);
   }
-  for (const held of pending) yield restoredEvent(held, mapping);
+  yield* flushPending();
 }
 
 export function legacyResponse(chat) {

@@ -5,12 +5,16 @@ import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 
 async function* terminalEvents(message) {
+  for (const part of message.content) {
+    if (part.type === "thinking") yield { type: "thinking_delta", delta: part.thinking };
+    else if (part.type === "redactedThinking") yield { type: "thinking_delta", delta: part.data };
+  }
+  for (const part of message.content) {
+    if (part.type === "text") yield { type: "text_delta", delta: part.text };
+  }
   for (let index = 0; index < message.content.length; index++) {
     const part = message.content[index];
-    if (part.type === "text") yield { type: "text_delta", delta: part.text };
-    else if (part.type === "thinking") yield { type: "thinking_delta", delta: part.thinking };
-    else if (part.type === "redactedThinking") yield { type: "thinking_delta", delta: part.data };
-    else if (part.type === "toolCall") {
+    if (part.type === "toolCall") {
       yield { type: "toolcall_start", contentIndex: index, partial: message };
       yield { type: "toolcall_end", contentIndex: index, toolCall: part };
     }

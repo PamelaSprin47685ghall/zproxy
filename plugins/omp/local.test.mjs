@@ -665,4 +665,163 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect(parsed.downstreamToolCalls).toEqual([{ index: 0, id: "call_t1|fc_t1", name: "goal", argsLen: 17, validJson: true }]);
     expect(parsed.sawDone).toBe(true);
   });
+
+  test("prevents tool calls from interleaving with streamed or done-tail text on Responses streams", async () => {
+    const parseSseFrames = async (response) => {
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text.endsWith("data: [DONE]\n\n")).toBe(true);
+      return text
+        .split(/\r?\n\r?\n/)
+        .filter(block => block.startsWith("data: {"))
+        .map(block => JSON.parse(block.slice(6)));
+    };
+    const cases = [
+      {
+        name: "interleaved output_text.delta after function_call",
+        expectedText: "Model选型判断：本次不直接写代码，先查 Kanban 队列。",
+        events: [
+          { type: "response.created", response: { id: "resp_il_1", status: "in_progress", output: [] } },
+          { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } },
+          { type: "response.content_part.added", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+          { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Model选型判断：本次不直" },
+          { type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "mcp__omp__goal", arguments: "" } },
+          { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_1", delta: '{"op":"get"}' },
+          { type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_1", name: "mcp__omp__goal", arguments: '{"op":"get"}' },
+          { type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "mcp__omp__goal", arguments: '{"op":"get"}' } },
+          { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "接写代码，先查 Kanban 队列。" },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Model选型判断：本次不直接写代码，先查 Kanban 队列。", annotations: [] }] } },
+          { type: "response.completed", response: { id: "resp_il_1", status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+        ],
+      },
+      {
+        name: "un-streamed tail in output_item.done after function_call",
+        expectedText: "Verified done — consuming report and replying to user.",
+        events: [
+          { type: "response.created", response: { id: "resp_il_2", status: "in_progress", output: [] } },
+          { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_2", role: "assistant", status: "in_progress", content: [] } },
+          { type: "response.content_part.added", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+          { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Verified done — consuming report and" },
+          { type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "fc_2", call_id: "call_2", name: "mcp__omp__goal", arguments: "" } },
+          { type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_2", delta: '{"op":"get"}' },
+          { type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "fc_2", call_id: "call_2", name: "mcp__omp__goal", arguments: '{"op":"get"}' } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_2", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Verified done — consuming report and replying to user.", annotations: [] }] } },
+          { type: "response.completed", response: { id: "resp_il_2", status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+        ],
+      },
+    ];
+    for (const tc of cases) {
+      for (const reasoningOrder of [false, true]) {
+        const frames = await parseSseFrames(await decodeMuse(tc.events, true, { reasoningOrder }));
+        let content = "";
+        let lastContentFrame = -1;
+        let firstToolFrame = Infinity;
+        let finishReason = null;
+        let toolArgs = "";
+        let toolName = "";
+        for (let i = 0; i < frames.length; i++) {
+          const choice = frames[i].choices?.[0];
+          if (!choice) continue;
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+          if (typeof choice.delta?.content === "string") {
+            content += choice.delta.content;
+            lastContentFrame = i;
+          }
+          for (const call of choice.delta?.tool_calls ?? []) {
+            if (i < firstToolFrame) firstToolFrame = i;
+            if (call.function?.name) toolName += call.function.name;
+            if (typeof call.function?.arguments === "string") toolArgs += call.function.arguments;
+          }
+        }
+        expect(content).toBe(tc.expectedText);
+        expect(lastContentFrame).toBeGreaterThanOrEqual(0);
+        expect(firstToolFrame).toBeGreaterThan(lastContentFrame);
+        expect(toolName).toBe("goal");
+        expect(JSON.parse(toolArgs)).toEqual({ op: "get" });
+        expect(finishReason).toBe("tool_calls");
+      }
+    }
+  });
+
+  test("groups interleaved parallel tool calls contiguously after thinking and text", async () => {
+    const tools = [
+      { type: "function", function: { name: "first_tool", parameters: { type: "object", properties: {} } } },
+      { type: "function", function: { name: "second_tool", parameters: { type: "object", properties: {} } } },
+    ];
+    const wire = sse([
+      { choices: [{ index: 0, delta: { content: "PartA-" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_a", type: "function", function: { name: "first_tool", arguments: '{"a":' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { reasoning_content: "Think1-" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_b", type: "function", function: { name: "second_tool", arguments: '{"b":' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: "PartB" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "1}" } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { reasoning_content: "Think2" }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: "2}" } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 } },
+      "[DONE]",
+    ]);
+    for (const reasoningOrder of [false, true]) {
+      const response = await raw("openai-completions", wire, { ...chatRequest, stream: true, tools }, { reasoningOrder });
+      const text = await response.text();
+      const frames = text.split("\n\n").filter(frame => frame.startsWith("data: {")).map(frame => JSON.parse(frame.slice(6)));
+      let lastReasoning = -1;
+      let firstContent = Infinity;
+      let lastContent = -1;
+      const toolFrames = new Map();
+      const toolArgs = new Map();
+      let combinedReasoning = "";
+      let combinedContent = "";
+      for (let i = 0; i < frames.length; i++) {
+        const delta = frames[i].choices?.[0]?.delta;
+        if (!delta) continue;
+        if (typeof delta.reasoning_content === "string") {
+          combinedReasoning += delta.reasoning_content;
+          lastReasoning = i;
+        }
+        if (typeof delta.content === "string") {
+          combinedContent += delta.content;
+          if (i < firstContent) firstContent = i;
+          lastContent = i;
+        }
+        for (const call of delta.tool_calls ?? []) {
+          const indices = toolFrames.get(call.index) ?? [];
+          indices.push(i);
+          toolFrames.set(call.index, indices);
+          toolArgs.set(call.index, (toolArgs.get(call.index) ?? "") + (call.function?.arguments ?? ""));
+        }
+      }
+      expect(combinedReasoning).toBe("Think1-Think2");
+      expect(combinedContent).toBe("PartA-PartB");
+      const firstTool0 = Math.min(...toolFrames.get(0));
+      const lastTool0 = Math.max(...toolFrames.get(0));
+      const firstTool1 = Math.min(...toolFrames.get(1));
+      expect(firstTool0).toBeGreaterThan(lastContent);
+      expect(firstTool0).toBeGreaterThan(lastReasoning);
+      expect(firstTool1).toBeGreaterThan(lastTool0);
+      if (reasoningOrder) expect(firstContent).toBeGreaterThan(lastReasoning);
+      expect(JSON.parse(toolArgs.get(0))).toEqual({ a: 1 });
+      expect(JSON.parse(toolArgs.get(1))).toEqual({ b: 2 });
+    }
+  });
+
+  test("enforces the tool-order buffer limit when reasoningOrder is disabled", async () => {
+    const blob = "z".repeat(40_000);
+    const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }];
+    const streamedWire = sse([
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_big", type: "function", function: { name: "lookup", arguments: '{"blob":"' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: blob } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"}' } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }, "[DONE]",
+    ]);
+    const streamedRes = await raw("openai-completions", streamedWire, { ...chatRequest, stream: true, tools }, { reasoningOrder: false, maxVisibleBytes: 70 * 1024 });
+    expect(await streamedRes.text()).toContain("tool-order buffer exceeds");
+
+    const doneOnlyEvents = [
+      { type: "response.created", response: { id: "resp_big" } },
+      { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_big", call_id: "call_big", name: "mcp__omp__read", arguments: JSON.stringify({ path: blob }) } },
+      { type: "response.completed", response: { id: "resp_big", status: "completed" } },
+    ];
+    const doneOnlyRes = await decodeMuse(doneOnlyEvents, true, { reasoningOrder: false, maxVisibleBytes: 20 * 1024 });
+    expect(await doneOnlyRes.text()).toContain("tool-order buffer exceeds");
+  });
 });

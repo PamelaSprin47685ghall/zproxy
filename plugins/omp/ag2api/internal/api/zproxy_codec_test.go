@@ -385,6 +385,44 @@ func TestZProxyLegacyAndReasoningOrder(t *testing.T) {
 	}
 }
 
+func TestZProxyToolCallOrderingPreventsInterleaving(t *testing.T) {
+	request := `{"model":"friendly","stream":true,"messages":[{"role":"user","content":"act"}],"tools":[` +
+		`{"type":"function","function":{"name":"first_tool","parameters":{"type":"object"}}},` +
+		`{"type":"function","function":{"name":"second_tool","parameters":{"type":"object"}}}]}`
+	wire := zproxyFrame(`[{"text":"part-1-"}]`) +
+		zproxyFrame(`[{"functionCall":{"id":"call-1","name":"first_tool","args":{"a":1}}}]`) +
+		zproxyFrame(`[{"thought":true,"text":"late-thought"}]`) +
+		zproxyFrame(`[{"text":"part-2"}]`) +
+		zproxyFrame(`[{"functionCall":{"id":"call-2","name":"second_tool","args":{"b":2}}}]`) +
+		zproxyEnd()
+	for _, order := range []bool{false, true} {
+		result := zproxyDecodeFixture(t, request, wire, "google", "/v1/chat/completions", order, nil)
+		text := result.Body.String()
+		if result.Code != 200 || !strings.Contains(text, `"finish_reason":"tool_calls"`) || !strings.Contains(text, "data: [DONE]") {
+			t.Fatalf("order=%t failed: %s", order, text)
+		}
+		if got := zproxyContent(t, true, text); got != "part-1-part-2" {
+			t.Fatalf("order=%t content=%q, want part-1-part-2", order, got)
+		}
+		calls := zproxyToolCalls(t, true, text)
+		if len(calls) != 2 || calls["call-1"][0] != "first_tool" || calls["call-2"][0] != "second_tool" {
+			t.Fatalf("order=%t calls=%v", order, calls)
+		}
+		posThought := strings.Index(text, "late-thought")
+		posPart1 := strings.Index(text, "part-1-")
+		posPart2 := strings.Index(text, "part-2")
+		posCall1 := strings.Index(text, "call-1")
+		posCall2 := strings.Index(text, "call-2")
+		if posPart1 < 0 || posPart2 <= posPart1 || posThought < 0 || posCall1 <= posPart2 || posCall1 <= posThought || posCall2 <= posCall1 {
+			t.Fatalf("order=%t tool calls interleaved: thought=%d part1=%d part2=%d call1=%d call2=%d\n%s",
+				order, posThought, posPart1, posPart2, posCall1, posCall2, text)
+		}
+		if order && posThought >= posPart1 {
+			t.Fatalf("order=true reasoning did not precede text: thought=%d part1=%d\n%s", posThought, posPart1, text)
+		}
+	}
+}
+
 func TestZProxySignatureCacheBindsHistoryAndProvider(t *testing.T) {
 	cache := NewZProxyCache()
 	first := `{"model":"friendly","messages":[{"role":"user","content":"original prompt"}]}`
