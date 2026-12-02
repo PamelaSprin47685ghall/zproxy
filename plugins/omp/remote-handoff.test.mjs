@@ -50,6 +50,7 @@ describe("remote raw response ownership", () => {
     const selected = { ...model, provider: "muse-code" };
     for (const stream of [false, true]) {
       const fixture = turnFor(async () => Response.json({ id: "chatcmpl-test", model: "fixture-model", object: "chat.completion",
+        usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
         choices: [{ index: 0, message: { role: "assistant", content: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>' }, finish_reason: "stop" }] }), selected);
       fixture.turn.parsed = { modelId: "public-alias", stream, options: {}, context: { messages: [], tools: [{ name: "lookup", description: "look up", parameters: { type: "object", properties: { city: { type: "string" } } } }] } };
       const response = await handoff()(fixture.turn);
@@ -59,6 +60,7 @@ describe("remote raw response ownership", () => {
       expect(text).toContain('"tool_calls"');
       expect(text).toContain('"lookup"');
       expect(text).toContain('"finish_reason":"tool_calls"');
+      expect(fixture.state().usage).toMatchObject({ input: 11, output: 7, totalTokens: 18 });
       if (stream) expect(text).toContain("data: [DONE]");
     }
   });

@@ -519,7 +519,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       if (fallback) {
         const decoded = await decodeUpstream({ path: "/v1/chat/completions", parsedRequest: decodeRequest,
           recipe: serializeRecipe(recipe), body: response.body, status: response.status,
-          headers: response.headers, signal: controller.signal });
+          headers: response.headers, signal: controller.signal,
+          onUsage: usage => { priceUsage(turn.model, usage); turn.observeUsage(usage); observer.onUsage?.(usage); } });
         if (!decoded.body) { await finish(); return decoded; }
         return new Response(finishBody(decoded.body, () => { void finish(); }),
           { status: decoded.status, headers: decoded.headers });

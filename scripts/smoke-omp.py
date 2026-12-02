@@ -401,6 +401,18 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 require(secret not in str(self.headers), "A caller credential reached the upstream.")
             body = self.body()
             require(body.get("model") == "model", "The remote model alias was not resolved.")
+            if "harmony-smoke" in json.dumps(body.get("messages")):
+                require("tools" not in body and "tool_choice" not in body, "Native tools reached Harmony upstream.")
+                require("lookup" in json.dumps(body) and "mcp__omp__" not in json.dumps(body), "Harmony catalog names changed.")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.chunk(frame({"choices": [{"index": 0, "delta": {"content": '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>'}}]}))
+                self.chunk(terminal)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
             require(body.get("stream") is True, "The remote OMP adapter did not request the raw stream.")
             contents = body.get("messages")
             legacy = "legacy-smoke" in json.dumps(contents)
@@ -574,7 +586,11 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 "baseUrl": f"http://127.0.0.1:{origin.server_port}/v1",
                 "api": "openai-completions", "apiKey": provider_key,
                 "models": [{"id": "model", "name": "Fixture", "reasoning": True, "input": ["text"], "contextWindow": 8192,
-                            "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}))
+                            "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]},
+                "muse-code": {"baseUrl": f"http://127.0.0.1:{origin.server_port}/v1", "api": "openai-completions",
+                    "apiKey": json.dumps({"oauthAccessToken": provider_key, "apiKey": provider_key}),
+                    "models": [{"id": "model", "name": "Muse fixture", "reasoning": True, "input": ["text"],
+                        "contextWindow": 8192, "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}))
             provider, model_id = "fixture", "model"
         config.write_text(json.dumps({"version": 1, "authDatabase": str(directory / "auth.db"), "modelsFile": str(models),
                                      "modelCache": str(directory / "models.db"), "discovery": "offline",
@@ -705,8 +721,27 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     safe_headers(response)
                     value = json.loads(response.read(65537))
                     require(value["choices"][0]["message"]["content"] == "followup-result", "The followup was not decoded locally.")
+            harmony_bytes = 0
+            if not antigravity:
+                phase = "decoding Harmony tool calls through the native bridge"
+                harmony = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "harmony-smoke"}],
+                    "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}, separators=(",", ":")).encode()
+                for streaming in (False, True):
+                    body = json.loads(harmony)
+                    body["stream"] = streaming
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                        encoded = json.dumps(body).encode()
+                        harmony_bytes += len(encoded)
+                        connection.request("POST", "/v1/chat/completions", encoded, caller_headers)
+                        response = connection.getresponse()
+                        require(response.status == 200, "The Harmony completion failed.")
+                        safe_headers(response)
+                        result = response.read(65537)
+                        require(b'"tool_calls"' in result and b'"lookup"' in result, "Harmony tool call was not decoded.")
+                        if streaming:
+                            require(b'data: [DONE]' in result, "Harmony stream did not finish.")
             require(failures.empty(), "The upstream fixture reported a failure.")
-            total = 1 + legacy_count + bool(followup_bytes)
+            total = 1 + legacy_count + bool(followup_bytes) + (0 if antigravity else 2)
             phase = "checking the public nickname report and raw byte counts"
             while True:
                 status, _, data = web("GET", "/api/reports")
@@ -720,7 +755,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     break
                 time.sleep(remaining(0.02))
             require(row["succeeded"] == total and row["failed"] == 0, "The report did not record all completions.")
-            original_size = len(request_bytes) + legacy_count * len(legacy_bytes) + len(followup_bytes)
+            original_size = len(request_bytes) + legacy_count * len(legacy_bytes) + len(followup_bytes) + harmony_bytes
             if antigravity:
                 require(original_size < row["requestBytes"] < original_size + 4096, "The request count did not include bounded private signature metadata.")
             else:

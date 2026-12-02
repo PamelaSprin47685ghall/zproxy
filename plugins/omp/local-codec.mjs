@@ -382,7 +382,7 @@ function createDecodeTrace(meta) {
  * - prevents `stringifyArgs(null)` crashes on null tool arguments
  * - ensures paired `toolcall_start`/`toolcall_end` before non-truncated `done`
  */
-async function* guardIrEvents(events, trace) {
+async function* guardIrEvents(events, trace, onUsage) {
   const started = new Set();
   const ended = new Set();
   let terminalMessage;
@@ -412,6 +412,7 @@ async function* guardIrEvents(events, trace) {
     }
     if (event.type === "done" && Array.isArray(event.message?.content)) {
       terminalMessage = event.message;
+      if (event.message.usage) onUsage?.(event.message.usage);
       const truncated = event.reason === "length" || event.message.stopReason === "length";
       if (!truncated) {
         for (let i = 0; i < event.message.content.length; i++) {
@@ -679,7 +680,7 @@ export function finishBody(source, finish) {
   });
 }
 
-export async function decodeUpstream({ path, request, parsedRequest, recipe: recipeText, metadata, body, status = 200, headers = [], signal, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
+export async function decodeUpstream({ path, request, parsedRequest, recipe: recipeText, metadata, body, status = 200, headers = [], signal, onUsage, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
   let recipe;
   let parsed;
   let mapping;
@@ -763,7 +764,7 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     const dialectEvents = recipe.toolDialect === "harmony"
       ? wrapInbandToolStream(rawEvents, parsed.context.tools ?? [], "harmony", undefined, false)
       : rawEvents;
-    const guardedEvents = guardIrEvents(dialectEvents, trace);
+    const guardedEvents = guardIrEvents(dialectEvents, trace, onUsage);
     const events = reachesOfficialEndpoint(model)
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);

@@ -77,6 +77,16 @@ describe("the credential-free local OMP adapter", () => {
     expect(text).toContain("data: [DONE]");
   });
 
+  test("separates Harmony analysis from final text", async () => {
+    const request = { ...chatRequest, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
+    const wire = sse([{ choices: [{ index: 0, delta: { content: '<|start|>assistant<|channel|>analysis<|message|>private thought<|end|><|start|>assistant<|channel|>final<|message|>visible answer<|return|>' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, "[DONE]"]);
+    const harmony = serializeRecipe({ ...JSON.parse(recipe("openai-completions")), toolDialect: "harmony" });
+    const body = await (await raw("openai-completions", wire, request, { recipe: harmony })).json();
+    expect(body.choices[0].message.reasoning_content).toBe("private thought");
+    expect(body.choices[0].message.content).toBe("visible answer");
+  });
+
   test("preserves late reasoning, tool arguments, restored IDs, usage, and terminal SSE", async () => {
     const originalId = "call_with_a_long_shared_prefix_".repeat(4);
     const request = { ...chatRequest, stream: true, stream_options: { include_usage: true }, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }], messages: [
