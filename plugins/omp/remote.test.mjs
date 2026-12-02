@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { decodeUpstream } from "./local-codec.mjs";
 import { createRemoteGateway, userScope, validateConfig } from "./remote.mjs";
 import { patchUpstream } from "./patch-upstream.mjs";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -51,7 +52,9 @@ beforeAll(async () => {
     api: "openai-completions", baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "fixture-credential-only-on-server",
     models: [{ id: "demo", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 1024,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  }, mistral: { api: "openai-completions", baseUrl: "https://api.mistral.ai/v1",
+  }, "muse-code": { api: "openai-completions", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    apiKey: JSON.stringify({ oauthAccessToken: "fixture-oauth", apiKey: "fixture-muse-key" }), models: [{ id: "demo", name: "Muse", reasoning: false, input: ["text", "image"],
+      contextWindow: 8192, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] }, mistral: { api: "openai-completions", baseUrl: "https://api.mistral.ai/v1",
     apiKey: "fixture-mistral-key", models: [model] } } }));
   gatewayConfig = { version: 1, authDatabase: join(dir, "auth.db"), modelsFile,
     discovery: "offline", aliases: { friendly: "fixture/demo" } };
@@ -104,6 +107,68 @@ describe("official remote OMP gateway", () => {
     expect(seen.body).not.toHaveProperty("metadata");
     expect(seen.headers.has("x-zproxy-user-id")).toBe(false);
     expect(response.headers.has("x-account-secret")).toBe(false);
+  });
+
+  test("rewrites only eligible Muse tool turns, with per-request history", async () => {
+    const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }];
+    const messages = [{ role: "user", content: "hello" }, { role: "assistant", content: null,
+      tool_calls: [{ id: "call_abc", type: "function", function: { name: "lookup", arguments: '{}' } }] },
+      { role: "tool", tool_call_id: "call_abc", content: "tool result" }];
+    for (const choice of ["auto", "required", { type: "function", function: { name: "lookup" } }]) {
+      const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers,
+        body: JSON.stringify({ model: "muse-code/demo", messages, tools, tool_choice: choice }) }));
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      expect(response.status).toBe(200);
+      const size = new DataView(bytes.buffer).getUint32(0);
+      expect(JSON.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4))).recipe).toolDialect).toBe("harmony");
+      expect(seen.body.tools).toBeUndefined();
+      expect(seen.body.tool_choice).toBeUndefined();
+      const wire = JSON.stringify(seen.body);
+      expect(wire).toContain("lookup");
+      expect(wire).toContain("tool result");
+      expect(wire).not.toContain("mcp__omp__");
+    }
+    for (const body of [ { model: "muse-code/demo", messages, tools, tool_choice: "none" },
+      { model: "muse-code/demo", messages: [messages[0]] }, { model: "friendly", messages, tools } ]) {
+      const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body) }));
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const size = new DataView(bytes.buffer).getUint32(0);
+      expect(JSON.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4))).recipe).toolDialect).toBeUndefined();
+    }
+  });
+
+  test("preserves image tool results when rewriting Muse history", async () => {
+    const request = { model: "muse-code/demo", tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }],
+      messages: [{ role: "user", content: "hello" }, { role: "assistant", content: null,
+        tool_calls: [{ id: "call_image", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call_image", content: [{ type: "text", text: "image result" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } }] }] };
+    const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(request) }));
+    await response.arrayBuffer();
+    expect(JSON.stringify(seen.body)).toContain("data:image/png;base64,aGVsbG8=");
+    expect(JSON.stringify(seen.body)).toContain("image result");
+  });
+
+  test("round trips a minted Harmony call into history with its tool name", async () => {
+    const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }];
+    const request = { model: "muse-code/demo", messages: [{ role: "user", content: "hello" }], tools };
+    const wire = 'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: '<|start|>assistant<|channel|>analysis<|message|>think<|end|><|start|>assistant to=lookup<|channel|>commentary<|message|>{}<|call|>' } }] }) + '\n\n'
+      + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+    const recipe = JSON.stringify({ api: "openai-completions", provider: "muse-code", id: "demo", reasoning: false,
+      input: ["text"], contextWindow: 8192, maxTokens: 1024, compat: {}, toolDialect: "harmony" });
+    const decoded = await decodeUpstream({ path: "/v1/chat/completions", request, recipe, body: new Response(wire).body,
+      headers: [["content-type", "text/event-stream"]] });
+    const message = (await decoded.json()).choices[0].message;
+    expect(message.reasoning_content).toBe("think");
+    expect(message.tool_calls[0].id).toBeTruthy();
+    const followup = { ...request, messages: [...request.messages, message,
+      { role: "tool", tool_call_id: message.tool_calls[0].id, content: "roundtrip result" }] };
+    const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(followup) }));
+    await response.arrayBuffer();
+    const wireRequest = JSON.stringify(seen.body);
+    expect(wireRequest).toContain("lookup to=assistant");
+    expect(wireRequest).toContain("roundtrip result");
+    expect(wireRequest).not.toContain("mcp__omp__");
   });
 
   test("sends DeepSeek through Mistral's streaming format with server credentials", async () => {

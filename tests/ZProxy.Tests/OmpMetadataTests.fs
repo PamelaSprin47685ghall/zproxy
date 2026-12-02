@@ -28,6 +28,14 @@ module OmpMetadataTests =
             Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata unsafeRecipe) |> ignore) |> ignore
 
     [<Fact>]
+    let ``Harmony is the only permitted tool dialect and recipe bounds remain enforced`` () =
+        let add value = recipe.Substring(0, recipe.Length - 1) + ",\"toolDialect\":" + value + "}"
+        let valid = add "\"harmony\""
+        Assert.Equal(valid, (OmpMetadata.read (metadata valid)).Recipe)
+        for value in [ add "\"other\""; add "null"; add "true"; valid + String(' ', 8193) ] do
+            Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata value) |> ignore) |> ignore
+
+    [<Fact>]
     let ``Antigravity codec metadata carries only a known model family`` () =
         let ag = recipe.Replace("openai-completions", "antigravity2api").Replace("example", "google-antigravity")
         for family in [ "google"; "anthropic"; "openai" ] do

@@ -46,6 +46,23 @@ function unpack(bytes) {
 const handoff = options => createRawHandoff({ descriptorFor, serializeRecipe, headerTimeoutMs: 1000, idleTimeoutMs: 1000, ...options });
 
 describe("remote raw response ownership", () => {
+  test("decodes a non-SSE Harmony response locally in both output modes", async () => {
+    const selected = { ...model, provider: "muse-code" };
+    for (const stream of [false, true]) {
+      const fixture = turnFor(async () => Response.json({ id: "chatcmpl-test", model: "fixture-model", object: "chat.completion",
+        choices: [{ index: 0, message: { role: "assistant", content: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>' }, finish_reason: "stop" }] }), selected);
+      fixture.turn.parsed = { modelId: "public-alias", stream, options: {}, context: { messages: [], tools: [{ name: "lookup", description: "look up", parameters: { type: "object", properties: { city: { type: "string" } } } }] } };
+      const response = await handoff()(fixture.turn);
+      const text = await response.text();
+      expect(response.status).toBe(200);
+      expect(response.headers.has("x-zproxy-decode")).toBe(false);
+      expect(text).toContain('"tool_calls"');
+      expect(text).toContain('"lookup"');
+      expect(text).toContain('"finish_reason":"tool_calls"');
+      if (stream) expect(text).toContain("data: [DONE]");
+    }
+  });
+
   test("remote tracing excludes identifiers and request payloads", async () => {
     const prior = process.env.ZPROXY_OMP_TRACE;
     const write = process.stderr.write;

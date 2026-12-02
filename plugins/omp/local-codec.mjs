@@ -3,6 +3,7 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { parseRequest, encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
+import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 
@@ -678,14 +679,14 @@ export function finishBody(source, finish) {
   });
 }
 
-export async function decodeUpstream({ path, request, recipe: recipeText, metadata, body, status = 200, headers = [], signal, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
+export async function decodeUpstream({ path, request, parsedRequest, recipe: recipeText, metadata, body, status = 200, headers = [], signal, reasoningOrder = false, maxResponseBytes = MAX_RESPONSE_BYTES, maxVisibleBytes = MAX_VISIBLE_BYTES }) {
   let recipe;
   let parsed;
   let mapping;
   try {
     recipe = parseRecipe(recipeText);
-    parsed = parseRequest(normalizeOpenAIRequest(path, request));
-    mapping = buildToolIdMap(request);
+    parsed = parsedRequest ?? parseRequest(normalizeOpenAIRequest(path, request));
+    mapping = request ? buildToolIdMap(request) : new Map();
   } catch (error) {
     await body?.cancel(error).catch(() => {});
     throw error;
@@ -714,6 +715,21 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
       : null;
     const boundedBody = responseBody(body, controller, maxResponseBytes);
     let upstream = trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody;
+    if (parsedRequest && !/text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "") && ["openai-completions", "openai-responses"].includes(recipe.api)) {
+      const value = await new Response(upstream).json();
+      const frames = recipe.api === "openai-responses"
+        ? [{ type: "response.created", response: { id: value.id } },
+          ...(value.output ?? []).flatMap((item, index) => item.type === "message"
+            ? (item.content ?? []).filter(part => part.type === "output_text").map(part => ({ type: "response.output_text.delta", output_index: index, content_index: 0, delta: part.text }))
+            : [{ type: "response.output_item.done", output_index: index, item }]),
+          { type: "response.completed", response: value }]
+        : [{ ...value, object: "chat.completion.chunk", choices: (value.choices ?? []).map(choice => ({
+          index: choice.index, delta: choice.message, finish_reason: choice.finish_reason,
+        })) }, "[DONE]"];
+      upstream = streamBytes(utf8.encode(frames.map(frame => `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join("")));
+      headers = new Headers(headers);
+      headers.set("content-type", "text/event-stream");
+    }
     if (recipe.api === "openai-responses" && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "")) {
       upstream = recoverResponsesCalls(upstream);
     }
@@ -739,7 +755,10 @@ export async function decodeUpstream({ path, request, recipe: recipeText, metada
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
-    const guardedEvents = guardIrEvents(rawEvents, trace);
+    const dialectEvents = recipe.toolDialect === "harmony"
+      ? wrapInbandToolStream(rawEvents, parsed.context.tools ?? [], "harmony", undefined, false)
+      : rawEvents;
+    const guardedEvents = guardIrEvents(dialectEvents, trace);
     const events = reachesOfficialEndpoint(model)
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);
