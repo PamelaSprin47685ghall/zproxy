@@ -120,10 +120,13 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
       try {
         const bytes = await request.arrayBuffer();
         if (bytes.byteLength > 16 * 1024 * 1024) return errorResponse("Forge request exceeds limit.", 413);
-        const body = JSON.parse(utf8.decode(bytes));
+        let body;
+        try { body = JSON.parse(utf8.decode(bytes)); }
+        catch { return errorResponse("Invalid Forge JSON.", 400); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse("Invalid Forge request body.", 400);
         const callback = request.headers.get("x-zproxy-forge-socket");
         const correlation = request.headers.get("x-zproxy-forge-id");
-        if (!callback || !correlation) throw new Error("Missing Forge callback.");
+        if (!callback || !correlation) return errorResponse("Missing Forge callback.", 400);
         trace = createTrace("local-forge");
         let failure;
         const infer = (attempt, { signal }) => new Promise((resolve, reject) => {

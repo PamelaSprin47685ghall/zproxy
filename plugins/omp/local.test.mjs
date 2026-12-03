@@ -322,6 +322,22 @@ describe("the narrow parser contract", () => {
   });
 });
 
+test("Forge route rejects invalid envelopes without exposing input", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "forge-invalid-"));
+  const socket = join(directory, "local.sock");
+  const server = await startLocal(socket);
+  try {
+    for (const body of ["null", "[]", '{"secret":"secret-value"']) {
+      const response = await fetch("http://localhost/forge", { unix: socket, method: "POST", body });
+      expect(response.status).toBe(400);
+      expect(await response.text()).not.toContain("secret-value");
+    }
+    const missing = await fetch("http://localhost/forge", { unix: socket, method: "POST", body: "{}" });
+    expect(missing.status).toBe(400);
+    expect((await missing.json()).error.message).toBe("Missing Forge callback.");
+  } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("Forge route retries through a private socket and preserves upstream errors", async () => {
   const directory = await mkdtemp(join(import.meta.dir, "forge-local-"));
   const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");

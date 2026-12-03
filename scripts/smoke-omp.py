@@ -821,7 +821,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 phase = "exercising Forge retry over the real tunnel"
                 for streaming in (False, True):
                     body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-smoke"}],
-                                       "stream": streaming, "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}).encode()
+                                       "stream": streaming, "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"model_config": {"type": ["string", "null"]}, "nested": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}}]}).encode()
                     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
                         connection.request("POST", "/v1/chat/completions", body, caller_headers)
                         response = connection.getresponse()

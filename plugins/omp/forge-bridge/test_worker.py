@@ -29,6 +29,53 @@ class ForgeLibraryTests(unittest.TestCase):
 
 
 class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_realistic_schemas_and_retry_preserve_tools(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    message = ({'content': 'bare'} if data['attempt'] == 1 else
+                               {'tool_calls': [{'function': {'name': 'lookup', 'arguments': '{}'}}]})
+                    self.clients['id'].pending.set_result({'choices': [{'message': message}]})
+
+        for schema in [None, {'type': 'object', 'properties': {
+                'model_config': {'type': ['string', 'null']},
+                'nested': {'anyOf': [{'type': 'object', 'properties': {'items': {'oneOf': [{'type': 'string'}, {'type': 'null'}]}}}, {'type': 'null'}]}}}]:
+            with self.subTest(schema=schema):
+                tools = [{'type': 'function', 'function': {'name': 'lookup', 'parameters': schema}},
+                         {'type': 'custom', 'name': 'other'}]
+                body = {'model': 'muse-code/muse-ember-1.0', 'messages': [
+                    {'role': 'developer', 'content': [{'type': 'text', 'text': 'rules'}]},
+                    {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'a', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{}'}}]},
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': 'ok'},
+                    {'role': 'user', 'content': 'hello'}], 'tools': tools,
+                    'reasoning_effort': 'high', 'max_completion_tokens': 100, 'stream_options': {'include_usage': True}, 'extra': 1}
+                peer = Peer()
+                await worker.execute(peer, 'id', body, {})
+                self.assertEqual([x['type'] for x in peer.sent], ['infer', 'infer', 'result'])
+                self.assertEqual(peer.sent[0]['body']['messages'], body['messages'])
+                self.assertEqual(peer.sent[1]['body']['tools'][:2], tools)
+                self.assertEqual(peer.sent[1]['body']['messages'][0]['role'], 'system')
+                self.assertEqual(peer.sent[1]['body']['reasoning_effort'], 'high')
+
+    async def test_exception_diagnostic_is_sanitized(self):
+        import contextlib
+        import io
+        class Peer:
+            clients, tasks = {}, {}
+            async def send(self, data):
+                self.sent = data
+        peer = Peer()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            await worker.execute(peer, 'id', {'tools': [None], 'secret': 'secret-value'}, {})
+        self.assertEqual(peer.sent['error'], 'Invalid Forge request.')
+        self.assertIn('TypeError', stderr.getvalue())
+        self.assertNotIn('secret-value', stderr.getvalue())
+
     async def test_retry_nudge_and_ownership(self):
         class Peer:
             def __init__(self):

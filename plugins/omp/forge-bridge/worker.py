@@ -10,12 +10,12 @@ from forge.clients.base import decode_tool_args, format_tool
 from forge.context.manager import ContextManager
 from forge.context.strategies import NoCompact
 from forge.core.inference import run_inference
-from forge.core.workflow import TextResponse, ToolCall
+from forge.core.workflow import TextResponse, ToolCall, ToolSpec
+from pydantic import BaseModel
 from forge.errors import ToolCallError
 from forge.guardrails import ErrorTracker, ResponseValidator
 from forge.proxy.convert import (openai_to_messages, text_response_to_openai, text_to_sse_events,
                                  tool_calls_to_openai, tool_calls_to_sse_events)
-from forge.proxy.handler import _extract_tool_specs
 from forge.tools.respond import respond_spec
 from forge.prompts.nudges import retry_nudge
 
@@ -74,7 +74,8 @@ class Client:
             self.pending_text_reasoning = None
         body.update(messages=messages, stream=False)
         if tools:
-            body["tools"] = raw_openai_tools if raw_openai_tools is not None else [format_tool(t) for t in tools]
+            # Keep caller schemas intact on retries as well as the first attempt.
+            body["tools"] = raw_openai_tools if raw_openai_tools is not None else self.raw_tools
         self.pending = asyncio.get_running_loop().create_future()
         await self.peer.send({"type": "infer", "id": self.identifier, "attempt": self.attempts, "body": body})
         data = await self.pending
@@ -102,7 +103,8 @@ async def execute(peer, identifier, body, options):
         await execute_request(peer, identifier, body, options)
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
+        print(f"zproxy-omp forge request error: {type(exc).__name__} (request setup)", file=sys.stderr, flush=True)
         await peer.send({"type": "error", "id": identifier, "error": "Invalid Forge request."})
     finally:
         peer.clients.pop(identifier, None)
@@ -112,7 +114,18 @@ async def execute(peer, identifier, body, options):
 async def execute_request(peer, identifier, body, options):
     client = Client(peer, identifier, body.get("model"), options.get("reasoningReplay", "full"))
     peer.clients[identifier] = client
-    specs = _extract_tool_specs(body.get("tools"))
+    # Forge validates tool names and argument shape, not individual schema fields.
+    # Avoid rebuilding Pydantic models from caller JSON Schema: doing so loses
+    # schema semantics and rejects legal names and nullable/union types.
+    specs = []
+    for tool in body.get("tools") or []:
+        if not isinstance(tool, dict):
+            raise TypeError("invalid tool")
+        if tool.get("type") == "function":
+            function = tool.get("function")
+            if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+                raise TypeError("invalid function")
+            specs.append(ToolSpec(name=function["name"], description="", parameters=BaseModel))
     synthetic = bool(options.get("injectRespondTool", True) and specs and not any(s.name == "respond" for s in specs))
     client.injected_respond = synthetic
     raw_tools = list(body.get("tools") or [])
@@ -123,6 +136,7 @@ async def execute_request(peer, identifier, body, options):
                             "Do not use ask just to reply or report results.")
         specs.append(spec)
         raw_tools.append(format_tool(spec))
+    client.raw_tools = raw_tools
     validator = Validator([s.name for s in specs])
     model, stream = body.get("model", "forge"), bool(body.get("stream"))
     passthrough = {k: v for k, v in body.items() if k not in ("messages", "tools", "stream", "stream_options")}
@@ -131,11 +145,13 @@ async def execute_request(peer, identifier, body, options):
     exhausted = False
     try:
         if not specs:
-            response = await client.send(body.get("messages", []), passthrough=passthrough)
+            response = await client.send(body.get("messages", []), passthrough={**passthrough, **({"tools": raw_tools} if raw_tools else {})})
             output = emit_text(response.content if isinstance(response, TextResponse) else "", model, stream, None, client.reasoning if replay != "none" else None)
         else:
             try:
-                result = await run_inference(messages=openai_to_messages(body.get("messages", [])), client=client,
+                messages = [{**message, "role": "system"} if message.get("role") == "developer" else message
+                            for message in body.get("messages", [])]
+                result = await run_inference(messages=openai_to_messages(messages), client=client,
                     context_manager=ContextManager(NoCompact(), None), validator=validator,
                     error_tracker=ErrorTracker(max_retries=options.get("maxRetries", 3), max_tool_errors=options.get("maxToolErrors", 2)),
                     tool_specs=specs, passthrough=passthrough, raw_openai_messages=body.get("messages"),
@@ -158,7 +174,8 @@ async def execute_request(peer, identifier, body, options):
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        await peer.send({"type": "error", "id": identifier, "error": f"{type(exc).__name__}: {exc}"})
+        print(f"zproxy-omp forge request error: {type(exc).__name__} (inference)", file=sys.stderr, flush=True)
+        await peer.send({"type": "error", "id": identifier, "error": "Invalid Forge request."})
     finally:
         peer.clients.pop(identifier, None)
         peer.tasks.pop(identifier, None)

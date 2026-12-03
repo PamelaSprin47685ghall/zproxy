@@ -9,6 +9,31 @@ const request = (tools = [tool("lookup")], stream = false) => ({ model: "test", 
 const call = (name, args = "{}", reasoning) => ({ choices: [{ message: { role: "assistant", reasoning_content: reasoning, tool_calls: [{ type: "function", id: "call_1", function: { name, arguments: args } }] } }] });
 const text = content => ({ choices: [{ message: { role: "assistant", content } }] });
 
+test("preserves union schemas and developer messages across retries", async () => {
+  const worker = createForgeWorker();
+  try {
+    const tools = [
+      { type: "function", function: { name: "lookup", parameters: { type: "object", properties: {
+        model_config: { type: ["string", "null"] }, nested: { anyOf: [{ type: "array", items: { oneOf: [{ type: "string" }, { type: "null" }] } }, { type: "null" }] },
+      } } } },
+      { type: "function", function: { name: "other", parameters: null } },
+      { type: "custom", name: "custom" },
+    ];
+    const messages = [{ role: "developer", content: [{ type: "text", text: "rules" }] },
+      { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "old", content: "ok" }, { role: "user", content: "hi" }];
+    const bodies = [];
+    const result = await worker.runForge({ request: { model: "muse-code/muse-spark-1.3-contributor", messages, tools,
+      reasoning_effort: "high", max_completion_tokens: 100, stream_options: { include_usage: true }, extra: true },
+      infer: async body => { bodies.push(body); return bodies.length === 1 ? text("bare") : call("lookup"); } });
+    expect(bodies[0].messages).toEqual(messages);
+    expect(bodies[1].messages[0].role).toBe("system");
+    expect(bodies[1].tools.slice(0, tools.length)).toEqual(tools);
+    expect(bodies[1].reasoning_effort).toBe("high");
+    expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+  } finally { await worker.close(); }
+});
+
 test("corrects invalid calls and replays reasoning without exposing it", async () => {
   const worker = createForgeWorker();
   try {
