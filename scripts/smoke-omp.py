@@ -401,20 +401,6 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 require(secret not in str(self.headers), "A caller credential reached the upstream.")
             body = self.body()
             require(body.get("model") == "model", "The remote model alias was not resolved.")
-            if "xml-smoke" in json.dumps(body.get("messages")):
-                wire = json.dumps(body)
-                require("tools" not in body and "tool_choice" not in body, "Native tools reached XML upstream.")
-                require("lookup" in wire and "<invoke" in wire and "mcp__omp__" not in wire, "XML catalog names changed.")
-                require(not any(token in wire for token in ("<|start|>", "<|channel|>", "<|message|>", "<|call|>", "<|end|>")), "Harmony tokens reached XML upstream.")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                self.chunk(frame({"choices": [{"index": 0, "delta": {"content": '<invoke name="lookup"><parameter name="city">Paris</parameter></invoke>'}}]}))
-                self.chunk(terminal)
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-                return
             require(body.get("stream") is True, "The remote OMP adapter did not request the raw stream.")
             contents = body.get("messages")
             legacy = "legacy-smoke" in json.dumps(contents)
@@ -723,27 +709,8 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     safe_headers(response)
                     value = json.loads(response.read(65537))
                     require(value["choices"][0]["message"]["content"] == "followup-result", "The followup was not decoded locally.")
-            harmony_bytes = 0
-            if not antigravity:
-                phase = "decoding XML tool calls through the native bridge"
-                harmony = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "xml-smoke"}],
-                    "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}, separators=(",", ":")).encode()
-                for streaming in (False, True):
-                    body = json.loads(harmony)
-                    body["stream"] = streaming
-                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
-                        encoded = json.dumps(body).encode()
-                        harmony_bytes += len(encoded)
-                        connection.request("POST", "/v1/chat/completions", encoded, caller_headers)
-                        response = connection.getresponse()
-                        require(response.status == 200, "The XML completion failed.")
-                        safe_headers(response)
-                        result = response.read(65537)
-                        require(b'"tool_calls"' in result and b'"lookup"' in result, "XML tool call was not decoded.")
-                        if streaming:
-                            require(b'data: [DONE]' in result, "XML stream did not finish.")
             require(failures.empty(), "The upstream fixture reported a failure.")
-            total = 1 + legacy_count + bool(followup_bytes) + (0 if antigravity else 2)
+            total = 1 + legacy_count + bool(followup_bytes)
             phase = "checking the public nickname report and raw byte counts"
             while True:
                 status, _, data = web("GET", "/api/reports")
@@ -757,7 +724,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     break
                 time.sleep(remaining(0.02))
             require(row["succeeded"] == total and row["failed"] == 0, "The report did not record all completions.")
-            original_size = len(request_bytes) + legacy_count * len(legacy_bytes) + len(followup_bytes) + harmony_bytes
+            original_size = len(request_bytes) + legacy_count * len(legacy_bytes) + len(followup_bytes)
             if antigravity:
                 require(original_size < row["requestBytes"] < original_size + 4096, "The request count did not include bounded private signature metadata.")
             else:

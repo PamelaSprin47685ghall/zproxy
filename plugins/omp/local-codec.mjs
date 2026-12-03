@@ -3,7 +3,6 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { parseRequest, encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
-import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { createTrace, traceHeaders, traceStream } from "./trace.mjs";
@@ -362,7 +361,6 @@ function createDecodeTrace(meta) {
     if (state.flushed) return;
     state.flushed = true;
     const summary = {
-      toolDialect: state.toolDialect,
       upstreamError: state.upstreamError ?? null,
       droppedCount: state.file?.droppedCount ?? 0,
       durationMs: Date.now() - state.file.startedAt,
@@ -742,7 +740,6 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     trace = process.env.ZPROXY_OMP_TRACE === "1"
       ? createDecodeTrace({
           file: createTrace("local", metadata?.requestId),
-          toolDialect: recipe.toolDialect ?? null,
           requestId: metadata?.requestId ?? null,
           model: `${recipe.provider}/${recipe.id}`,
           api: recipe.api,
@@ -754,26 +751,6 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     trace?.state.file?.write("local_request", { requestId: metadata?.requestId, path, body: request, recipe: recipeText, upstreamStatus: status, headers: traceHeaders(headers) });
     const boundedBody = traceStream(responseBody(body, controller, maxResponseBytes), trace?.state.file, "upstream_raw_chunk");
     let upstream = trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody;
-    if (parsedRequest && !/text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "") && ["openai-completions", "openai-responses"].includes(recipe.api)) {
-      const value = await new Response(upstream).json();
-      const frames = recipe.api === "openai-responses"
-        ? [{ type: "response.created", response: { id: value.id } },
-          ...(value.output ?? []).flatMap((item, index) => item.type === "message"
-            ? [{ type: "response.output_item.added", output_index: index, item: { ...item, content: [] } },
-              ...(item.content ?? []).filter(part => part.type === "output_text").flatMap((part, contentIndex) => [
-                { type: "response.content_part.added", output_index: index, content_index: contentIndex, part: { type: "output_text", text: "", annotations: [] } },
-                { type: "response.output_text.delta", output_index: index, content_index: contentIndex, delta: part.text },
-              ]),
-              { type: "response.output_item.done", output_index: index, item }]
-            : [{ type: "response.output_item.done", output_index: index, item }]),
-          { type: "response.completed", response: value }]
-        : [{ ...value, object: "chat.completion.chunk", choices: (value.choices ?? []).map(choice => ({
-          index: choice.index, delta: choice.message, finish_reason: choice.finish_reason,
-        })) }, "[DONE]"];
-      upstream = streamBytes(utf8.encode(frames.map(frame => `data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`).join("")));
-      headers = new Headers(headers);
-      headers.set("content-type", "text/event-stream");
-    }
     if (recipe.api === "openai-responses" && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "")) {
       upstream = recoverResponsesCalls(upstream, trace?.state.file);
     }
@@ -800,10 +777,7 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
     const providerEvents = trace ? traceIr(rawEvents, trace.state.file, "provider") : rawEvents;
-    const dialectEvents = recipe.toolDialect
-      ? wrapInbandToolStream(providerEvents, parsed.context.tools ?? [], recipe.toolDialect, undefined, false)
-      : providerEvents;
-    const guardedEvents = guardIrEvents(dialectEvents, trace, onUsage);
+    const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
     const wrappedEvents = reachesOfficialEndpoint(model)
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);

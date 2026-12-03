@@ -71,7 +71,7 @@ function normalizeMuseCodeModel(model) {
   // Muse Code models drop tool arguments frequently (~75%) under single-underscore
   // tool names like `_bash`/`_read`, while Muse Code's native `mcp__<server>__<tool>`
   // prefix avoids client attestation 403s and keeps tool arguments intact.
-  if (model?.provider !== "muse-code" || model.compat?.toolNamePrefix !== "_") return model;
+  if (model?.provider !== "muse-code" || (model.compat?.toolNamePrefix && model.compat.toolNamePrefix !== "_")) return model;
   return { ...model, compat: { ...model.compat, toolNamePrefix: "mcp__omp__" } };
 }
 
@@ -335,7 +335,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           if (!routing) result = await sanitizeDirectResponse(result);
         }
         catch (error) { if (trace) { trace.upstreamError ??= { name: error.name, message: error.message, stack: error.stack }; trace.write("upstream_error", { error: trace.upstreamError }); } result = remoteErrorResponse(error, "OMP request failed.", 502); }
-        const release = () => { const summary = { requestId: trace?.requestId, traceFile: trace?.path, toolDialect: trace?.toolDialect ?? null, durationMs: trace ? Date.now() - trace.startedAt : 0, droppedCount: trace?.droppedCount ?? 0, status: result.status, upstreamError: trace?.upstreamError ?? null }; trace?.write("summary", summary); if (trace) process.stderr.write(`zproxy-omp remote-trace ${JSON.stringify(summary)}\n`); trace?.close(); active.delete(controller); request.signal.removeEventListener("abort", onAbort); };
+        const release = () => { const summary = { requestId: trace?.requestId, traceFile: trace?.path, durationMs: trace ? Date.now() - trace.startedAt : 0, droppedCount: trace?.droppedCount ?? 0, status: result.status, upstreamError: trace?.upstreamError ?? null }; trace?.write("summary", summary); if (trace) process.stderr.write(`zproxy-omp remote-trace ${JSON.stringify(summary)}\n`); trace?.close(); active.delete(controller); request.signal.removeEventListener("abort", onAbort); };
         if (url.pathname === "/v1/completions" && result.ok && result.headers.get("x-zproxy-decode") !== "1") {
           try {
             const converted = /text\/event-stream/i.test(result.headers.get("content-type") ?? "")

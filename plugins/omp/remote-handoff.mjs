@@ -1,8 +1,6 @@
 // Retain OMP request shaping and auth. Transfer the successful body before its parser can read it.
 import { randomUUID } from "node:crypto";
-import { encodeInbandToolHistory, renderInbandToolPrompt } from "@oh-my-pi/pi-ai/dialect";
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
-import { decodeUpstream, finishBody } from "./local-codec.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
@@ -318,21 +316,6 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     try { if (!descriptorFor(turn.model, turn.options)) return undefined; }
     catch { return undefined; }
     const trace = traceContext.getStore();
-    const context = turn.parsed.context;
-    const choice = turn.parsed.options?.toolChoice;
-    let ownedTools;
-    let decodeRequest;
-    if (turn.model.provider === "muse-code" && context?.tools?.length && choice !== "none") {
-      ownedTools = context.tools;
-      decodeRequest = { ...turn.parsed, context: { ...context, tools: ownedTools } };
-      const selected = typeof choice === "object" ? ownedTools.filter(tool => tool.name === choice.name) : ownedTools;
-      if (!selected.length) throw new Error("The requested tool is not defined.");
-      const required = choice === "required" || typeof choice === "object" ? "\nYou must call one of the listed tools." : "";
-      context.systemPrompt = [...(context.systemPrompt ?? []), renderInbandToolPrompt(selected, "xml") + required];
-      context.messages = encodeInbandToolHistory(context.messages, "xml", ownedTools);
-      context.tools = undefined;
-      delete turn.options.toolChoice;
-    }
     const { promise: captured, resolve: capture } = Promise.withResolvers();
     const controller = turn.controller;
     const observer = observeTurn(turn.model);
@@ -431,21 +414,6 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
             }
           }
         }
-        if (ownedTools && !response.body) throw new Error("The upstream response has no body.");
-        if (ownedTools) {
-          const wireApi = /\/responses$/.test(url.pathname) ? "openai-responses"
-            : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined;
-          const recipe = descriptorFor(turn.model, { ...turn.options, isOAuth: isOAuth(turn.model, headers) }, wireApi);
-          if (!recipe) throw new Error("The upstream wire has no decoder.");
-          recipe.toolDialect = "xml";
-          delete recipe.compat.toolNamePrefix;
-          if (trace) trace.toolDialect = recipe.toolDialect;
-          trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolDialect: recipe.toolDialect, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
-          transferred = true;
-          clearTimeout(deadline);
-          capture({ response, recipe, fallback: true });
-          return await abortable(controller.signal);
-        }
         return response;
       }
       const hint = wireInfo(response);
@@ -464,12 +432,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       const recipe = hint?.recipe ?? descriptorFor(hint?.id ? { ...turn.model, id: hint.id } : turn.model,
         { ...turn.options, isOAuth: isOAuth(turn.model, headers) }, wireApi);
       if (!recipe) { await admitted.response.body.cancel(); throw new Error("The upstream wire has no local decoder."); }
-      if (ownedTools) {
-        recipe.toolDialect = "xml";
-        delete recipe.compat.toolNamePrefix;
-      }
-      if (trace) trace.toolDialect = recipe.toolDialect ?? null;
-      trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolDialect: recipe.toolDialect ?? null, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
+      trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
       transferred = true;
       clearTimeout(deadline);
       deadline = undefined;
@@ -531,16 +494,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         const message = detail || "The upstream request failed before a response was transferred.";
         return Response.json({ error: { type, message, ...(detail ? { detail } : {}) } }, init);
       }
-      const { response, recipe, upstreamTrace, fallback } = outcome.raw;
-      if (fallback) {
-        const decoded = await decodeUpstream({ path: "/v1/chat/completions", parsedRequest: decodeRequest,
-          recipe: serializeRecipe(recipe), body: response.body, status: response.status,
-          headers: response.headers, signal: controller.signal,
-          onUsage: usage => { priceUsage(turn.model, usage); turn.observeUsage(usage); observer.onUsage?.(usage); } });
-        if (!decoded.body) { await finish(); return decoded; }
-        return new Response(finishBody(decoded.body, () => { void finish(); }),
-          { status: decoded.status, headers: decoded.headers });
-      }
+      const { response, recipe, upstreamTrace } = outcome.raw;
       const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";
       const metadata = {
         decoder: "omp-response", version: 1, modelAlias: publicAlias,
@@ -552,7 +506,6 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           requestId: metadata.requestId,
           model: `${turn.model.provider}/${turn.model.id}`,
           api: recipe.api,
-          toolDialect: recipe.toolDialect ?? null,
           traceFile: trace?.path ?? null,
           toolNamePrefix: recipe.compat?.toolNamePrefix ?? null,
           stream: turn.parsed.stream,

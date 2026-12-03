@@ -39,10 +39,7 @@ module OmpMetadata =
         use document = JsonDocument.Parse(recipe, JsonDocumentOptions(MaxDepth = 4))
         let value = document.RootElement
         let keys = [ "api"; "provider"; "id"; "reasoning"; "input"; "contextWindow"; "maxTokens"; "compat" ]
-        fields keys ("toolDialect" :: keys) value
-        match value.TryGetProperty("toolDialect") with
-        | true, dialect when not (List.contains (text 16 dialect) [ "harmony"; "xml" ]) -> fail ()
-        | _ -> ()
+        fields keys keys value
         let api = text 64 (value.GetProperty("api"))
         if not (List.contains api [ "openai-completions"; "openai-responses"; "anthropic-messages";
                                    "google-generative-ai"; "google-gemini-cli"; "antigravity2api" ]) then fail ()

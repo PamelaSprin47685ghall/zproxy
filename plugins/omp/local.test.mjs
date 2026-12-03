@@ -59,50 +59,6 @@ describe("the credential-free local OMP adapter", () => {
     });
   }
 
-  test("decodes Harmony tool calls in streaming and JSON responses", async () => {
-    const request = { ...chatRequest, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { city: { type: "string" } } } } }] };
-    const wire = sse([
-      { choices: [{ index: 0, delta: { content: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>' } }] },
-      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, "[DONE]",
-    ]);
-    const harmony = serializeRecipe({ ...JSON.parse(recipe("openai-completions")), toolDialect: "harmony" });
-    const response = await raw("openai-completions", wire, request, { recipe: harmony });
-    const body = await response.json();
-    expect(body.choices[0].finish_reason).toBe("tool_calls");
-    expect(body.choices[0].message.tool_calls[0].function).toEqual({ name: "lookup", arguments: '{"city":"Paris"}' });
-    const streamed = await raw("openai-completions", wire, { ...request, stream: true }, { recipe: harmony });
-    const text = await streamed.text();
-    expect(text).toContain('"finish_reason":"tool_calls"');
-    expect(text).toContain('"name":"lookup"');
-    expect(text).toContain("data: [DONE]");
-  });
-
-  test("decodes XML thinking, calls and final text in both output modes", async () => {
-    const request = { ...chatRequest, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { city: { type: "string" } } } } }] };
-    const wire = sse([{ choices: [{ index: 0, delta: { content: '<thinking>private thought</thinking><invoke name="lookup"><parameter name="city">Paris</parameter></invoke>visible answer' } }] },
-      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, "[DONE]"]);
-    const xml = serializeRecipe({ ...JSON.parse(recipe("openai-completions")), toolDialect: "xml" });
-    const body = await (await raw("openai-completions", wire, request, { recipe: xml })).json();
-    expect(body.choices[0].message.reasoning_content).toBe("private thought");
-    expect(body.choices[0].message.content).toBe("visible answer");
-    expect(body.choices[0].message.tool_calls[0].function).toEqual({ name: "lookup", arguments: '{"city":"Paris"}' });
-    const text = await (await raw("openai-completions", wire, { ...request, stream: true }, { recipe: xml })).text();
-    expect(text).toContain("private thought");
-    expect(text).toContain("visible answer");
-    expect(text).toContain('"name":"lookup"');
-    expect(text).toContain('"finish_reason":"tool_calls"');
-  });
-
-  test("separates Harmony analysis from final text", async () => {
-    const request = { ...chatRequest, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
-    const wire = sse([{ choices: [{ index: 0, delta: { content: '<|start|>assistant<|channel|>analysis<|message|>private thought<|end|><|start|>assistant<|channel|>final<|message|>visible answer<|return|>' } }] },
-      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, "[DONE]"]);
-    const harmony = serializeRecipe({ ...JSON.parse(recipe("openai-completions")), toolDialect: "harmony" });
-    const body = await (await raw("openai-completions", wire, request, { recipe: harmony })).json();
-    expect(body.choices[0].message.reasoning_content).toBe("private thought");
-    expect(body.choices[0].message.content).toBe("visible answer");
-  });
-
   test("preserves late reasoning, tool arguments, restored IDs, usage, and terminal SSE", async () => {
     const originalId = "call_with_a_long_shared_prefix_".repeat(4);
     const request = { ...chatRequest, stream: true, stream_options: { include_usage: true }, tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }], messages: [
@@ -326,13 +282,8 @@ describe("the narrow parser contract", () => {
     expect(() => parseRecipe(recipe("openai-completions").replace('"compat":{}', '"compat":{"escapeBuiltinToolNames":true,"escapeBuiltinToolNames":false}'))).toThrow("Duplicate");
   });
 
-  test("accepts only the bounded XML and Harmony tool dialects", () => {
-    const base = JSON.parse(recipe("openai-completions"));
-    for (const dialect of ["xml", "harmony"]) expect(parseRecipe(serializeRecipe({ ...base, toolDialect: dialect })).toolDialect).toBe(dialect);
-    for (const toolDialect of [null, "other", true]) {
-      expect(() => parseRecipe(JSON.stringify({ ...base, toolDialect }))).toThrow();
-    }
-    expect(() => parseRecipe(serializeRecipe({ ...base, toolDialect: "harmony" }) + " ".repeat(8193))).toThrow();
+  test("rejects oversized recipes", () => {
+    expect(() => parseRecipe(recipe("openai-completions") + " ".repeat(8193))).toThrow();
   });
 
   test("admits only the AG provider and a known public codec family", () => {

@@ -28,13 +28,8 @@ module OmpMetadataTests =
             Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata unsafeRecipe) |> ignore) |> ignore
 
     [<Fact>]
-    let ``Only XML and Harmony tool dialects are permitted and recipe bounds remain enforced`` () =
-        let add value = recipe.Substring(0, recipe.Length - 1) + ",\"toolDialect\":" + value + "}"
-        for dialect in [ "xml"; "harmony" ] do
-            let valid = add ("\"" + dialect + "\"")
-            Assert.Equal(valid, (OmpMetadata.read (metadata valid)).Recipe)
-        for value in [ add "\"other\""; add "null"; add "true"; add "\"xml\"" + String(' ', 8193) ] do
-            Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata value) |> ignore) |> ignore
+    let ``Recipe size remains bounded`` () =
+        Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata (recipe + String(' ', 8193))) |> ignore) |> ignore
 
     [<Fact>]
     let ``Antigravity codec metadata carries only a known model family`` () =
