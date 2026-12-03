@@ -320,16 +320,16 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     const trace = traceContext.getStore();
     const context = turn.parsed.context;
     const choice = turn.parsed.options?.toolChoice;
-    let harmonyTools;
+    let ownedTools;
     let decodeRequest;
     if (turn.model.provider === "muse-code" && context?.tools?.length && choice !== "none") {
-      harmonyTools = context.tools;
-      decodeRequest = { ...turn.parsed, context: { ...context, tools: harmonyTools } };
-      const selected = typeof choice === "object" ? harmonyTools.filter(tool => tool.name === choice.name) : harmonyTools;
+      ownedTools = context.tools;
+      decodeRequest = { ...turn.parsed, context: { ...context, tools: ownedTools } };
+      const selected = typeof choice === "object" ? ownedTools.filter(tool => tool.name === choice.name) : ownedTools;
       if (!selected.length) throw new Error("The requested tool is not defined.");
       const required = choice === "required" || typeof choice === "object" ? "\nYou must call one of the listed tools." : "";
-      context.systemPrompt = [...(context.systemPrompt ?? []), renderInbandToolPrompt(selected, "harmony") + required];
-      context.messages = encodeInbandToolHistory(context.messages, "harmony", harmonyTools);
+      context.systemPrompt = [...(context.systemPrompt ?? []), renderInbandToolPrompt(selected, "xml") + required];
+      context.messages = encodeInbandToolHistory(context.messages, "xml", ownedTools);
       context.tools = undefined;
       delete turn.options.toolChoice;
     }
@@ -431,14 +431,16 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
             }
           }
         }
-        if (harmonyTools && !response.body) throw new Error("The upstream response has no body.");
-        if (harmonyTools) {
+        if (ownedTools && !response.body) throw new Error("The upstream response has no body.");
+        if (ownedTools) {
           const wireApi = /\/responses$/.test(url.pathname) ? "openai-responses"
             : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined;
           const recipe = descriptorFor(turn.model, { ...turn.options, isOAuth: isOAuth(turn.model, headers) }, wireApi);
           if (!recipe) throw new Error("The upstream wire has no decoder.");
-          recipe.toolDialect = "harmony";
+          recipe.toolDialect = "xml";
           delete recipe.compat.toolNamePrefix;
+          if (trace) trace.toolDialect = recipe.toolDialect;
+          trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolDialect: recipe.toolDialect, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
           transferred = true;
           clearTimeout(deadline);
           capture({ response, recipe, fallback: true });
@@ -462,8 +464,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       const recipe = hint?.recipe ?? descriptorFor(hint?.id ? { ...turn.model, id: hint.id } : turn.model,
         { ...turn.options, isOAuth: isOAuth(turn.model, headers) }, wireApi);
       if (!recipe) { await admitted.response.body.cancel(); throw new Error("The upstream wire has no local decoder."); }
-      if (harmonyTools) {
-        recipe.toolDialect = "harmony";
+      if (ownedTools) {
+        recipe.toolDialect = "xml";
         delete recipe.compat.toolNamePrefix;
       }
       if (trace) trace.toolDialect = recipe.toolDialect ?? null;
@@ -542,7 +544,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";
       const metadata = {
         decoder: "omp-response", version: 1, modelAlias: publicAlias,
-        requestId: randomUUID().replaceAll("-", ""), attempt: Math.min(attempts, 65535),
+        requestId: trace?.requestId ?? randomUUID().replaceAll("-", ""), attempt: Math.min(attempts, 65535),
         isStreaming: turn.parsed.stream, recipe: serializeRecipe(recipe),
       };
       if (upstreamTrace) {

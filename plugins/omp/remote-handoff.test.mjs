@@ -48,12 +48,12 @@ function unpack(bytes) {
 const handoff = options => createRawHandoff({ descriptorFor, serializeRecipe, headerTimeoutMs: 1000, idleTimeoutMs: 1000, ...options });
 
 describe("remote raw response ownership", () => {
-  test("decodes a non-SSE Harmony response locally in both output modes", async () => {
+  test("decodes a non-SSE XML response locally in both output modes", async () => {
     const selected = { ...model, provider: "muse-code" };
     for (const stream of [false, true]) {
       const fixture = turnFor(async () => Response.json({ id: "chatcmpl-test", model: "fixture-model", object: "chat.completion",
         usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
-        choices: [{ index: 0, message: { role: "assistant", content: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>' }, finish_reason: "stop" }] }), selected);
+        choices: [{ index: 0, message: { role: "assistant", content: '<invoke name="lookup"><parameter name="city">Paris</parameter></invoke>' }, finish_reason: "stop" }] }), selected);
       fixture.turn.parsed = { modelId: "public-alias", stream, options: {}, context: { messages: [], tools: [{ name: "lookup", description: "look up", parameters: { type: "object", properties: { city: { type: "string" } } } }] } };
       const response = await handoff()(fixture.turn);
       const text = await response.text();
@@ -67,11 +67,11 @@ describe("remote raw response ownership", () => {
     }
   });
 
-  test("decodes a non-SSE Responses Harmony fallback", async () => {
+  test("decodes a non-SSE Responses XML fallback", async () => {
     const selected = { ...model, provider: "muse-code", api: "openai-responses" };
     for (const stream of [false, true]) {
       const fixture = turnFor(async () => Response.json({ id: "resp_test", object: "response", status: "completed", model: "fixture-model",
-        output: [{ id: "msg_test", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>', annotations: [] }] }] }), selected, 1, "/v1/responses");
+        output: [{ id: "msg_test", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: '<invoke name="lookup"><parameter name="city">Paris</parameter></invoke>', annotations: [] }] }] }), selected, 1, "/v1/responses");
       fixture.turn.parsed = { modelId: "public-alias", stream, options: {}, context: { messages: [], tools: [{ name: "lookup", description: "look up", parameters: { type: "object", properties: { city: { type: "string" } } } }] } };
       const response = await handoff()(fixture.turn);
       const text = await response.text();
@@ -81,11 +81,11 @@ describe("remote raw response ownership", () => {
     }
   });
 
-  test("trace retains the full shaped Harmony input and streamed fallback", async () => {
+  test("trace retains the full shaped XML input and streamed fallback", async () => {
     const prior = process.env.ZPROXY_OMP_TRACE;
     process.env.ZPROXY_OMP_TRACE = "1";
     const trace = createTrace("remote");
-    const input = [{ role: "system", content: "unredacted Harmony instructions" }, { type: "function_call_output", call_id: "call_1", output: "tool history" }];
+    const input = [{ role: "system", content: "unredacted XML instructions" }, { type: "function_call_output", call_id: "call_1", output: "tool history" }];
     try {
       const selected = { ...model, provider: "muse-code", api: "openai-responses" };
       const fixture = turnFor(async () => Response.json({ id: "resp_trace", object: "response", status: "completed", model: "fixture-model", output: [{ id: "msg", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "fallback reply", annotations: [] }] }] }), selected, 1, "/v1/responses");

@@ -800,8 +800,8 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
     const providerEvents = trace ? traceIr(rawEvents, trace.state.file, "provider") : rawEvents;
-    const dialectEvents = recipe.toolDialect === "harmony"
-      ? wrapInbandToolStream(providerEvents, parsed.context.tools ?? [], "harmony", undefined, false)
+    const dialectEvents = recipe.toolDialect
+      ? wrapInbandToolStream(providerEvents, parsed.context.tools ?? [], recipe.toolDialect, undefined, false)
       : providerEvents;
     const guardedEvents = guardIrEvents(dialectEvents, trace, onUsage);
     const wrappedEvents = reachesOfficialEndpoint(model)

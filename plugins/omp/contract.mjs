@@ -69,7 +69,7 @@ export function parseRecipe(text) {
   const value = record(uniqueJson(text), "OMP recipe");
   for (const key of Object.keys(value)) if (!RECIPE_KEYS.has(key)) throw new Error("Unknown OMP recipe field.");
   if (!CODEC_APIS.includes(value.api)) throw new Error("Unsupported local OMP codec.");
-  if (value.toolDialect !== undefined && value.toolDialect !== "harmony") throw new Error("Invalid tool dialect.");
+  if (value.toolDialect !== undefined && value.toolDialect !== "harmony" && value.toolDialect !== "xml") throw new Error("Invalid tool dialect.");
   plainName(value.provider, 128, "provider");
   plainName(value.id, 256, "model id");
   if (typeof value.reasoning !== "boolean") throw new Error("Invalid reasoning flag.");

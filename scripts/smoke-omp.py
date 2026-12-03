@@ -401,14 +401,16 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 require(secret not in str(self.headers), "A caller credential reached the upstream.")
             body = self.body()
             require(body.get("model") == "model", "The remote model alias was not resolved.")
-            if "harmony-smoke" in json.dumps(body.get("messages")):
-                require("tools" not in body and "tool_choice" not in body, "Native tools reached Harmony upstream.")
-                require("lookup" in json.dumps(body) and "mcp__omp__" not in json.dumps(body), "Harmony catalog names changed.")
+            if "xml-smoke" in json.dumps(body.get("messages")):
+                wire = json.dumps(body)
+                require("tools" not in body and "tool_choice" not in body, "Native tools reached XML upstream.")
+                require("lookup" in wire and "<invoke" in wire and "mcp__omp__" not in wire, "XML catalog names changed.")
+                require(not any(token in wire for token in ("<|start|>", "<|channel|>", "<|message|>", "<|call|>", "<|end|>")), "Harmony tokens reached XML upstream.")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                self.chunk(frame({"choices": [{"index": 0, "delta": {"content": '<|start|>assistant to=lookup<|channel|>commentary<|message|>{"city":"Paris"}<|call|>'}}]}))
+                self.chunk(frame({"choices": [{"index": 0, "delta": {"content": '<invoke name="lookup"><parameter name="city">Paris</parameter></invoke>'}}]}))
                 self.chunk(terminal)
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -723,8 +725,8 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     require(value["choices"][0]["message"]["content"] == "followup-result", "The followup was not decoded locally.")
             harmony_bytes = 0
             if not antigravity:
-                phase = "decoding Harmony tool calls through the native bridge"
-                harmony = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "harmony-smoke"}],
+                phase = "decoding XML tool calls through the native bridge"
+                harmony = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "xml-smoke"}],
                     "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}, separators=(",", ":")).encode()
                 for streaming in (False, True):
                     body = json.loads(harmony)
@@ -734,12 +736,12 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                         harmony_bytes += len(encoded)
                         connection.request("POST", "/v1/chat/completions", encoded, caller_headers)
                         response = connection.getresponse()
-                        require(response.status == 200, "The Harmony completion failed.")
+                        require(response.status == 200, "The XML completion failed.")
                         safe_headers(response)
                         result = response.read(65537)
-                        require(b'"tool_calls"' in result and b'"lookup"' in result, "Harmony tool call was not decoded.")
+                        require(b'"tool_calls"' in result and b'"lookup"' in result, "XML tool call was not decoded.")
                         if streaming:
-                            require(b'data: [DONE]' in result, "Harmony stream did not finish.")
+                            require(b'data: [DONE]' in result, "XML stream did not finish.")
             require(failures.empty(), "The upstream fixture reported a failure.")
             total = 1 + legacy_count + bool(followup_bytes) + (0 if antigravity else 2)
             phase = "checking the public nickname report and raw byte counts"

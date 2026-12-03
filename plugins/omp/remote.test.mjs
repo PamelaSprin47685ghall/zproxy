@@ -120,12 +120,15 @@ describe("official remote OMP gateway", () => {
       const bytes = new Uint8Array(await response.arrayBuffer());
       expect(response.status).toBe(200);
       const size = new DataView(bytes.buffer).getUint32(0);
-      expect(JSON.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4))).recipe).toolDialect).toBe("harmony");
+      expect(JSON.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4))).recipe).toolDialect).toBe("xml");
       expect(seen.body.tools).toBeUndefined();
       expect(seen.body.tool_choice).toBeUndefined();
       const wire = JSON.stringify(seen.body);
       expect(wire).toContain("lookup");
       expect(wire).toContain("tool result");
+      expect(wire).toContain('<invoke name=');
+      expect(wire).toContain('<tool_response>');
+      expect(wire).not.toMatch(/<\|(?:start|channel|message|call|end)\|>/);
       expect(wire).not.toContain("mcp__omp__");
     }
     for (const body of [ { model: "muse-code/demo", messages, tools, tool_choice: "none" },
@@ -149,13 +152,13 @@ describe("official remote OMP gateway", () => {
     expect(JSON.stringify(seen.body)).toContain("image result");
   });
 
-  test("round trips a minted Harmony call into history with its tool name", async () => {
+  test("round trips a minted XML call into history with its tool name", async () => {
     const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }];
     const request = { model: "muse-code/demo", messages: [{ role: "user", content: "hello" }], tools };
-    const wire = 'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: '<|start|>assistant<|channel|>analysis<|message|>think<|end|><|start|>assistant to=lookup<|channel|>commentary<|message|>{}<|call|>' } }] }) + '\n\n'
+    const wire = 'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: '<thinking>think</thinking><invoke name="lookup"></invoke>' } }] }) + '\n\n'
       + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
     const recipe = JSON.stringify({ api: "openai-completions", provider: "muse-code", id: "demo", reasoning: false,
-      input: ["text"], contextWindow: 8192, maxTokens: 1024, compat: {}, toolDialect: "harmony" });
+      input: ["text"], contextWindow: 8192, maxTokens: 1024, compat: {}, toolDialect: "xml" });
     const decoded = await decodeUpstream({ path: "/v1/chat/completions", request, recipe, body: new Response(wire).body,
       headers: [["content-type", "text/event-stream"]] });
     const message = (await decoded.json()).choices[0].message;
@@ -166,7 +169,9 @@ describe("official remote OMP gateway", () => {
     const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(followup) }));
     await response.arrayBuffer();
     const wireRequest = JSON.stringify(seen.body);
-    expect(wireRequest).toContain("lookup to=assistant");
+    expect(wireRequest).toContain('<invoke name=');
+    expect(wireRequest).toContain('<tool_response>');
+    expect(wireRequest).not.toMatch(/<\|(?:start|channel|message|call|end)\|>/);
     expect(wireRequest).toContain("roundtrip result");
     expect(wireRequest).not.toContain("mcp__omp__");
   });
