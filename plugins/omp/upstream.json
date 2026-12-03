@@ -23,6 +23,10 @@
     "asset": "bun-linux-x64-baseline.zip",
     "minimumVersion": "1.4.4"
   },
+  "forge": {
+    "repository": "https://github.com/antoinezambelli/forge",
+    "commit": "8d5c8d936b70d3d01e6ec3ab8c9197dd68f258c7"
+  },
   "ag2api": {
     "repository": "https://github.com/Mag1cFall/Antigravity2API.git"
   },

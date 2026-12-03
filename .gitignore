@@ -10,3 +10,4 @@ data/
 .DS_Store
 __pycache__/
 .herd/
+/plugins/omp/forge/

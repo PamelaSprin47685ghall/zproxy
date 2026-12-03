@@ -1,0 +1,110 @@
+import { test, expect } from "bun:test";
+import { createForgeWorker } from "./forge-worker.mjs";
+import { readdir, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const tool = name => ({ type: "function", function: { name, parameters: { type: "object", properties: {} } } });
+const request = (tools = [tool("lookup")], stream = false) => ({ model: "test", messages: [{ role: "user", content: "hi" }], tools, stream });
+const call = (name, args = "{}", reasoning) => ({ choices: [{ message: { role: "assistant", reasoning_content: reasoning, tool_calls: [{ type: "function", id: "call_1", function: { name, arguments: args } }] } }] });
+const text = content => ({ choices: [{ message: { role: "assistant", content } }] });
+
+test("corrects invalid calls and replays reasoning without exposing it", async () => {
+  const worker = createForgeWorker();
+  try {
+    const bodies = [];
+    const result = await worker.runForge({ request: request(), infer: async body => {
+      bodies.push(body);
+      return bodies.length === 1 ? call("missing", "{}", "secret thought") : call("lookup", "{}", "final thought");
+    } });
+    expect(result.meta.validationErrors).toEqual(["unknown_tool"]);
+    expect(bodies[1].messages.some(m => m.role === "tool")).toBe(true);
+    expect(JSON.stringify(bodies[1].messages)).toContain("secret thought");
+    expect(result.response.choices[0].message.reasoning_content).toBe("final thought");
+    expect(result.response.choices[0].message.content).toBeNull();
+  } finally { await worker.close(); }
+});
+
+test("respond injection, collision, stream reasoning and text nudge", async () => {
+  const worker = createForgeWorker();
+  try {
+    let n = 0;
+    const result = await worker.runForge({ request: request(), infer: async () => ++n === 1 ? text("bare") : call("respond", '{"message":"hello"}', "thinking") });
+    expect(result.response.choices[0].message.content).toBe("hello");
+    expect(result.response.choices[0].message.reasoning_content).toBe("thinking");
+    expect(result.meta.respondStripped).toBe(true);
+    const own = await worker.runForge({ request: request([tool("respond")], true), infer: async () => call("respond", "{}", "private") });
+    expect(own.meta.respondStripped).toBe(false);
+    expect(own.response[0].choices[0].delta.reasoning_content).toBe("private");
+    expect(own.response[1].choices[0].delta.tool_calls[0].function.name).toBe("respond");
+  } finally { await worker.close(); }
+});
+
+test("concurrent requests and cancellation remain isolated", async () => {
+  const worker = createForgeWorker();
+  try {
+    const controller = new AbortController();
+    let started;
+    const entered = new Promise(resolve => { started = resolve; });
+    const cancelled = worker.runForge({ request: request(), signal: controller.signal, infer: async () => { started(); return await new Promise(() => {}); } });
+    await entered;
+    const result = await worker.runForge({ request: request(), infer: async () => call("lookup") });
+    controller.abort();
+    await expect(cancelled).rejects.toBeDefined();
+    expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+  } finally { await worker.close(); }
+});
+
+test("rescues encoded tool calls from text", async () => {
+  const worker = createForgeWorker();
+  try {
+    for (const payload of ['```json\n{"name":"lookup","arguments":{}}\n```', '[TOOL_CALLS] [{"name":"lookup","arguments":{}}]', '<tool_call>{"name":"lookup","arguments":{}}</tool_call>']) {
+      const result = await worker.runForge({ request: request(), infer: async () => text(payload) });
+      expect(result.meta.rescued).toBe(true);
+      expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    }
+  } finally { await worker.close(); }
+});
+
+test("unknown calls exhaust three retries and return fallback", async () => {
+  const worker = createForgeWorker();
+  try {
+    const result = await worker.runForge({ request: request(), infer: async () => call("missing") });
+    expect(result.meta.exhausted).toBe(true);
+    expect(result.meta.attempts).toBe(4);
+    expect(result.meta.validationErrors).toEqual(["unknown_tool", "unknown_tool", "unknown_tool", "unknown_tool"]);
+  } finally { await worker.close(); }
+});
+
+test("socket directory is private and removed on close", async () => {
+  const before = new Set(await readdir(tmpdir()));
+  const worker = createForgeWorker();
+  let folder;
+  try {
+    await worker.runForge({ request: request(), infer: async () => call("lookup") });
+    const created = (await readdir(tmpdir())).filter(name => name.startsWith("zpf-") && !before.has(name));
+    expect(created.length).toBe(1);
+    folder = join(tmpdir(), created[0]);
+    expect((await stat(folder)).mode & 0o777).toBe(0o700);
+    expect((await stat(join(folder, "forge.sock"))).mode & 0o777).toBe(0o600);
+  } finally { await worker.close(); }
+  await expect(stat(folder)).rejects.toBeDefined();
+});
+
+test("rejects oversized IPC requests without breaking the worker", async () => {
+  const worker = createForgeWorker();
+  try {
+    await expect(worker.runForge({ request: { ...request(), padding: "x".repeat(16 * 1024 * 1024) }, infer: async () => call("lookup") })).rejects.toThrow("exceeds limit");
+    const result = await worker.runForge({ request: request(), infer: async () => call("lookup") });
+    expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+  } finally { await worker.close(); }
+});
+
+test("malformed arguments exhaust the tool error budget", async () => {
+  const worker = createForgeWorker();
+  try {
+    const result = await worker.runForge({ request: request(), infer: async () => call("lookup", "{") });
+    expect(result.meta.exhausted).toBe(true);
+    expect(result.meta.validationErrors).toEqual(["tool_arg_validation", "tool_arg_validation", "tool_arg_validation"]);
+  } finally { await worker.close(); }
+});
