@@ -7,6 +7,9 @@ import { parseRecipe } from "./contract.mjs";
 import { createAgWorker } from "./ag-worker.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
+import { createForgeWorker } from "./forge-worker.mjs";
+import { request as unixRequest } from "node:http";
+import { createTrace } from "./trace.mjs";
 
 const MAX_ENVELOPE = 65536;
 const MAX_REQUEST = 64 * 1024 * 1024;
@@ -96,11 +99,12 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
   let active = 0;
   let stopping = false;
   const ag = agWorker ?? createAgWorker({ onExit: () => { void stop(true); } });
+  const forge = createForgeWorker();
   const stop = async failed => {
     if (stopping) return;
     stopping = true;
     server.stop(true);
-    await ag.close();
+    await Promise.all([ag.close(), forge.close()]);
     onShutdown?.(failed === true);
   };
   const handle = async request => {
@@ -109,6 +113,51 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
     if (request.method === "POST" && path === "/shutdown") {
       setTimeout(() => { void stop(false); }, 10).unref();
       return jsonResponse({ ok: true });
+    }
+    if (request.method === "POST" && path === "/forge") {
+      if (stopping) return errorResponse("The local codec is stopping.", 503);
+      let trace;
+      try {
+        const bytes = await request.arrayBuffer();
+        if (bytes.byteLength > 16 * 1024 * 1024) return errorResponse("Forge request exceeds limit.", 413);
+        const body = JSON.parse(utf8.decode(bytes));
+        const callback = request.headers.get("x-zproxy-forge-socket");
+        const correlation = request.headers.get("x-zproxy-forge-id");
+        if (!callback || !correlation) throw new Error("Missing Forge callback.");
+        trace = createTrace("local-forge");
+        let failure;
+        const infer = (attempt, { signal }) => new Promise((resolve, reject) => {
+          const outbound = unixRequest({ socketPath: callback, path: "/" + correlation, method: "POST", headers: { "content-type": "application/json" }, signal }, response => {
+            const chunks = []; let length = 0;
+            response.on("data", chunk => { length += chunk.length; if (length > 16 * 1024 * 1024) outbound.destroy(new Error("Forge response exceeds limit.")); else chunks.push(chunk); });
+            response.on("error", reject);
+            response.on("end", () => {
+              const data = Buffer.concat(chunks);
+              if (response.statusCode < 200 || response.statusCode >= 300) {
+                failure = { status: response.statusCode, body: data, contentType: response.headers["content-type"] || "application/json" };
+                reject(new Error("Upstream request failed."));
+              } else {
+                try { resolve(JSON.parse(data.toString("utf8"))); } catch (error) { reject(error); }
+              }
+            });
+          });
+          outbound.on("error", reject);
+          outbound.end(JSON.stringify(attempt));
+        });
+        let result;
+        try {
+          result = await forge.runForge({ request: body, infer, signal: request.signal,
+            options: { maxRetries: 3, maxToolErrors: 2, reasoningReplay: "full", injectRespondTool: true, reasoningOutput: "reasoning_content" } });
+        } catch (error) {
+          if (failure) return new Response(failure.body, { status: failure.status, headers: { "content-type": failure.contentType } });
+          throw error;
+        }
+        trace?.write("summary", { ...result.meta, traceFile: trace.path });
+        if (body.stream) return new Response(result.response.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+        return jsonResponse(result.response);
+      } catch (error) {
+        return errorResponse(error instanceof Error ? error.message : "Forge failed.", 502);
+      } finally { trace?.close(); }
     }
     if (request.method === "POST" && path === "/request") {
       if (stopping) return errorResponse("The local codec is stopping.", 503);

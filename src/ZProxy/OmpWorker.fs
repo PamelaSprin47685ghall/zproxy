@@ -89,6 +89,7 @@ module OmpWorker =
         }
 
         member _.Folder = folder
+        member _.ForgePrepared = role = "local" && File.Exists(Path.Combine(options.Directory, "forge", "venv", "bin", "python"))
         member _.PrepareRequests = Volatile.Read(&prepareRequests) <> 0
         member _.EnableRequestPreparation() = Interlocked.Exchange(&prepareRequests, 1) |> ignore
         member _.Completion: Task = child.WaitForExitAsync()

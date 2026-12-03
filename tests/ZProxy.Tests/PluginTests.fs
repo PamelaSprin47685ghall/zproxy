@@ -25,6 +25,17 @@ module PluginTests =
         let response = new HttpResponseMessage(HttpStatusCode.OK, Content = content)
         ({ Response = response; Metadata = metadata }: Contracts.RemoteReply), content
 
+    [<Theory>]
+    [<InlineData("{\"model\":\"MuSe-CoDe/model\",\"tools\":[{}]}", true)>]
+    [<InlineData("{\"model\":\"muse-code/\",\"tools\":[{}]}", false)>]
+    [<InlineData("{\"model\":\"fixture/model\",\"tools\":[{}]}", false)>]
+    [<InlineData("{\"model\":\"muse-code/model\",\"tools\":[]}", false)>]
+    [<InlineData("{\"model\":\"muse-code/model\",\"tools\":[{}],\"tool_choice\":\"none\"}", false)>]
+    [<InlineData("[]", false)>]
+    let ``Forge eligibility requires a muse model and enabled tools`` json expected =
+        use document = JsonDocument.Parse(json: string)
+        Assert.Equal(expected, Omp.forgeEligible document.RootElement)
+
     [<Fact>]
     let ``OpenAI responses stream without a semantic decoder`` () = task {
         use request = new HttpRequestMessage(HttpMethod.Post, Contracts.logicalUri "/v1/completions")

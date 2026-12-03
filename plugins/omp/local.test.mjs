@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createConnection } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { descriptorFor, normalizeOpenAIRequest, parseRecipe, serializeRecipe, shortToolId, supportsRawApi } from "./contract.mjs";
 import { decodeUpstream } from "./local-codec.mjs";
 import { readDecodeRequest, startLocal } from "./local.mjs";
@@ -319,6 +320,63 @@ describe("the narrow parser contract", () => {
     new DataView(size.buffer).setUint32(0, 65537);
     await expect(readDecodeRequest(new Request("http://localhost/decode", { method: "POST", body: size }))).rejects.toThrow("envelope size");
   });
+});
+
+test("Forge route retries through a private socket and preserves upstream errors", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "forge-local-"));
+  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
+  let attempts = 0, fail = false;
+  const upstream = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      expect(req.url).toBe("/fixture");
+      JSON.parse(Buffer.concat(chunks).toString());
+      if (fail) { res.writeHead(502, { "content-type": "application/json" }); res.end('{"error":{"message":"fixture failure"}}'); return; }
+      attempts++;
+      const message = attempts === 1 ? { role: "assistant", content: "bare narration" }
+        : { role: "assistant", reasoning_content: "final thought", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message }] }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(callback, resolve));
+  const server = await startLocal(socket);
+  try {
+    const body = { model: "muse-code/model", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
+    const send = () => fetch("http://localhost/forge", { unix: socket, method: "POST", headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
+    const result = await send();
+    expect(result.status).toBe(200);
+    expect((await result.json()).choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    expect(attempts).toBe(2);
+    fail = true;
+    const rejected = await send();
+    expect(rejected.status).toBe(502);
+    expect((await rejected.json()).error.message).toBe("fixture failure");
+  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Forge route abort cancels the private inference request", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "forge-cancel-"));
+  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
+  const entered = Promise.withResolvers(), disconnected = Promise.withResolvers();
+  const upstream = createHttpServer((req, res) => {
+    req.resume();
+    req.on("end", () => entered.resolve());
+    res.on("close", () => disconnected.resolve());
+  });
+  await new Promise(resolve => upstream.listen(callback, resolve));
+  const server = await startLocal(socket);
+  try {
+    const controller = new AbortController();
+    const pending = fetch("http://localhost/forge", { unix: socket, method: "POST", signal: controller.signal,
+      headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" },
+      body: JSON.stringify({ model: "muse-code/model", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] }) });
+    await entered.promise;
+    controller.abort();
+    await expect(pending).rejects.toBeDefined();
+    await Promise.race([disconnected.promise, Bun.sleep(2000).then(() => { throw new Error("Attempt not cancelled"); })]);
+  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("private HTTP IPC sends response bytes before request EOF", async () => {

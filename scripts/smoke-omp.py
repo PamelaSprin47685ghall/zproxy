@@ -229,6 +229,10 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
     raw_lock = threading.Lock()
     legacy_count = 6 if antigravity else 1
     legacy_started = [0]
+    forge_attempts = []
+    forge_cancel_started = threading.Event()
+    forge_cancelled = threading.Event()
+    bypass_release = threading.Event()
     legacy_ready = threading.Event()
     signature = "owned-fixture-thought-signature"
     original = {"model": "fixture-alias", "messages": [{"role": "user", "content": "stream-smoke " + "context " * 8192}], "stream": True, "stream_options": {"include_usage": True}}
@@ -394,7 +398,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 self.close_connection = True
 
         def plain_post(self):
-            require(self.path == "/v1/chat/completions", "The selected upstream route changed.")
+            require(self.path in ("/v1/chat/completions", "/v1/responses"), "The selected upstream route changed.")
             require(self.headers.get("Authorization") == "Bearer " + provider_key, "OMP did not use the server-only credential.")
             require(self.headers.get("Accept-Encoding") == "identity", "OMP did not select uncompressed raw response bytes.")
             for secret in (password, user_uuid, caller_key):
@@ -402,8 +406,84 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
             body = self.body()
             require(body.get("model") == "model", "The remote model alias was not resolved.")
             require(body.get("stream") is True, "The remote OMP adapter did not request the raw stream.")
-            contents = body.get("messages")
+            contents = body.get("input") if self.path == "/v1/responses" else body.get("messages")
             legacy = "legacy-smoke" in json.dumps(contents)
+            forge = "forge-smoke" in json.dumps(contents)
+            scenario = json.dumps(contents)
+            if "forge-bypass" in scenario:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.chunk(frame({"type": "response.created", "response": {"id": "resp_bypass", "status": "in_progress", "output": []}}))
+                item = {"type": "message", "id": "msg_bypass", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "early-bypass", "annotations": []}]}
+                self.chunk(frame({"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "content": []}}))
+                self.chunk(frame({"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
+                self.chunk(frame({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "early-bypass"}))
+                require(bypass_release.wait(remaining(15)), "Bypass did not stream before upstream EOF.")
+                self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
+                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_bypass", "status": "completed", "output": [item]}}))
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            if any(name in scenario for name in ("forge-synthetic", "forge-owned", "forge-rescue")):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                if "forge-rescue" in scenario:
+                    text = '```json\n{"name":"lookup","arguments":{}}\n```'
+                    item = {"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]}
+                    self.chunk(frame({"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "content": []}}))
+                    self.chunk(frame({"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
+                    self.chunk(frame({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}))
+                else:
+                    item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "respond", "arguments": '{"message":"hello"}' if "forge-synthetic" in scenario else '{}'}
+                self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
+                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}}))
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            if "forge-cancel" in scenario:
+                forge_cancel_started.set()
+                self.connection.settimeout(remaining(15))
+                try:
+                    if self.connection.recv(1) == b"":
+                        forge_cancelled.set()
+                except (ConnectionResetError, BrokenPipeError):
+                    forge_cancelled.set()
+                return
+            if "forge-error" in json.dumps(contents):
+                self.respond(502, {"error": {"message": "owned upstream failure"}})
+                return
+            if forge:
+                with raw_lock:
+                    forge_attempts.append(body)
+                    attempt = len(forge_attempts)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.chunk(frame({"type": "response.created", "response": {"id": "resp_fixture", "status": "in_progress", "output": []}}))
+                thought = "first-thought" if attempt % 2 else "final-thought"
+                reason = {"type": "reasoning", "id": "rs_fixture", "summary": []}
+                self.chunk(frame({"type": "response.output_item.added", "output_index": 1, "item": reason}))
+                self.chunk(frame({"type": "response.reasoning_summary_part.added", "output_index": 1, "item_id": "rs_fixture", "summary_index": 0, "part": {"type": "summary_text", "text": ""}}))
+                self.chunk(frame({"type": "response.reasoning_summary_text.delta", "output_index": 1, "item_id": "rs_fixture", "summary_index": 0, "delta": thought}))
+                self.chunk(frame({"type": "response.output_item.done", "output_index": 1, "item": {**reason, "summary": [{"type": "summary_text", "text": thought}]}}))
+                if attempt % 2:
+                    item = {"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "narration", "annotations": []}]}
+                    self.chunk(frame({"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "content": []}}))
+                    self.chunk(frame({"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
+                    self.chunk(frame({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "narration"}))
+                else:
+                    item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "lookup", "arguments": "{}"}
+                self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
+                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}}))
+                self.chunk(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -575,7 +655,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 "api": "openai-completions", "apiKey": provider_key,
                 "models": [{"id": "model", "name": "Fixture", "reasoning": True, "input": ["text"], "contextWindow": 8192,
                             "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]},
-                "muse-code": {"baseUrl": f"http://127.0.0.1:{origin.server_port}/v1", "api": "openai-completions",
+                "muse-code": {"baseUrl": f"http://127.0.0.1:{origin.server_port}/v1", "api": "openai-responses",
                     "apiKey": json.dumps({"oauthAccessToken": provider_key, "apiKey": provider_key}),
                     "models": [{"id": "model", "name": "Muse fixture", "reasoning": True, "input": ["text"],
                         "contextWindow": 8192, "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}))
@@ -640,7 +720,8 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
             issued = json.loads(data)
             user_uuid, user_id = issued["uuid"], issued["user"]["id"]
             phase = "starting the local OMP decoder"
-            client_env = dict(environment, ZPROXY_OMP_SMOKE_UUID=user_uuid)
+            client_env = dict(environment, ZPROXY_OMP_SMOKE_UUID=user_uuid,
+                              ZPROXY_OMP_TRACE="1", ZPROXY_OMP_TRACE_DIR=str(directory / "trace"))
             require(provider_key not in client_env.values() and password not in client_env.values(), "The client has server credentials.")
             client = start("client", ["--listen", f"127.0.0.1:{client_port}", "--server", f"http://127.0.0.1:{server_port}", "--uuid-env", "ZPROXY_OMP_SMOKE_UUID"], client_env)
             wait_listen(client, client_port)
@@ -730,6 +811,77 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
             else:
                 require(row["requestBytes"] == original_size, "The request byte count changed.")
             require(row["responseBytes"] == raw_bytes[0], "The report did not count the remote raw response bytes.")
+            if not antigravity and (omp_dir / "forge/venv/bin/python").is_file():
+                phase = "exercising Forge retry over the real tunnel"
+                for streaming in (False, True):
+                    body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-smoke"}],
+                                       "stream": streaming, "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}).encode()
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
+                        connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                        response = connection.getresponse()
+                        output = response.read(1048577)
+                        require(response.status == 200, f"Forge request failed: {response.status} {output[:500]!r}")
+                        require(b'lookup' in output, "Forge lost the final tool call.")
+                        require(b'reasoning_content' in output and b'final-thought' in output, "Forge lost the final reasoning.")
+                require(len(forge_attempts) == 4, f"Forge did not make exactly two attempts per request: {len(forge_attempts)}")
+                require(all("first-thought" in json.dumps(forge_attempts[index].get("input")) for index in (1, 3)), "Forge did not replay the first attempt reasoning.")
+                body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-error"}],
+                                   "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    output = response.read(65537)
+                    require(response.status == 502 and b"owned upstream failure" in output, f"Forge lost the upstream error: {response.status} {output[:500]!r}")
+                body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-cancel"}],
+                                   "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}).encode()
+                connection = http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))
+                connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                require(forge_cancel_started.wait(remaining(15)), "Forge attempt did not reach the upstream.")
+                connection.sock.shutdown(socket.SHUT_RDWR)
+                connection.close()
+                require(forge_cancelled.wait(remaining(15)), "Caller disconnect did not cancel the tunneled Forge attempt.")
+                for scenario, name in (("forge-synthetic", "lookup"), ("forge-owned", "respond"), ("forge-rescue", "lookup")):
+                    body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": scenario}],
+                                       "tools": [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}]}).encode()
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
+                        connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                        response = connection.getresponse()
+                        output = response.read(65537)
+                        require(response.status == 200, f"{scenario} failed: {response.status} {output[:500]!r}")
+                        message = json.loads(output)["choices"][0]["message"]
+                        if scenario == "forge-synthetic":
+                            require(message.get("content") == "hello" and not message.get("tool_calls"), "Synthetic respond was not stripped.")
+                        else:
+                            require(message["tool_calls"][0]["function"]["name"] == name, f"{scenario} lost the tool call.")
+                phase = "checking Forge session traces"
+                while True:
+                    records = []
+                    for path in (directory / "trace").glob("*/*-local-forge-*.jsonl"):
+                        try:
+                            records.extend(json.loads(line) for line in path.read_text().splitlines())
+                        except (OSError, ValueError):
+                            pass
+                    if sum(row.get("attempts") == 2 and row.get("retries") == 1 for row in records) >= 2:
+                        break
+                    time.sleep(remaining(0.02))
+                require(any(row.get("respondStripped") for row in records), "Forge trace omitted respond stripping.")
+                require(any(row.get("rescued") for row in records), "Forge trace omitted rescue metadata.")
+                phase = "checking non-tool and tool-choice bypass streaming"
+                tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+                for extra in ({}, {"tools": [tool], "tool_choice": "none"}):
+                    bypass_release.clear()
+                    body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-bypass"}], "stream": True, **extra}).encode()
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                        connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                        response = connection.getresponse()
+                        require(response.status == 200, "Bypass request failed.")
+                        received = bytearray()
+                        while b"early-bypass" not in received:
+                            line = response.readline(65537)
+                            require(line and len(received) + len(line) < 65536, "Bypass did not deliver an early event.")
+                            received.extend(line)
+                        bypass_release.set()
+                        require(b"[DONE]" in response.read(65537), "Bypass response did not complete.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)

@@ -6,6 +6,12 @@ open System.IO
 open System.Net.Http
 open System.Text
 open System.Text.Json
+open System.Net.Sockets
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Server.Kestrel.Core
+open Microsoft.Extensions.Logging
 open System.Threading
 open System.Threading.Tasks
 
@@ -138,6 +144,91 @@ module Omp =
                         return raise error
             } }
 
+    let forgeEligible (root: JsonElement) =
+        if root.ValueKind <> JsonValueKind.Object then false
+        else
+            match root.TryGetProperty("model"), root.TryGetProperty("tools") with
+            | (true, model), (true, tools) when model.ValueKind = JsonValueKind.String && tools.ValueKind = JsonValueKind.Array ->
+                let choice = root.TryGetProperty("tool_choice")
+                model.GetString().StartsWith("muse-code/", StringComparison.OrdinalIgnoreCase)
+                && model.GetString().Length > "muse-code/".Length
+                && tools.GetArrayLength() > 0
+                && not (match choice with true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "none" | _ -> false)
+            | _ -> false
+
+    let private forgePlugin (worker: OmpWorker.Worker) =
+        { new IProxyPlugin with
+            member _.Wrap(next) = fun request ct -> task {
+                if request.Content = null || Contracts.requestPath request <> "/v1/chat/completions" then
+                    return! next request ct
+                else
+                    let original = request.Content
+                    let! input = original.ReadAsStreamAsync(ct)
+                    let capture = new Capture(input, worker.Folder)
+                    let buffer = Array.zeroCreate<byte> 16384
+                    let mutable reading = true
+                    try
+                        while reading do
+                            let! count = capture.ReadAsync(buffer.AsMemory(), ct)
+                            if count = 0 then reading <- false
+                    with error ->
+                        capture.Dispose()
+                        original.Dispose()
+                        raise error
+                    let source = capture.OpenRead()
+                    let! eligible = task {
+                        try
+                            use! document = JsonDocument.ParseAsync(source, cancellationToken = ct)
+                            return forgeEligible document.RootElement
+                        with :? JsonException -> return false
+                    }
+                    source.Position <- 0L
+                    if not eligible then
+                        let content = new StreamContent(new Flow.BorrowedStream(source))
+                        for header in original.Headers do content.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+                        request.Content <- content
+                        try
+                            let! response = next request ct
+                            return! own response (fun () -> source.Dispose(); capture.Dispose(); original.Dispose()) ct
+                        with error ->
+                            source.Dispose()
+                            capture.Dispose()
+                            original.Dispose()
+                            return raise error
+                    else
+                        let socketPath = Path.Combine(worker.Folder, "forge-" + Guid.NewGuid().ToString("N") + ".sock")
+                        let correlation = Guid.NewGuid().ToString("N")
+                        let builder = WebApplication.CreateSlimBuilder(WebApplicationOptions(ContentRootPath = AppContext.BaseDirectory, Args = [||]))
+                        builder.Logging.ClearProviders() |> ignore
+                        builder.WebHost.ConfigureKestrel(fun server -> server.ListenUnixSocket(socketPath, fun endpoint -> endpoint.Protocols <- HttpProtocols.Http1)) |> ignore
+                        let app = builder.Build()
+                        app.Run(RequestDelegate(fun (context: HttpContext) -> (task {
+                            if context.Request.Method <> "POST" || context.Request.Path.Value <> "/" + correlation then
+                                context.Response.StatusCode <- 404
+                            else
+                                use attempt = new HttpRequestMessage(HttpMethod.Post, request.RequestUri)
+                                for header in request.Headers do attempt.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+                                attempt.Content <- new StreamContent(new Flow.BorrowedStream(context.Request.Body))
+                                attempt.Content.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
+                                use linked = CancellationTokenSource.CreateLinkedTokenSource(ct, context.RequestAborted)
+                                use! response = next attempt linked.Token
+                                context.Response.StatusCode <- int response.StatusCode
+                                for name, value in HttpUtils.responseHeaders response do context.Response.Headers.Append(name, value)
+                                do! response.Content.CopyToAsync(context.Response.Body, linked.Token)
+                        } :> Task)))
+                        try
+                            do! app.StartAsync(ct)
+                            let write (stream: Stream) (token: CancellationToken) = source.CopyToAsync(stream, token)
+                            let! response, _ = worker.SendAsync("/forge", [ "Content-Type", "application/json"; "X-Zproxy-Forge-Socket", socketPath; "X-Zproxy-Forge-Id", correlation ], write, ct)
+                            return response
+                        finally
+                            (app :> IDisposable).Dispose()
+                            source.Dispose()
+                            capture.Dispose()
+                            original.Dispose()
+                            if File.Exists(socketPath) then File.Delete(socketPath)
+            } }
+
     let private decoder (worker: OmpWorker.Worker) =
         { new IResponseDecoder with
             member _.Id = "omp-response"
@@ -222,7 +313,8 @@ module Omp =
         match options.Omp with
         | None -> Client.run options [] ct :> Task
         | Some plugin -> runWorker plugin "local" (fun worker token ->
-            Client.runWithDecoders options [ requestPlugin worker ] [ decoder worker ] token :> Task) ct
+            let plugins = if worker.ForgePrepared then [ forgePlugin worker; requestPlugin worker ] else [ requestPlugin worker ]
+            Client.runWithDecoders options plugins [ decoder worker ] token :> Task) ct
 
     /// One bounded read of the remote routing summary over the same private
     /// socket as completions. Every failure mode yields `None`, so a disabled
