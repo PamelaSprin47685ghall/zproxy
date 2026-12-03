@@ -438,7 +438,13 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                     self.chunk(frame({"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
                     self.chunk(frame({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}))
                 else:
-                    item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "respond", "arguments": '{"message":"hello"}' if "forge-synthetic" in scenario else '{}'}
+                    if "forge-synthetic" in scenario:
+                        commentary = {"type": "message", "id": "msg_commentary", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "working", "annotations": []}]}
+                        self.chunk(frame({"type": "response.output_item.added", "output_index": 0, "item": {**commentary, "status": "in_progress", "content": []}}))
+                        self.chunk(frame({"type": "response.content_part.added", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
+                        self.chunk(frame({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "working"}))
+                        self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": commentary}))
+                    item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "mcp__omp__respond" if "forge-synthetic" in scenario else "respond", "arguments": '{"message":"hello"}' if "forge-synthetic" in scenario else '{}'}
                 self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
                 self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}}))
                 self.wfile.write(b"0\r\n\r\n")
@@ -825,6 +831,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                         require(b'reasoning_content' in output and b'final-thought' in output, "Forge lost the final reasoning.")
                 require(len(forge_attempts) == 4, f"Forge did not make exactly two attempts per request: {len(forge_attempts)}")
                 require(all("first-thought" in json.dumps(forge_attempts[index].get("input")) for index in (1, 3)), "Forge did not replay the first attempt reasoning.")
+                require(all("call respond with your final message to end the turn" in json.dumps(forge_attempts[index].get("input")) for index in (1, 3)), "Forge did not send the respond-aware retry nudge.")
                 body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-error"}],
                                    "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}).encode()
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
@@ -840,19 +847,26 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 connection.sock.shutdown(socket.SHUT_RDWR)
                 connection.close()
                 require(forge_cancelled.wait(remaining(15)), "Caller disconnect did not cancel the tunneled Forge attempt.")
-                for scenario, name in (("forge-synthetic", "lookup"), ("forge-owned", "respond"), ("forge-rescue", "lookup")):
-                    body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": scenario}],
+                for scenario, name, streaming in (("forge-synthetic", "lookup", False), ("forge-synthetic", "lookup", True), ("forge-owned", "respond", False), ("forge-rescue", "lookup", False)):
+                    body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": scenario}], "stream": streaming,
                                        "tools": [{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}]}).encode()
                     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
                         connection.request("POST", "/v1/chat/completions", body, caller_headers)
                         response = connection.getresponse()
                         output = response.read(65537)
                         require(response.status == 200, f"{scenario} failed: {response.status} {output[:500]!r}")
-                        message = json.loads(output)["choices"][0]["message"]
-                        if scenario == "forge-synthetic":
-                            require(message.get("content") == "hello" and not message.get("tool_calls"), "Synthetic respond was not stripped.")
+                        if streaming:
+                            events = [json.loads(line[6:]) for line in output.decode().splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+                            choices = [event["choices"][0] for event in events if event.get("choices")]
+                            require("".join(choice.get("delta", {}).get("content", "") or "" for choice in choices) == "hello", "Streaming synthetic respond lost its final message.")
+                            require(any(choice.get("finish_reason") == "stop" for choice in choices) and all(not choice.get("delta", {}).get("tool_calls") for choice in choices), "Streaming synthetic respond did not terminate cleanly.")
                         else:
-                            require(message["tool_calls"][0]["function"]["name"] == name, f"{scenario} lost the tool call.")
+                            choice = json.loads(output)["choices"][0]
+                            message = choice["message"]
+                            if scenario == "forge-synthetic":
+                                require(choice["finish_reason"] == "stop" and message.get("content") == "hello" and not message.get("tool_calls"), "Synthetic respond was not stripped.")
+                            else:
+                                require(message["tool_calls"][0]["function"]["name"] == name, f"{scenario} lost the tool call.")
                 phase = "checking Forge session traces"
                 while True:
                     records = []

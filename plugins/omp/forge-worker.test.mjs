@@ -28,12 +28,16 @@ test("corrects invalid calls and replays reasoning without exposing it", async (
 test("respond injection, collision, stream reasoning and text nudge", async () => {
   const worker = createForgeWorker();
   try {
-    let n = 0;
-    const result = await worker.runForge({ request: request(), infer: async () => ++n === 1 ? text("bare") : call("respond", '{"message":"hello"}', "thinking") });
+    const bodies = [];
+    const result = await worker.runForge({ request: request(), infer: async body => { bodies.push(body); return bodies.length === 1 ? text("bare") : call("respond", '{"message":"hello"}', "thinking"); } });
+    expect(bodies[1].messages.at(-1).content).toContain("call respond with your final message to end the turn");
+    expect(bodies[0].tools.find(t => t.function.name === "respond").function.description).toContain("end the turn");
     expect(result.response.choices[0].message.content).toBe("hello");
     expect(result.response.choices[0].message.reasoning_content).toBe("thinking");
     expect(result.meta.respondStripped).toBe(true);
-    const own = await worker.runForge({ request: request([tool("respond")], true), infer: async () => call("respond", "{}", "private") });
+    const ownBodies = [];
+    const own = await worker.runForge({ request: request([tool("respond")], true), infer: async body => { ownBodies.push(body); return ownBodies.length === 1 ? text("bare") : call("respond", "{}", "private"); } });
+    expect(ownBodies[1].messages.at(-1).content).toBe("Your previous response was not a valid tool call. You must respond with a tool call, not free text. Please try again with a valid tool call.");
     expect(own.meta.respondStripped).toBe(false);
     expect(own.response[0].choices[0].delta.reasoning_content).toBe("private");
     expect(own.response[1].choices[0].delta.tool_calls[0].function.name).toBe("respond");

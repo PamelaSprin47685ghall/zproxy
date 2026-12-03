@@ -17,6 +17,7 @@ from forge.proxy.convert import (openai_to_messages, text_response_to_openai, te
                                  tool_calls_to_openai, tool_calls_to_sse_events)
 from forge.proxy.handler import _extract_tool_specs
 from forge.tools.respond import respond_spec
+from forge.prompts.nudges import retry_nudge
 
 LIMIT = 16 * 1024 * 1024
 MAX_REQUESTS = 32
@@ -42,6 +43,7 @@ class Client:
 
     def __init__(self, peer, identifier, model, reasoning_replay="full"):
         self.peer, self.identifier, self.model = peer, identifier, model
+        self.injected_respond = False
         self.reasoning_replay = reasoning_replay
         self.attempts = 0
         self.pending = None
@@ -51,6 +53,14 @@ class Client:
     async def send(self, messages, tools=None, sampling=None, passthrough=None,
                    inbound_anthropic_body=None, raw_openai_tools=None, **kwargs):
         self.attempts += 1
+        if (self.injected_respond and self.attempts > 1 and messages
+                and messages[-1].get("role") == "user" and messages[-1].get("content") == retry_nudge("")):
+            messages = [*messages[:-1], {**messages[-1], "content": (
+                "Your previous response was not a valid tool call. If more tool work is needed, "
+                "call the appropriate tool. If done or replying to the user with no further tool "
+                "action needed, call respond with your final message to end the turn. "
+                "Do not call ask unless the user must decide a tradeoff; do not use ask just to reply or report completion."
+            )}]
         body = dict(passthrough or {})
         body.update(sampling or {})
         # Forge's TextResponse has no reasoning field, so its retry history omits
@@ -104,9 +114,13 @@ async def execute_request(peer, identifier, body, options):
     peer.clients[identifier] = client
     specs = _extract_tool_specs(body.get("tools"))
     synthetic = bool(options.get("injectRespondTool", True) and specs and not any(s.name == "respond" for s in specs))
+    client.injected_respond = synthetic
     raw_tools = list(body.get("tools") or [])
     if synthetic:
         spec = respond_spec()
+        spec.description = ("Deliver the final text reply to the user and end the turn. Use respond when chatting, "
+                            "answering, or reporting completion with no further tool action needed. "
+                            "Do not use ask just to reply or report results.")
         specs.append(spec)
         raw_tools.append(format_tool(spec))
     validator = Validator([s.name for s in specs])
