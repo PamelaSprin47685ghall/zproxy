@@ -20,6 +20,7 @@ import { extractPrompt, isAutoModel, isCopilotEndpoint } from "./shim/copilot-au
 import { rewriteClineBody, isClineChatUrl } from "./shim/cline-pin-upstream.mjs";
 import { readOutboundBodyText, requestUrl, withRequestBody } from "./shim/outbound.mjs";
 import { descriptorFor } from "./contract.mjs";
+import { traceContext, traceHeaders, traceUrl } from "./trace.mjs";
 
 const infoByResponse = new WeakMap();
 const MAX_NEGOTIATION_BYTES = 65536;
@@ -406,6 +407,7 @@ export async function createRemoteFeatures({ config, storage, registry, fetch: b
     let outgoing = text;
     if (clineTargeted) outgoing = rewriteClineBody(text, { modelChannels: cline.modelChannels, defaultUpstream: cline.upstream, modelFilter: clineFilter }) ?? text;
     const replay = withRequestBody(input, init, outgoing);
+    traceContext.getStore()?.write("feature_rewrite", { url: traceUrl(url), body: outgoing, headers: traceHeaders(replay.init.headers) });
     if (!copilotTarget) return next(replay.target, replay.init);
     const headers = new Headers(replay.init.headers);
     const parsedBody = JSON.parse(outgoing);

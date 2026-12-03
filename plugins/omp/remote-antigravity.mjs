@@ -10,6 +10,7 @@ import { mapRequestToolIds, serializeRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS, redactErrorText } from "./error-redact.mjs";
 import { admit, framed, usageTap } from "./remote-handoff.mjs";
 import { continueGoogle } from "./remote-google.mjs";
+import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 const PROVIDER = "google-antigravity";
 const FAMILIES = Object.freeze({ anthropic: "anthropic", gemini: "google", openai: "openai", "gpt-oss": "openai" });
@@ -255,6 +256,8 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
     // credentials still live under google-antigravity. Accept both ids here;
     // credential lookups below keep using PROVIDER.
     if (model?.provider !== PROVIDER && model?.provider !== "antigravity-cli") return undefined;
+    const trace = traceContext.getStore();
+    trace?.write("resolved_route", { model: body.model, provider: model.provider, api: model.api, upstreamModel: model.id, rawHandoffEligible: true });
     const controller = new AbortController();
     const abort = () => controller.abort(request.signal.reason);
     if (request.signal.aborted) abort();
@@ -349,9 +352,14 @@ export function createAntigravity({ config, storage, registry, resolveModel, pre
             throw reject(502, "The Antigravity codec returned an invalid request.");
           }
           attempts++;
+          trace?.write("upstream_request", { url: traceUrl(model.baseUrl), method: "POST", body: prepared.body, attempt: attempts });
           let response = await withinDeadline(
             send({ ...exchange, body: prepared.body }, { signal: controller.signal }),
             controller.signal);
+          if (trace) {
+            trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), attempt: attempts });
+            if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+          }
           observer.onContact?.(model.baseUrl);
           if (!response.ok) {
             const detail = await logErrorBody(response);

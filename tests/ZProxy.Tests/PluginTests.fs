@@ -92,12 +92,14 @@ module PluginTests =
                 "const marker = " + JsonSerializer.Serialize(marker) + ";"
                 "const stderr = process.stderr.write.bind(process.stderr);"
                 "process.stderr.write = (chunk, ...args) => { appendFileSync(marker + '.log', chunk); return stderr(chunk, ...args); };"
-                "writeFileSync(marker, JSON.stringify({ trace: process.env.ZPROXY_OMP_TRACE, secret: process.env.ZPROXY_TEST_SECRET ?? null }));"
+                "writeFileSync(marker, JSON.stringify({ trace: process.env.ZPROXY_OMP_TRACE, traceDir: process.env.ZPROXY_OMP_TRACE_DIR, secret: process.env.ZPROXY_TEST_SECRET ?? null }));"
                 "await startLocal(process.argv[process.argv.indexOf('--socket') + 1], { onShutdown: () => process.exit(0) });"
                 "console.log('READY');"
             ]
             File.WriteAllText(Path.Combine(directory, "local.mjs"), script)
             let previousTrace = Environment.GetEnvironmentVariable("ZPROXY_OMP_TRACE")
+            let previousTraceDir = Environment.GetEnvironmentVariable("ZPROXY_OMP_TRACE_DIR")
+            Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE_DIR", Path.Combine(directory, "traces"))
             let previousSecret = Environment.GetEnvironmentVariable("ZPROXY_TEST_SECRET")
             Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE", "1")
             Environment.SetEnvironmentVariable("ZPROXY_TEST_SECRET", "private-fixture")
@@ -107,6 +109,7 @@ module PluginTests =
                 do! worker.StartAsync(deadline.Token)
                 use env = JsonDocument.Parse(File.ReadAllText(marker))
                 Assert.Equal("1", env.RootElement.GetProperty("trace").GetString())
+                Assert.Equal(Path.Combine(directory, "traces"), env.RootElement.GetProperty("traceDir").GetString())
                 Assert.Equal(JsonValueKind.Null, env.RootElement.GetProperty("secret").ValueKind)
                 let request = Encoding.UTF8.GetBytes("""{"model":"fixture","messages":[{"role":"user","content":"hello"}]}""")
                 let recipe = """{"api":"openai-completions","provider":"fixture","id":"fixture","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"compat":{}}"""
@@ -127,6 +130,7 @@ module PluginTests =
             finally
                 (worker :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
                 Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE", previousTrace)
+                Environment.SetEnvironmentVariable("ZPROXY_OMP_TRACE_DIR", previousTraceDir)
                 Environment.SetEnvironmentVariable("ZPROXY_TEST_SECRET", previousSecret)
                 Directory.Delete(directory, true)
     }

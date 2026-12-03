@@ -10,6 +10,7 @@ import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { admit, rejectedResponse, timeoutRead } from "./remote-handoff.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { createUsageTap } from "./router/router.mjs";
+import { traceContext, traceHeaders, traceStream } from "./trace.mjs";
 
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 
@@ -53,6 +54,8 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
     const outgoing = { ...body, model: model.id };
     for (const name of ["omp", "headers", "apiKey", "baseUrl", "transport", "billing"]) delete outgoing[name];
     if (scope.toolIds) mapRequestToolIds(outgoing, id => scope.toolIds.get(id) ?? id);
+    const trace = traceContext.getStore();
+    trace?.write("resolved_route", { model: body.model, provider: model.provider, api: model.api, upstreamModel: model.id, rawHandoffEligible: false });
     const json = JSON.stringify(outgoing);
     let failure;
     try {
@@ -68,7 +71,12 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
         const deadline = setTimeout(() => controller.abort(new Error("The OpenAI shortcut timed out.")), config.headerTimeoutMs);
         try {
           observer.onContact?.(url);
+          trace?.write("upstream_request", { url: url.href, method: "POST", headers: traceHeaders(headers), body: json });
           let response = await fetch(url, { method: "POST", headers, body: json, signal: controller.signal, timeout: false });
+          if (trace) {
+            trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers) });
+            if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+          }
           let quotaResponse = false;
           if (response.ok && /text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
             const checked = await admit(response, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);

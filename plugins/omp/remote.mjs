@@ -22,6 +22,7 @@ import { ipcResponse } from "./ipc-response.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
 import { buildPublicSummary, encodePublicSummary } from "./router/status-page/public-summary.mjs";
+import { createTrace, traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
 const HEADER_NAMES = ["content-type", "cache-control", "retry-after", "x-zproxy-decode"];
@@ -213,8 +214,20 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       rawResponseHandoff(turn) {
         applyMistralRequestOptions(turn);
         const base = turn.options.fetch ?? chooseFetch(turn.model);
-        turn.options.fetch = (input, init) => features.fetch(input, init, base);
-        if (features.usesCustomTransport(turn.model)) return undefined;
+        const custom = features.usesCustomTransport(turn.model);
+        turn.options.fetch = async (input, init) => {
+          const trace = custom ? traceContext.getStore() : null;
+          if (trace) trace.write("upstream_request", { url: traceUrl(input), method: init?.method ?? "GET", headers: traceHeaders(init?.headers), body: init?.body });
+          const response = await features.fetch(input, init, base);
+          if (!trace) return response;
+          trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers) });
+          return response.body ? new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers }) : response;
+        };
+        if (custom) {
+          const trace = traceContext.getStore();
+          trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: turn.model.api, upstreamModel: turn.model.id, rawHandoffEligible: false });
+          return undefined;
+        }
         return handoff(turn);
       },
     });
@@ -290,16 +303,20 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         if (request.method !== "POST" || url.search || !PATHS.has(url.pathname)) return Response.json({ error: "Unknown completion route." }, { status: 404 });
         let scope;
         let body;
+        let original;
+        let trace;
         try { scope = userScope(request.headers); }
         catch { return Response.json({ error: "Authenticated IPC identity required." }, { status: 401 }); }
+        trace = createTrace("remote");
         try {
-          const original = await readBody(request, config.maxRequestBytes);
+          original = await readBody(request, config.maxRequestBytes);
+          trace?.write("incoming_request", { requestId: trace.requestId, path: url.pathname, headers: traceHeaders(request.headers), body: original });
           scope.antigravityContext = original?._zproxy_ag;
           scope.completionPath = url.pathname;
           scope.toolIds = buildToolIdMap(original);
           body = normalizeOpenAIRequest(url.pathname, original);
         }
-        catch (error) { return Response.json({ error: { message: error.message } }, { status: 400 }); }
+        catch (error) { trace?.write("summary", { error: error.message, traceFile: trace.path }); trace?.close(); return Response.json({ error: { message: error.message } }, { status: 400 }); }
         const controller = new AbortController();
         active.add(controller);
         const onAbort = () => controller.abort(request.signal.reason);
@@ -312,13 +329,13 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         const normalized = new Request("http://zproxy-omp/v1/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal });
         let result;
         try {
-          result = await (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope);
+          result = await (trace ? traceContext.run(trace, () => (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope)) : (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope));
           // Without the routing layer this is the first boundary a provider
           // answer crosses. Never let an account-status reply reach the caller.
           if (!routing) result = await sanitizeDirectResponse(result);
         }
-        catch (error) { result = remoteErrorResponse(error, "OMP request failed.", 502); }
-        const release = () => { active.delete(controller); request.signal.removeEventListener("abort", onAbort); };
+        catch (error) { if (trace) { trace.upstreamError ??= { name: error.name, message: error.message, stack: error.stack }; trace.write("upstream_error", { error: trace.upstreamError }); } result = remoteErrorResponse(error, "OMP request failed.", 502); }
+        const release = () => { const summary = { requestId: trace?.requestId, traceFile: trace?.path, toolDialect: trace?.toolDialect ?? null, durationMs: trace ? Date.now() - trace.startedAt : 0, droppedCount: trace?.droppedCount ?? 0, status: result.status, upstreamError: trace?.upstreamError ?? null }; trace?.write("summary", summary); if (trace) process.stderr.write(`zproxy-omp remote-trace ${JSON.stringify(summary)}\n`); trace?.close(); active.delete(controller); request.signal.removeEventListener("abort", onAbort); };
         if (url.pathname === "/v1/completions" && result.ok && result.headers.get("x-zproxy-decode") !== "1") {
           try {
             const converted = /text\/event-stream/i.test(result.headers.get("content-type") ?? "")
@@ -331,7 +348,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           }
         }
         if (!result.body) { release(); return result; }
-        const reader = result.body.getReader();
+        const reader = traceStream(result.body, result.headers.get("x-zproxy-decode") === "1" ? null : trace, "remote_fallback_chunk").getReader();
         return new Response(new ReadableStream({
           async pull(target) {
             try {

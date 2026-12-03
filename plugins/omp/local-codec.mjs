@@ -6,6 +6,7 @@ import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
+import { createTrace, traceHeaders, traceStream } from "./trace.mjs";
 
 const utf8 = new TextEncoder();
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
@@ -15,7 +16,7 @@ const RESPONSE_CALL_TYPES = new Set(["function_call", "custom_tool_call", "compu
 
 // The bundled Responses decoder does not inspect terminal response.output.
 // Complete only calls that did not already receive output_item.done.
-function recoverResponsesCalls(stream) {
+function recoverResponsesCalls(stream, trace) {
   const decoder = new TextDecoder();
   const byId = new Map(), byCall = new Map(), byIndex = new Map();
   let pending = "", anonymous;
@@ -55,7 +56,9 @@ function recoverResponsesCalls(stream) {
       // OMP emits raw custom input deltas, but the chat encoder expects JSON
       // argument deltas. Keep the final input in the decoder and let its done
       // event serialize the complete {input: ...} argument object instead.
-      return `data: ${JSON.stringify({ type: "response.custom_tool_call_input.done", output_index: event.output_index, item_id: event.item_id, input: entry.input })}`;
+      const synthetic = { type: "response.custom_tool_call_input.done", output_index: event.output_index, item_id: event.item_id, input: entry.input };
+      trace?.write("normalized_sse_event", { event: synthetic });
+      return `data: ${JSON.stringify(synthetic)}`;
     }
     if (!["response.completed", "response.incomplete", "response.done"].includes(event.type) || !Array.isArray(event.response?.output)) return block;
     let before = "";
@@ -67,9 +70,13 @@ function recoverResponsesCalls(stream) {
       const outputIndex = entry.index ?? -index - 1;
       const complete = { ...call, id: call.id ?? entry.id, call_id: call.call_id ?? entry.callId };
       if (entry.deltas && typeof call.arguments === "string" && call.arguments.startsWith(entry.deltas) && call.arguments.length > entry.deltas.length) {
-        before += `data: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) })}\n\n`;
+        const synthetic = { type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: complete.id, delta: call.arguments.slice(entry.deltas.length) };
+        trace?.write("normalized_sse_event", { event: synthetic });
+        before += `data: ${JSON.stringify(synthetic)}\n\n`;
       }
-      before += `data: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: complete })}\n\n`;
+      const synthetic = { type: "response.output_item.done", output_index: outputIndex, item: complete };
+      trace?.write("normalized_sse_event", { event: synthetic });
+      before += `data: ${JSON.stringify(synthetic)}\n\n`;
     }
     return before + block;
   };
@@ -229,7 +236,7 @@ function validJsonObject(text) {
 /** Tap an SSE stream strictly for metadata-only trace summaries (never mutates bytes). */
 function tapSse(source, onData) {
   const decoder = new TextDecoder();
-  let pending = "";
+  let pending = "", overflow = false;
   const feed = block => {
     const dataLines = [];
     for (const line of block.split(/\r?\n/)) {
@@ -239,10 +246,13 @@ function tapSse(source, onData) {
   };
   return source.pipeThrough(new TransformStream({
     transform(chunk, controller) {
-      pending += decoder.decode(chunk, { stream: true });
-      const blocks = pending.split(/\r?\n\r?\n/);
-      pending = blocks.pop() ?? "";
-      for (const block of blocks) if (block.trim()) feed(block);
+      const text = decoder.decode(chunk, { stream: true });
+      for (const line of text.split(/(?<=\n)/)) {
+        if (overflow) { if (/^\r?\n$/.test(line)) overflow = false; continue; }
+        pending += line;
+        if (pending.length > 1024 * 1024) { pending = ""; overflow = true; continue; }
+        if (/\r?\n\r?\n$/.test(pending)) { feed(pending); pending = ""; }
+      }
       controller.enqueue(chunk);
     },
     flush() {
@@ -286,6 +296,7 @@ function createDecodeTrace(meta) {
     let obj;
     try { obj = JSON.parse(raw); } catch { return; }
     const type = typeof obj?.type === "string" ? obj.type : "chunk";
+    if (obj?.response?.error || obj?.response?.status_details?.error || obj?.error) state.upstreamError = obj.response?.error ?? obj.response?.status_details?.error ?? obj.error;
     upstreamCounts[type] = (upstreamCounts[type] ?? 0) + 1;
     if (obj?.response?.id && !state.upstreamResponseId) state.upstreamResponseId = obj.response.id;
     if (obj?.response?.status) state.upstreamStatus = obj.response.status;
@@ -293,7 +304,7 @@ function createDecodeTrace(meta) {
     if (type === "response.output_item.added" || type === "response.output_item.done") {
       const item = obj.item;
       if (item?.phase) upstreamPhases.add(item.phase);
-      if (item?.type === "function_call" || item?.type === "custom_tool_call") {
+      if (RESPONSE_CALL_TYPES.has(item?.type)) {
         const key = item.id || item.call_id || `idx:${obj.output_index}`;
         const cur = touchUpTool(key, { id: item.id, callId: item.call_id, name: item.name });
         const args = item.type === "custom_tool_call" ? item.input : item.arguments;
@@ -311,7 +322,7 @@ function createDecodeTrace(meta) {
     } else if ((type === "response.completed" || type === "response.incomplete" || type === "response.done") && Array.isArray(obj.response?.output)) {
       for (const item of obj.response.output) {
         if (item?.phase) upstreamPhases.add(item.phase);
-        if (item?.type === "function_call" || item?.type === "custom_tool_call") {
+        if (RESPONSE_CALL_TYPES.has(item?.type)) {
           const key = item.id || item.call_id || `out:${upstreamTools.size}`;
           const cur = touchUpTool(key, { id: item.id, callId: item.call_id, name: item.name });
           const args = item.type === "custom_tool_call" ? item.input : item.arguments;
@@ -350,7 +361,12 @@ function createDecodeTrace(meta) {
   const flush = () => {
     if (state.flushed) return;
     state.flushed = true;
-    process.stderr.write(`zproxy-omp trace ${JSON.stringify({
+    const summary = {
+      toolDialect: state.toolDialect,
+      upstreamError: state.upstreamError ?? null,
+      droppedCount: state.file?.droppedCount ?? 0,
+      durationMs: Date.now() - state.file.startedAt,
+      traceFile: state.file?.path ?? null,
       requestId: state.requestId,
       chatId: state.chatId,
       model: state.model,
@@ -372,9 +388,19 @@ function createDecodeTrace(meta) {
         index: c.index, id: c.id, name: c.name, argsLen: c.args.length, validJson: validJsonObject(c.args),
       })),
       sawDone: state.sawDone,
-    })}\n`);
+    };
+    state.file?.write("summary", summary);
+    state.file?.close();
+    process.stderr.write(`zproxy-omp trace ${JSON.stringify(summary)}\n`);
   };
   return { onUpstreamData, onDownstreamData, onDownstreamJson, state, flush };
+}
+
+async function* traceIr(events, trace, stage) {
+  for await (const event of events) {
+    trace.write("ir_event", { stage, event });
+    yield event;
+  }
 }
 
 /**
@@ -388,6 +414,14 @@ async function* guardIrEvents(events, trace, onUsage) {
   let terminalMessage;
   for await (const rawEvent of events) {
     const event = sanitizeEventTools(rawEvent);
+    if (trace) {
+      trace.state.file?.write("ir_event", { event });
+      if (event.type === "done" || event.type === "error") {
+        const terminal = event.message ?? event.error;
+        trace.state.irStopReason = terminal?.stopReason ?? event.reason ?? null;
+        trace.state.irToolCount = terminal?.content?.filter(b => b?.type === "toolCall").length ?? 0;
+      }
+    }
     if (event.type === "toolcall_start") {
       started.add(event.contentIndex);
       yield event;
@@ -433,9 +467,9 @@ async function* guardIrEvents(events, trace, onUsage) {
     }
     yield event;
   }
-  if (trace) {
-    const content = Array.isArray(terminalMessage?.content) ? terminalMessage.content : [];
-    trace.state.irStopReason = terminalMessage?.stopReason ?? null;
+  if (trace && terminalMessage) {
+    const content = Array.isArray(terminalMessage.content) ? terminalMessage.content : [];
+    trace.state.irStopReason = terminalMessage.stopReason ?? trace.state.irStopReason;
     trace.state.irToolCount = content.filter(b => b?.type === "toolCall").length;
   }
 }
@@ -701,11 +735,14 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     controller.abort(new Error("The local response is complete."));
   };
 
+  let trace;
   try {
     if (status < 200 || status >= 300) throw new Error("A raw OMP response must be successful.");
     const streamProvider = await PROVIDERS[recipe.api]();
-    const trace = process.env.ZPROXY_OMP_TRACE === "1"
+    trace = process.env.ZPROXY_OMP_TRACE === "1"
       ? createDecodeTrace({
+          file: createTrace("local", metadata?.requestId),
+          toolDialect: recipe.toolDialect ?? null,
           requestId: metadata?.requestId ?? null,
           model: `${recipe.provider}/${recipe.id}`,
           api: recipe.api,
@@ -714,7 +751,8 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
           hasGoalTool: parsed.context.tools?.some(t => t.name === "goal") ?? false,
         })
       : null;
-    const boundedBody = responseBody(body, controller, maxResponseBytes);
+    trace?.state.file?.write("local_request", { requestId: metadata?.requestId, path, body: request, recipe: recipeText, upstreamStatus: status, headers: traceHeaders(headers) });
+    const boundedBody = traceStream(responseBody(body, controller, maxResponseBytes), trace?.state.file, "upstream_raw_chunk");
     let upstream = trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody;
     if (parsedRequest && !/text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "") && ["openai-completions", "openai-responses"].includes(recipe.api)) {
       const value = await new Response(upstream).json();
@@ -737,7 +775,7 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       headers.set("content-type", "text/event-stream");
     }
     if (recipe.api === "openai-responses" && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "")) {
-      upstream = recoverResponsesCalls(upstream);
+      upstream = recoverResponsesCalls(upstream, trace?.state.file);
     }
     const source = new Response(upstream, { status, headers });
     let used = false;
@@ -761,13 +799,15 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
+    const providerEvents = trace ? traceIr(rawEvents, trace.state.file, "provider") : rawEvents;
     const dialectEvents = recipe.toolDialect === "harmony"
-      ? wrapInbandToolStream(rawEvents, parsed.context.tools ?? [], "harmony", undefined, false)
-      : rawEvents;
+      ? wrapInbandToolStream(providerEvents, parsed.context.tools ?? [], "harmony", undefined, false)
+      : providerEvents;
     const guardedEvents = guardIrEvents(dialectEvents, trace, onUsage);
-    const events = reachesOfficialEndpoint(model)
+    const wrappedEvents = reachesOfficialEndpoint(model)
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);
+    const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
     if (!parsed.stream) {
       let message;
       for await (const event of events) {
@@ -777,15 +817,19 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       if (!message) throw new Error("The OMP parser did not produce a final result.");
       restoreIds(message, mapping);
       if (message.stopReason === "error" || message.stopReason === "aborted") {
+        const response = errorResponse(message.errorMessage ?? "The upstream response could not be decoded.");
+        trace?.state.file?.write("downstream_chunk", { chunk: await response.clone().text() });
         trace?.flush();
         finish();
-        return errorResponse(message.errorMessage ?? "The upstream response could not be decoded.");
+        return response;
       }
       const encoded = encodeResponse(message, parsed.modelId);
       trace?.onDownstreamJson(encoded);
+      const output = path === "/v1/completions" ? legacyResponse(encoded) : encoded;
+      trace?.state.file?.write("downstream_chunk", { chunk: JSON.stringify(output) });
       trace?.flush();
       finish();
-      return jsonResponse(path === "/v1/completions" ? legacyResponse(encoded) : encoded);
+      return jsonResponse(output);
     }
     let encoded = encodeStream(orderedEvents(events, mapping, reasoningOrder, maxVisibleBytes), parsed.modelId, parsed.options, {
       // Input cancellation must still let the parser's terminal error close
@@ -794,10 +838,12 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     });
     if (trace) encoded = tapSse(encoded, trace.onDownstreamData);
     if (path === "/v1/completions") encoded = legacyStream(encoded);
+    encoded = traceStream(encoded, trace?.state.file, "downstream_chunk");
     return new Response(finishBody(encoded, () => { trace?.flush(); finish(); }), { headers: {
       "content-type": "text/event-stream", "cache-control": "no-cache", "x-accel-buffering": "no",
     } });
   } catch (error) {
+    if (trace) { trace.state.upstreamError ??= { name: error.name, message: error.message, stack: error.stack }; trace.flush(); }
     finish();
     throw error;
   }

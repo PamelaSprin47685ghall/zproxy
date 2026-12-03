@@ -5,6 +5,7 @@ import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-c
 import { decodeUpstream, finishBody } from "./local-codec.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
+import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 async function* terminalEvents(message) {
   for (const part of message.content) {
@@ -316,6 +317,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
   return async turn => {
     try { if (!descriptorFor(turn.model, turn.options)) return undefined; }
     catch { return undefined; }
+    const trace = traceContext.getStore();
     const context = turn.parsed.context;
     const choice = turn.parsed.options?.toolChoice;
     let harmonyTools;
@@ -365,14 +367,24 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       if (inference) { attempts++; observer.onContact?.(url); }
       const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       headers.set("Accept-Encoding", "identity");
+      if (inference) trace?.write("upstream_request", { url: traceUrl(url), method, headers: traceHeaders(headers), body: init?.body, attempt: attempts });
       let response = await base(input, { ...init, headers });
+      if (inference && trace) {
+        trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), attempt: attempts });
+        if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+      }
       if (!inference) return response;
       if (!response.ok && response.status === 400) {
         const firstRejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
         const stripped = stripOverflowOutputCap(init?.body, firstRejected.text);
         if (stripped !== undefined) {
           init = { ...init, body: stripped };
+          if (trace) trace.write("upstream_request", { url: traceUrl(url), method, headers: traceHeaders(headers), body: init.body, attempt: attempts + 1 });
           response = await base(input, { ...init, headers });
+          if (trace) {
+            trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), attempt: attempts });
+            if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+          }
         } else {
           const quota = observer.classifyError
             ? observer.classifyError(firstRejected.text) === "quota"
@@ -454,6 +466,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         recipe.toolDialect = "harmony";
         delete recipe.compat.toolNamePrefix;
       }
+      if (trace) trace.toolDialect = recipe.toolDialect ?? null;
+      trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolDialect: recipe.toolDialect ?? null, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
       transferred = true;
       clearTimeout(deadline);
       deadline = undefined;
@@ -536,6 +550,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           requestId: metadata.requestId,
           model: `${turn.model.provider}/${turn.model.id}`,
           api: recipe.api,
+          toolDialect: recipe.toolDialect ?? null,
+          traceFile: trace?.path ?? null,
           toolNamePrefix: recipe.compat?.toolNamePrefix ?? null,
           stream: turn.parsed.stream,
           attempt: metadata.attempt,

@@ -1,5 +1,6 @@
 // Google can split one generation into authenticated segments. Keep that control loop remote.
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 const MAX_EVENT = 1048576;
 const MAX_SEGMENTS = 128;
@@ -67,6 +68,7 @@ function sumUsage(earlier, segment) {
 export function continueGoogle(response, turn) {
   if (!["google-generative-ai", "google-gemini-cli", "google-vertex"].includes(turn.model.api)) return response;
   if (typeof turn.init.body !== "string") throw new Error("The Google request body cannot be resumed.");
+  const trace = traceContext.getStore();
   let original;
   const controller = new AbortController();
   const signal = AbortSignal.any([turn.signal, controller.signal]);
@@ -81,7 +83,13 @@ export function continueGoogle(response, turn) {
       fetch: async (input, init) => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("A continuation request timed out.")), turn.headerTimeoutMs);
-        try { return await turn.fetch(input, { ...init, signal: AbortSignal.any([signal, controller.signal]) }); }
+        try {
+          if (trace) trace.write("upstream_request", { url: traceUrl(input), method: init.method, headers: traceHeaders(init.headers), body: init.body, continuation: true });
+          const response = await turn.fetch(input, { ...init, signal: AbortSignal.any([signal, controller.signal]) });
+          if (!trace) return response;
+          trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), continuation: true });
+          return response.body ? new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers }) : response;
+        }
         finally { clearTimeout(timer); }
       },
     });

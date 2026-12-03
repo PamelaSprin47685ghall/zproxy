@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createRawHandoff, usageTap } from "./remote-handoff.mjs";
 import { descriptorFor, serializeRecipe } from "./contract.mjs";
 import { continueGoogle } from "./remote-google.mjs";
+import { createTrace, traceContext } from "./trace.mjs";
+import { readFile } from "node:fs/promises";
 
 const model = { api: "openai-completions", provider: "fixture", id: "fixture-model", input: ["text"],
   reasoning: false, contextWindow: 8192, maxTokens: 1024, baseUrl: "http://secret-authority.invalid/v1", headers: { Authorization: "server-account-secret" } };
@@ -77,6 +79,64 @@ describe("remote raw response ownership", () => {
       expect(text).toContain('"finish_reason":"tool_calls"');
       expect(text).toContain('"lookup"');
     }
+  });
+
+  test("trace retains the full shaped Harmony input and streamed fallback", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE;
+    process.env.ZPROXY_OMP_TRACE = "1";
+    const trace = createTrace("remote");
+    const input = [{ role: "system", content: "unredacted Harmony instructions" }, { type: "function_call_output", call_id: "call_1", output: "tool history" }];
+    try {
+      const selected = { ...model, provider: "muse-code", api: "openai-responses" };
+      const fixture = turnFor(async () => Response.json({ id: "resp_trace", object: "response", status: "completed", model: "fixture-model", output: [{ id: "msg", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "fallback reply", annotations: [] }] }] }), selected, 1, "/v1/responses");
+      fixture.turn.parsed = { modelId: "public-alias", stream: false, options: {}, context: { messages: [], tools: [{ name: "lookup", parameters: { type: "object", properties: {} } }] } };
+      fixture.turn.stream = () => ({ result: () => (async () => { try { await fixture.turn.options.fetch("http://127.0.0.1/v1/responses", { method: "POST", headers: { authorization: "Bearer secret" }, body: JSON.stringify({ model: "fixture-model", input }) }); } catch {} return { stopReason: "aborted" }; })() });
+      const response = await traceContext.run(trace, () => handoff()(fixture.turn));
+      expect(await response.text()).toContain("fallback reply");
+      trace.write("summary"); trace.close();
+      let rows;
+      for (let i = 0; i < 100; i++) { try { rows = (await readFile(trace.path, "utf8")).trim().split("\n").map(JSON.parse); if (rows.some(row => row.type === "summary")) break; } catch {} await Bun.sleep(10); }
+      expect(JSON.parse(rows.find(row => row.type === "upstream_request").body).input).toEqual(input);
+      expect(rows.some(row => row.type === "upstream_raw_chunk" && row.chunk.includes("fallback reply"))).toBe(true);
+      expect(JSON.stringify(rows)).not.toContain("Bearer secret");
+    } finally { if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior; }
+  });
+
+  test("trace records non-2xx upstream body", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE; process.env.ZPROXY_OMP_TRACE = "1";
+    const trace = createTrace("remote");
+    try {
+      const fixture = turnFor(async () => new Response("full private rejection", { status: 429, headers: { "x-api-key": "secret-key" } }));
+      const response = await traceContext.run(trace, () => handoff()(fixture.turn));
+      await response.text(); trace.write("summary"); trace.close();
+      let rows;
+      for (let i = 0; i < 100; i++) { try { rows = (await readFile(trace.path, "utf8")).trim().split("\n").map(JSON.parse); if (rows.some(row => row.type === "summary")) break; } catch {} await Bun.sleep(10); }
+      expect(rows.find(row => row.type === "upstream_response_head").status).toBe(429);
+      expect(rows.some(row => row.type === "upstream_raw_chunk" && row.chunk.includes("full private rejection"))).toBe(true);
+      expect(JSON.stringify(rows)).not.toContain("secret-key");
+    } finally { if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior; }
+  });
+
+  test("trace records rejected raw SSE and transport excludes credentials", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE;
+    process.env.ZPROXY_OMP_TRACE = "1";
+    const trace = createTrace("remote");
+    const failure = { code: "fixture_code", type: "fixture_type", message: "unredacted upstream detail" };
+    try {
+      const fixture = turnFor(async () => new Response(event({ type: "response.failed", response: { error: failure } }), { headers: { "content-type": "text/event-stream", "set-cookie": "private-cookie" } }));
+      const response = await traceContext.run(trace, () => handoff()(fixture.turn));
+      await response.text();
+      trace.write("summary", { upstreamError: trace.upstreamError }); trace.close();
+      let rows;
+      for (let i = 0; i < 100; i++) {
+        try { rows = (await readFile(trace.path, "utf8")).trim().split("\n").map(JSON.parse); if (rows.some(row => row.type === "summary")) break; } catch {}
+        await Bun.sleep(10);
+      }
+      expect(rows.find(row => row.type === "upstream_error").error).toEqual(failure);
+      expect(rows.some(row => row.type === "upstream_raw_chunk" && row.chunk.includes("unredacted upstream detail"))).toBe(true);
+      expect(JSON.stringify(rows)).not.toContain("server-account-secret");
+      expect(JSON.stringify(rows)).not.toContain("private-cookie");
+    } finally { if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior; }
   });
 
   test("remote tracing excludes identifiers and request payloads", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createConnection } from "node:net";
 import { descriptorFor, normalizeOpenAIRequest, parseRecipe, serializeRecipe, shortToolId, supportsRawApi } from "./contract.mjs";
@@ -609,6 +609,44 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     }
   });
 
+  test("trace summary preserves response.failed error details", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE, write = process.stderr.write, lines = [];
+    process.env.ZPROXY_OMP_TRACE = "1";
+    process.stderr.write = chunk => { lines.push(String(chunk)); return true; };
+    const upstreamError = { code: "fixture_code", type: "fixture_type", message: "unredacted error body" };
+    try {
+      const response = await decodeMuse([{ type: "response.failed", response: { status: "failed", error: upstreamError } }], false);
+      await response.text();
+    } finally { process.stderr.write = write; if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior; }
+    const summary = JSON.parse(lines.find(line => line.startsWith("zproxy-omp trace ")).slice("zproxy-omp trace ".length));
+    expect(summary.upstreamError).toEqual(upstreamError);
+  });
+
+  test("trace captures terminal computer recovery and accurate counts", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE;
+    const write = process.stderr.write;
+    const lines = [];
+    process.env.ZPROXY_OMP_TRACE = "1";
+    process.stderr.write = chunk => { lines.push(String(chunk)); return true; };
+    try {
+      const computer = { type: "computer_call", id: "computer_trace", call_id: "call_trace", action: { type: "click", x: 1, y: 2 }, pending_safety_checks: [] };
+      const result = await collectChatSse(await decodeMuse([{ type: "response.completed", response: { status: "completed", output: [computer] } }], true));
+      expect(result.finishReason).toBe("tool_calls");
+    } finally { process.stderr.write = write; if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior; }
+    const summary = JSON.parse(lines.find(line => line.startsWith("zproxy-omp trace ")).slice("zproxy-omp trace ".length));
+    expect(summary.upstreamToolCalls).toHaveLength(1);
+    expect(summary.irToolCount).toBe(1);
+    expect(summary.irStopReason).toBe("toolUse");
+    let records;
+    for (let i = 0; i < 100; i++) {
+      try { records = (await readFile(summary.traceFile, "utf8")).trim().split("\n").map(JSON.parse); if (records.some(row => row.type === "summary")) break; } catch {}
+      await Bun.sleep(10);
+    }
+    expect(records.some(row => row.type === "normalized_sse_event" && row.event.item?.type === "computer_call")).toBe(true);
+    expect(records.some(row => row.type === "ir_event" && row.stage === "output")).toBe(true);
+    expect(records.some(row => row.type === "downstream_chunk")).toBe(true);
+  });
+
   test("does not apply SSE terminal recovery to non-SSE bodies", async () => {
     const payload = JSON.stringify({ type: "response.completed", response: { status: "completed", output: [{ type: "custom_tool_call", id: "c", call_id: "call", name: "apply_patch", input: "body" }] } });
     const response = await decodeMuse([], false, { body: new Response(payload).body, headers: [["content-type", "application/json"]] });
@@ -738,7 +776,21 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect(result.finishReason).toBe("length");
   });
 
-  test("ZPROXY_OMP_TRACE=1 emits correlated upstream and downstream frame summaries without prompt text", async () => {
+  test("an unwritable trace directory does not affect a completion", async () => {
+    const prior = process.env.ZPROXY_OMP_TRACE, priorDir = process.env.ZPROXY_OMP_TRACE_DIR;
+    process.env.ZPROXY_OMP_TRACE = "1";
+    process.env.ZPROXY_OMP_TRACE_DIR = "/dev/null/not-a-directory";
+    try {
+      const response = await raw("openai-completions", sse(chatEvents));
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("Hello");
+    } finally {
+      if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior;
+      if (priorDir === undefined) delete process.env.ZPROXY_OMP_TRACE_DIR; else process.env.ZPROXY_OMP_TRACE_DIR = priorDir;
+    }
+  });
+
+  test("ZPROXY_OMP_TRACE=1 records full upstream and downstream frames", async () => {
     const events = [
       { type: "response.created", response: { id: "resp_trace_1", status: "in_progress", output: [] } },
       { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", phase: "commentary", role: "assistant", status: "in_progress", content: [] } },
@@ -777,6 +829,19 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     expect(parsed.downstreamFinishReason).toBe("tool_calls");
     expect(parsed.downstreamToolCalls).toEqual([{ index: 0, id: "call_t1|fc_t1", name: "goal", argsLen: 17, validJson: true }]);
     expect(parsed.sawDone).toBe(true);
+    expect(parsed.irToolCount).toBe(1);
+    expect(parsed.irStopReason).toBe("toolUse");
+    let records;
+    for (let i = 0; i < 100; i++) {
+      try {
+        records = (await readFile(parsed.traceFile, "utf8")).trim().split("\n").map(JSON.parse);
+        if (records.some(row => row.type === "summary")) break;
+      } catch {}
+      await Bun.sleep(10);
+    }
+    expect(records.some(row => row.type === "upstream_raw_chunk" && row.chunk.includes("SECRET_PROMPT_TEXT"))).toBe(true);
+    expect(records.some(row => row.type === "ir_event")).toBe(true);
+    expect(records.some(row => row.type === "downstream_chunk")).toBe(true);
   });
 
   test("prevents tool calls from interleaving with streamed or done-tail text on Responses streams", async () => {
