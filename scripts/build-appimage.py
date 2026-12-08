@@ -130,9 +130,6 @@ def copy_plugin(destination):
     shutil.copytree(PLUGIN, destination, symlinks=True, ignore=ignored)
     (destination / "bin").mkdir()
     (destination / "bin/bun").symlink_to(os.path.relpath(destination.parents[2] / "bin/bun", destination / "bin"))
-    # The vendored agy shim is the PI_AGY_PATH target the remote process rewrites
-    # the OMP system prompt through. See agy-shim/agy-shim.mjs.
-    copy_file(PLUGIN / "bin/agy-shim", destination / "bin/agy-shim")
 
 
 def check_links(appdir):
@@ -190,8 +187,8 @@ def main():
     lock = read_lock()
     if not (PLUGIN / "vendor/omp/SOURCE_COMMIT").is_file():
         raise RuntimeError("Run scripts/prepare-omp.py for the newest omp revision first.")
-    if not (PLUGIN / "bin/agy-shim").is_file():
-        raise RuntimeError("Run scripts/prepare-omp.py to compile the agy shim first.")
+    if not (PLUGIN / "agy-fix/src/main.mjs").is_file():
+        raise RuntimeError("The in-process agy-fix runtime patch is missing (plugins/omp/agy-fix/src/main.mjs).")
     bun = PLUGIN / "bin/bun"
     if not bun.is_file():
         raise RuntimeError("Run scripts/prepare-omp.py to install Bun first.")
@@ -219,7 +216,7 @@ def main():
         copy_plugin(plugin)
         license_dir = copy_notices(lock, cache, appdir, dotnet_root.resolve())
         addons = list((plugin / "node_modules/@oh-my-pi/pi-natives-linux-x64").glob("*.node"))
-        binaries = [appdir / "usr/bin/ZProxy", appdir / "usr/bin/bun", plugin / "bin/agy-shim", *addons]
+        binaries = [appdir / "usr/bin/ZProxy", appdir / "usr/bin/bun", *addons]
         libraries, platform = bundle_libraries(appdir, binaries, license_dir)
         binaries.extend((appdir / "usr/lib/zproxy/lib").iterdir())
         manifest = {

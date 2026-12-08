@@ -21,6 +21,7 @@ import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
 import { buildPublicSummary, encodePublicSummary } from "./router/status-page/public-summary.mjs";
 import { createTrace, traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
+import activateAgyFix from "./agy-fix/src/main.mjs";
 
 const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
 const HEADER_NAMES = ["content-type", "cache-control", "retry-after", "x-zproxy-decode"];
@@ -157,6 +158,7 @@ export function chunkedResponse(response) {
 
 export async function createRemoteGateway(input, { fetch: testFetch, routingFactory } = {}) {
   const config = validateConfig(input);
+  await activateAgyFix();
   let storage;
   let timer;
   let gateway;
@@ -349,17 +351,13 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
 }
 
 async function main() {
-  // The Antigravity CLI (agy) is the official OMP antigravity-cli transport: an
-  // ACP subprocess OMP spawns here, on the server. Point PI_AGY_PATH at the
-  // vendored shim, not the raw binary. The shim demotes the OMP system prompt
-  // from the upstream system-instruction slot into user content, because the
-  // upstream answers that phrasing with a 429 agy would retry forever. It is a
-  // passive pipe otherwise. An explicit PI_AGY_PATH from the environment always
-  // wins. resolveAgyBinary reads $env (= Bun.env = process.env, one live object)
-  // at spawn time, so setting it here precedes any agy launch.
-  if (!process.env.PI_AGY_PATH) {
-    process.env.PI_AGY_PATH = resolve(import.meta.dir, "bin", "agy-shim");
-  }
+  // Antigravity CLI (agy) system-prompt demotion, >150 KB zero-garbage chunked
+  // ingestion, stateless Tier 1A/1B recovery, and session concurrency isolation
+  // are installed in-process by `activateAgyFix()` inside `createRemoteGateway`
+  // — replacing the legacy external `bin/agy-shim` subprocess (which caused
+  // orphaned `agy` grandchildren on SIGKILL). An explicit PI_AGY_PATH pointing
+  // at a custom real binary is still respected; legacy `agy-shim` paths are
+  // bypassed automatically.
   const args = process.argv.slice(2);
   if (args.length !== 4 || args[0] !== "--socket" || args[2] !== "--config" || !isAbsolute(args[1])) throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH");
   const socket = args[1];

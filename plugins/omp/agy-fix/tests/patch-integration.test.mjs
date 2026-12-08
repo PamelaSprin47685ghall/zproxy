@@ -1,0 +1,821 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { installAgyFixPatch } from "../src/patch.mjs";
+import { SYSTEM_OPEN } from "../src/demoter.mjs";
+import {
+	ChunkIngestError,
+	createTransportController,
+	resolveRealAgyBinary,
+	sendIngestChunk,
+	wrapAcpConnection,
+} from "../src/transport.mjs";
+
+const [{ AgyHost }, { StepWriter }, { planTurn, transcriptDigest }, { conversationStorePath, readConversationCheckpoint }, { AssistantMessageEventStream }, { stableStringifyJson }, { matchesShakenText }] =
+	await Promise.all([
+		import("@oh-my-pi/pi-ai/providers/antigravity-cli/host").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/ai/src/providers/antigravity-cli/host.ts"),
+		),
+		import("@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/ai/src/providers/antigravity-cli/step-writer.ts"),
+		),
+		import("@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/ai/src/providers/antigravity-cli/reconcile.ts"),
+		),
+		import("@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/ai/src/providers/antigravity-cli/conversation-store.ts"),
+		),
+		import("@oh-my-pi/pi-ai/utils/event-stream").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/ai/src/utils/event-stream.ts"),
+		),
+		import("@oh-my-pi/pi-utils").catch(() => import("/opt/zproxy/omp/vendor/omp/packages/utils/src/index.ts")),
+		import("@oh-my-pi/pi-utils/shake-text").catch(
+			() => import("/opt/zproxy/omp/vendor/omp/packages/utils/src/shake-text.ts"),
+		),
+	]);
+
+function createFakeAgyConversationDb(geminiDir, conversationId) {
+	const storePath = conversationStorePath(geminiDir, conversationId);
+	fs.mkdirSync(path.dirname(storePath), { recursive: true });
+	const db = new Database(storePath);
+	try {
+		db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+		db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload BLOB)");
+		db.run("CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, parent_idx INTEGER)");
+		db.run("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, payload BLOB)");
+		db.run("CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, payload BLOB)");
+		db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [conversationId, "traj-1"]);
+		db.run("INSERT INTO steps VALUES (0, X'0102'), (1, X'0304')");
+		db.run("INSERT INTO parent_references VALUES (0, 0), (1, 0)");
+		db.run("INSERT INTO gen_metadata VALUES (0, X'05')");
+		db.run("INSERT INTO executor_metadata VALUES (0, X'06')");
+	} finally {
+		db.close();
+	}
+	return storePath;
+}
+
+const TEST_MODEL = {
+	id: "gemini-4-neon",
+	name: "gemini-4-neon",
+	api: "antigravity-acp",
+	provider: "antigravity-cli",
+	baseUrl: "",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+};
+
+/**
+ * In-memory fake ACP server implementing initialize, newSession, loadSession,
+ * unstable_forkSession, closeSession, setSessionConfigOption, prompt, cancel,
+ * and MCP tool calls for deterministic end-to-end AgyHost tests.
+ */
+function createFakeAcpHarness({ failFork = false, onPromptTurn = null } = {}) {
+	let nextSessionSeq = 1;
+	const calls = {
+		newSession: [],
+		loadSession: [],
+		forkSession: [],
+		configOptions: [],
+		prompts: [],
+		cancels: [],
+	};
+	const sessions = new Map();
+	const activePrompts = new Map();
+
+	const startTransportFactory = (controller) => async (options) => {
+		const abortController = new AbortController();
+		let closed = false;
+		const exited = Promise.withResolvers();
+
+		const rawConn = {
+			signal: abortController.signal,
+			async initialize() {
+				return {
+					protocolVersion: 1,
+					agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, load: {}, close: {} } },
+				};
+			},
+			async newSession(params) {
+				calls.newSession.push(structuredClone(params));
+				const id = `00000000-0000-4000-8000-${String(nextSessionSeq++).padStart(12, "0")}`;
+				sessions.set(id, { prompts: [] });
+				return {
+					sessionId: id,
+					configOptions: [
+						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+					],
+				};
+			},
+			async loadSession(params) {
+				calls.loadSession.push(structuredClone(params));
+				if (!sessions.has(params.sessionId)) sessions.set(params.sessionId, { prompts: [] });
+				return {
+					configOptions: [
+						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+					],
+				};
+			},
+			async unstable_forkSession(params) {
+				calls.forkSession.push(structuredClone(params));
+				if (failFork) throw new Error("Simulated fork failure");
+				const id = `11111111-1111-4000-8000-${String(nextSessionSeq++).padStart(12, "0")}`;
+				const src = sessions.get(params.sessionId);
+				sessions.set(id, { prompts: src ? [...src.prompts] : [], forkedFrom: params.sessionId });
+				return {
+					sessionId: id,
+					configOptions: [
+						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+					],
+				};
+			},
+			async closeSession() {
+				return {};
+			},
+			async setSessionConfigOption(params) {
+				calls.configOptions.push(structuredClone(params));
+				return {};
+			},
+			async cancel({ sessionId }) {
+				calls.cancels.push(sessionId);
+				const pending = activePrompts.get(sessionId);
+				if (pending) {
+					activePrompts.delete(sessionId);
+					pending.resolve({ stopReason: "cancelled" });
+				}
+			},
+			prompt(params) {
+				const sessionId = params.sessionId;
+				calls.prompts.push({ sessionId, prompt: structuredClone(params.prompt) });
+				const state = sessions.get(sessionId) ?? { prompts: [] };
+				state.prompts.push(params.prompt);
+				sessions.set(sessionId, state);
+
+				// If controller is currently ingesting a pre-chunk, park briefly so the
+				// cancel loop deterministically cancels it with zero output.
+				if (controller.isIngesting()) {
+					const deferred = Promise.withResolvers();
+					activePrompts.set(sessionId, deferred);
+					return deferred.promise;
+				}
+
+				const emitUpdate = (update) => {
+					if (controller.noteIngestUpdate(update)) return;
+					if (controller.noteTurnUpdate(update)) return;
+					options.onUpdate({ sessionId, update });
+				};
+
+				return (async () => {
+					if (typeof onPromptTurn === "function") {
+						return onPromptTurn({ sessionId, params, emitUpdate, onCall: options.onCall, activePrompts });
+					}
+					emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+					return { stopReason: "end_turn" };
+				})();
+			},
+		};
+
+		const connection = wrapAcpConnection(rawConn, controller, {
+			initialDelayMs: 2,
+			retryMs: 5,
+			drainMs: 0,
+		});
+		return {
+			connection,
+			exited: exited.promise,
+			close() {
+				if (closed) return;
+				closed = true;
+				abortController.abort();
+				exited.resolve(0);
+			},
+		};
+	};
+
+	return { calls, sessions, startTransportFactory };
+}
+
+describe("agy-fix runtime patch integration", () => {
+	let patchHandle = null;
+	let tmpDir = null;
+
+	beforeEach(() => {
+		// Isolate from any prior activateAgyFix() call in the same test runner process.
+		const existing = AgyHost.prototype[Symbol.for("agy-fix.patch-installed.v1")];
+		existing?.uninstall?.();
+		delete globalThis[Symbol.for("agy-fix.extension-activated.v1")];
+	});
+
+	afterEach(() => {
+		patchHandle?.uninstall();
+		patchHandle = null;
+		if (tmpDir) {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+			tmpDir = null;
+		}
+	});
+
+	test("demotes system prompt on session/new, records dense #park checkpoint, and restores Esc abort via official session/fork", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-test-"));
+		const recordedCheckpoints = [];
+		let executionsReady = false;
+		let turnCount = 0;
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate, onCall }) => {
+				turnCount += 1;
+				if (turnCount === 1) {
+					// Turn 1: emit a tool call (#park) so executions === 0 checkpoint fails,
+					// testing Tip Registry + official ACP session/fork on Esc recovery!
+					emitUpdate({ sessionUpdate: "tool_call", title: "mcp_ide-tools_bash" });
+					// Park the MCP call; never resolves because we simulate Esc abort before Turn 2!
+					void onCall("bash", { command: "echo hi" }, sessionId);
+					return new Promise(() => {});
+				}
+				// Turn 2 (after Esc abort -> session/fork): finish with end_turn!
+				executionsReady = true;
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RESUMED_OK" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: (_dir, id, digest) => {
+					if (!executionsReady) throw new Error("executions === 0");
+					const ckpt = { steps: 10, generations: 2, executions: 1 };
+					recordedCheckpoints.push({ id, digest, ckpt });
+					return ckpt;
+				},
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const tools = [{ name: "bash", description: "run bash", parameters: { type: "object", properties: { command: { type: "string" } } } }];
+		const u1 = {
+			role: "user",
+			content: [{ type: "text", text: "<goal_context>\nfirst prompt\n</goal_context>" }],
+			timestamp: 1,
+		};
+
+		// Turn 1: parks on tool call (#park).
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["TOP SECRET SYSTEM RULES"], messages: [u1], tools }, {}, w1);
+		expect(w1.output.stopReason).toBe("toolUse");
+
+		// Verify zproxy agy-shim replacement: _meta stripped from newSession,
+		// <developer> merged into first text block (preserving block count = 1)!
+		expect(harness.calls.newSession).toHaveLength(1);
+		expect(harness.calls.newSession[0]._meta).toBeUndefined();
+		expect(harness.calls.prompts[0].prompt).toHaveLength(1);
+		expect(harness.calls.prompts[0].prompt[0].text).toContain(
+			"<developer>\nTOP SECRET SYSTEM RULES\n</developer>\u0000\uFEFF<goal_context>\nfirst prompt\n</goal_context>",
+		);
+
+		// Simulate Esc abort killing the live host (wiping #ledger)!
+		host.close();
+		expect(host.replayedDigests()).toBeUndefined();
+
+		// Turn 2: user sends follow-up after Esc abort, WITH message 0 shaken in place!
+		const shakenU1 = {
+			...u1,
+			content: [{ type: "text", text: "[shaken ~100 tokens — recover: local://9.log (region 1)]" }],
+		};
+		const tr1 = {
+			role: "toolResult",
+			toolCallId: w1.output.content.find((c) => c.type === "toolCall").id,
+			toolName: "bash",
+			isError: true,
+			content: [{ type: "text", text: "Aborted by user" }],
+			timestamp: 2,
+		};
+		const u2 = { role: "user", content: [{ type: "text", text: "keep going" }], timestamp: 3 };
+
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(
+			TEST_MODEL,
+			{ systemPrompt: ["TOP SECRET SYSTEM RULES"], messages: [shakenU1, w1.output, tr1, u2], tools },
+			{},
+			w2,
+		);
+
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((c) => c.type === "text")?.text).toBe("RESUMED_OK");
+		// Verify Happy Path 1B fired: official ACP session/fork called, NO second newSession, NO system re-injection!
+		expect(harness.calls.forkSession).toHaveLength(1);
+		expect(harness.calls.forkSession[0].sessionId).toBe(w1.output.providerPayload.conversationId);
+		expect(harness.calls.forkSession[0]._meta).toBeUndefined();
+		expect(harness.calls.newSession).toHaveLength(1);
+		const turn2PromptText = harness.calls.prompts[1].prompt.map((b) => b.text).join("\n");
+		expect(turn2PromptText).not.toContain(SYSTEM_OPEN);
+		// Verify checkpoint was re-recorded under the FULL digest (including shakenU1..w2.output).
+		expect(w2.output.providerPayload.digest).toBe(transcriptDigest([shakenU1, w1.output, tr1, u2, w2.output]));
+		expect(recordedCheckpoints.some((r) => r.digest === w2.output.providerPayload.digest)).toBe(true);
+
+		await host.dispose();
+	});
+
+	test("Tier 2 cold-ingests >150KB non-agy transcript via prompt+retry-cancel with zero garbage and resumes natively on Turn 2", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-chunk-"));
+		let realTurns = 0;
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate, onCall }) => {
+				realTurns += 1;
+				if (realTurns === 1) {
+					emitUpdate({ sessionUpdate: "tool_call", title: "mcp_ide-tools_echo" });
+					const mcpResult = await onCall("echo", { msg: "ping" }, sessionId);
+					// After MCP tool result arrives in Turn 2 (resume!), finish with end_turn!
+					emitUpdate({
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: `FINAL:${mcpResult.content[0].text}` },
+					});
+					return { stopReason: "end_turn" };
+				}
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UNEXPECTED_NEW_TURN" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => {
+					throw new Error("executions === 0");
+				},
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		// Build a 320 KB DeepSeek -> Gemini transcript (zero antigravityCli payloads!).
+		const history = [{ role: "user", content: [{ type: "text", text: "Switch from DeepSeek" }], timestamp: 1 }];
+		for (let i = 0; i < 16; i += 1) {
+			history.push(
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: `ds_${i}`, name: "read", arguments: { path: `f${i}.ts` } }],
+					timestamp: 10 + i * 2,
+				},
+				{
+					role: "toolResult",
+					toolCallId: `ds_${i}`,
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: `FILE_${i}:` + "z".repeat(20_000) }],
+					timestamp: 11 + i * 2,
+				},
+			);
+		}
+		history.push({ role: "user", content: [{ type: "text", text: "Now call echo tool" }], timestamp: 999 });
+
+		const host = new AgyHost(tmpDir);
+		const tools = [{ name: "echo", description: "echo", parameters: { type: "object", properties: { msg: { type: "string" } } } }];
+
+		// Turn 1: Tier 2 ingests prefix chunks via prompt + retry-cancel, then streams final chunk -> toolUse!
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: history, tools }, {}, w1);
+		expect(w1.output.stopReason).toBe("toolUse");
+		expect(harness.calls.cancels.length).toBeGreaterThanOrEqual(2); // >= 2 intermediate chunks cancelled!
+		expect(harness.calls.prompts.length).toBeGreaterThanOrEqual(3); // >= 2 pre-chunks + 1 final chunk
+		// FIFO RPC barrier: setSessionConfigOption called both on initial configure and after prefix ingestion!
+		expect(harness.calls.configOptions.length).toBeGreaterThanOrEqual(2);
+		// Demoted system prompt was prepended ONLY to Chunk 0!
+		expect(harness.calls.prompts[0].prompt[0].text).toContain(SYSTEM_OPEN);
+		expect(w1.output.providerPayload.digest).toBe(transcriptDigest([...history, w1.output]));
+
+		const promptCountBeforeTurn2 = harness.calls.prompts.length;
+		const cancelCountBeforeTurn2 = harness.calls.cancels.length;
+
+		// Turn 2: deliver toolResult -> MUST resume natively over MCP with ZERO re-ingestion!
+		const callId = w1.output.content.find((c) => c.type === "toolCall").id;
+		const tr = {
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "echo",
+			isError: false,
+			content: [{ type: "text", text: "PONG_42" }],
+			timestamp: 1000,
+		};
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [...history, w1.output, tr], tools }, {}, w2);
+
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((c) => c.type === "text")?.text).toBe("FINAL:PONG_42");
+		// Zero extra prompts or cancels on Turn 2: pure live MCP resume!
+		expect(harness.calls.prompts.length).toBe(promptCountBeforeTurn2);
+		expect(harness.calls.cancels.length).toBe(cancelCountBeforeTurn2);
+		expect(harness.calls.newSession).toHaveLength(1);
+
+		await host.dispose();
+	});
+
+	test("falls back cleanly to Tier 2 when official ACP session/fork fails", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-forkfail-"));
+		const harness = createFakeAcpHarness({ failFork: true });
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => {
+					throw new Error("no exec");
+				},
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const u1 = { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 };
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1], tools: [] }, {}, w1);
+
+		// Wipe live ledger to force restore attempt; fake server rejects session/fork -> must fall back to newSession!
+		host.close();
+		const u2 = { role: "user", content: [{ type: "text", text: "after fork fail" }], timestamp: 2 };
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, w1.output, u2], tools: [] }, {}, w2);
+
+		expect(harness.calls.forkSession).toHaveLength(1);
+		expect(harness.calls.newSession).toHaveLength(2);
+		expect(w2.output.stopReason).toBe("stop");
+
+		await host.dispose();
+	});
+
+	test("resolveRealAgyBinary bypasses external agy-shim while respecting custom PI_AGY_PATH", async () => {
+		const deps = {
+			resolveAgyBinary: async () => "/managed/bin/1.5.25/agy",
+			ensureAgyInstalled: async (dir) => `${dir}/1.5.25/agy`,
+			agyGeminiDir: () => "/home/u/.omp/antigravity-cli/gemini",
+		};
+		expect(await resolveRealAgyBinary(deps, {})).toBe("/managed/bin/1.5.25/agy");
+		expect(await resolveRealAgyBinary(deps, { PI_AGY_PATH: "/usr/local/bin/agy-shim" })).toBe(
+			"/home/u/.omp/antigravity-cli/bin/1.5.25/agy",
+		);
+		expect(
+			await resolveRealAgyBinary(deps, {
+				PI_AGY_PATH: "/usr/local/bin/agy-shim",
+				AGY_SHIM_REAL: "/opt/real/agy",
+			}),
+		).toBe("/opt/real/agy");
+		// Custom non-shim PI_AGY_PATH delegates to resolveAgyBinary verbatim.
+		const customDeps = { ...deps, resolveAgyBinary: async () => "/opt/custom/agy" };
+		expect(await resolveRealAgyBinary(customDeps, { PI_AGY_PATH: "/opt/custom/agy" })).toBe("/opt/custom/agy");
+	});
+
+	test("stateless OpenAI client (zero providerPayload + stripped thinking) hits live resume, Tier 1A checkpoint, Tier 1B fork, and isolates tenants", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-stateless-"));
+		let turn = 0;
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate }) => {
+				turn += 1;
+				emitUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `secret-thought-${turn}` } });
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `REPLY_${turn}` } });
+				// Materialize a real SQLite DB for session 1 so native readConversationCheckpoint + forkConversation works!
+				if (turn === 1) {
+					createFakeAgyConversationDb(tmpDir, sessionId);
+				}
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const hostA = new AgyHost(tmpDir);
+		const u1 = { role: "user", content: [{ type: "text", text: "remember token ALPHA" }], timestamp: 1 };
+
+		// Turn 1: fresh session with thinking output -> records both fullDigest and noThinkingDigest checkpoints.
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostA.step(TEST_MODEL, { systemPrompt: ["TENANT_A_SYS"], messages: [u1], tools: [] }, {}, w1);
+		expect(w1.output.content.some((p) => p.type === "thinking")).toBe(true);
+		expect(w1.output.providerPayload?.checkpoint).toBeTruthy();
+		expect(harness.calls.newSession).toHaveLength(1);
+
+		// Stateless OpenAI client strips thinking AND omits providerPayload on Turn 2!
+		const statelessA1 = {
+			role: "assistant",
+			content: [{ type: "text", text: "REPLY_1" }],
+			timestamp: 2,
+		};
+		const u2 = { role: "user", content: [{ type: "text", text: "turn 2" }], timestamp: 3 };
+
+		// Turn 2 on same live hostA -> MUST hit native live resume (0 newSession, 0 loadSession, 0 forkSession)!
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostA.step(
+			TEST_MODEL,
+			{ systemPrompt: ["TENANT_A_SYS"], messages: [u1, statelessA1, u2], tools: [] },
+			{},
+			w2,
+		);
+		expect(harness.calls.newSession).toHaveLength(1);
+		expect(harness.calls.loadSession).toHaveLength(0);
+		expect(harness.calls.forkSession).toHaveLength(0);
+		expect(w2.output.content.find((p) => p.type === "text")?.text).toBe("REPLY_2");
+
+		// Simulate gateway LRU eviction / brand-new AgyHost instance (cold host, zero providerPayload, thinking stripped).
+		// Turn 3 branches from Turn 1's checkpoint -> MUST hit Tier 1A native checkpoint restore (`loadSession`)!
+		const hostA2 = new AgyHost(tmpDir);
+		const u2Branch = { role: "user", content: [{ type: "text", text: "turn 2 branch" }], timestamp: 4 };
+		const w3 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostA2.step(
+			TEST_MODEL,
+			{ systemPrompt: ["TENANT_A_SYS"], messages: [u1, statelessA1, u2Branch], tools: [] },
+			{},
+			w3,
+		);
+		expect(harness.calls.loadSession).toHaveLength(1);
+		expect(harness.calls.newSession).toHaveLength(1); // Did NOT create a fresh session!
+		expect(harness.calls.forkSession).toHaveLength(0);
+		expect(w3.output.content.find((p) => p.type === "text")?.text).toBe("REPLY_3");
+
+		// Turn 4 on another brand-new AgyHost continuing from w3: because forkConversation
+		// materialized a real SQLite DB for w3's forked id, w3 also recorded a Tier 1A checkpoint!
+		const statelessA3 = { role: "assistant", content: [{ type: "text", text: "REPLY_3" }], timestamp: 5 };
+		const u4 = { role: "user", content: [{ type: "text", text: "turn 4 stateless checkpoint" }], timestamp: 6 };
+		const hostA3 = new AgyHost(tmpDir);
+		const w4 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostA3.step(
+			TEST_MODEL,
+			{ systemPrompt: ["TENANT_A_SYS"], messages: [u1, statelessA1, u2Branch, statelessA3, u4], tools: [] },
+			{},
+			w4,
+		);
+		expect(harness.calls.loadSession).toHaveLength(2);
+		expect(harness.calls.newSession).toHaveLength(1);
+		expect(w4.output.content.find((p) => p.type === "text")?.text).toBe("REPLY_4");
+
+		// Turn 5: remove w4's checkpoint file to simulate a tip without durable checkpoint
+		// (e.g., executions===0 or #park) -> Turn 5 on a brand-new host MUST pick the fresher
+		// Tier 1B official ACP `session/fork` (idx 5) over the older Tier 1A checkpoint (idx 3)!
+		const w4Store = conversationStorePath(tmpDir, w4.output.providerPayload.conversationId);
+		fs.rmSync(`${w4Store}.checkpoints`, { force: true });
+		const statelessA4 = { role: "assistant", content: [{ type: "text", text: "REPLY_4" }], timestamp: 7 };
+		const u5 = { role: "user", content: [{ type: "text", text: "turn 5 fresher stateless fork" }], timestamp: 8 };
+		const hostA4 = new AgyHost(tmpDir);
+		const w5 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostA4.step(
+			TEST_MODEL,
+			{
+				systemPrompt: ["TENANT_A_SYS"],
+				messages: [u1, statelessA1, u2Branch, statelessA3, u4, statelessA4, u5],
+				tools: [],
+			},
+			{},
+			w5,
+		);
+		expect(harness.calls.forkSession).toHaveLength(1);
+		expect(harness.calls.forkSession[0].sessionId).toBe(w4.output.providerPayload.conversationId);
+		expect(harness.calls.newSession).toHaveLength(1);
+		expect(w5.output.content.find((p) => p.type === "text")?.text).toBe("REPLY_5");
+
+		// Tenant B with DIFFERENT systemPrompt sending identical message prefix -> MUST NOT match Tenant A!
+		const hostB = new AgyHost(tmpDir);
+		const wB = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await hostB.step(
+			TEST_MODEL,
+			{ systemPrompt: ["TENANT_B_DIFFERENT_SYS"], messages: [u1, statelessA1, u2Branch], tools: [] },
+			{},
+			wB,
+		);
+		expect(harness.calls.newSession).toHaveLength(2); // Forced fresh session!
+		expect(harness.calls.loadSession).toHaveLength(2);
+		expect(harness.calls.forkSession).toHaveLength(1);
+
+		await Promise.all([hostA.dispose(), hostA2.dispose(), hostA3.dispose(), hostA4.dispose(), hostB.dispose()]);
+	});
+
+	test("concurrent requests on the same outer AgyHost run cleanly on isolated ephemeral host without 'already running' crash", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-concurrent-"));
+		const releaseFirst = Promise.withResolvers();
+		let started = 0;
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ emitUpdate }) => {
+				const seq = ++started;
+				if (seq === 1) {
+					await releaseFirst.promise;
+				}
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `CONCURRENT_${seq}` } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => {
+					throw new Error("no exec");
+				},
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const sharedHost = new AgyHost(tmpDir);
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+
+		const p1 = sharedHost.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SHARED"], messages: [{ role: "user", content: [{ type: "text", text: "req 1" }], timestamp: 1 }], tools: [] },
+			{},
+			w1,
+		);
+		// Let p1 enter and mark primaryState.busy = true before launching overlapping request p2.
+		await new Promise((r) => setTimeout(r, 15));
+
+		const u2 = { role: "user", content: [{ type: "text", text: "req 2 parallel" }], timestamp: 2 };
+		const p2 = sharedHost.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SHARED"], messages: [u2], tools: [] },
+			{},
+			w2,
+		);
+
+		// p2 completes immediately while p1 is still held!
+		await p2;
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((p) => p.type === "text")?.text).toBe("CONCURRENT_2");
+
+		releaseFirst.resolve();
+		await p1;
+		expect(w1.output.stopReason).toBe("stop");
+		expect(w1.output.content.find((p) => p.type === "text")?.text).toBe("CONCURRENT_1");
+
+		// Because ephemeral host closed (not disposed) on success, p2's tip remains forkable for a stateless follow-up!
+		const statelessA2 = { role: "assistant", content: [{ type: "text", text: "CONCURRENT_2" }], timestamp: 3 };
+		const u2Next = { role: "user", content: [{ type: "text", text: "follow up on req 2" }], timestamp: 4 };
+		const freshHost = new AgyHost(tmpDir);
+		const w2Next = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await freshHost.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SHARED"], messages: [u2, statelessA2, u2Next], tools: [] },
+			{},
+			w2Next,
+		);
+		expect(harness.calls.forkSession).toHaveLength(1);
+		expect(harness.calls.forkSession[0].sessionId).toBe(w2.output.providerPayload.conversationId);
+
+		await Promise.all([sharedHost.dispose(), freshHost.dispose()]);
+	});
+
+	test("sendIngestChunk enforces timeout instead of hanging when upstream prompt never settles", async () => {
+		const controller = createTransportController();
+		let cancelCount = 0;
+		const hungConnection = {
+			prompt: () => new Promise(() => {}),
+			cancel: async () => {
+				cancelCount += 1;
+			},
+		};
+		const startedAt = Date.now();
+		await expect(
+			sendIngestChunk(hungConnection, "sess-hung", [{ type: "text", text: "chunk" }], controller, {
+				initialDelayMs: 5,
+				retryMs: 5,
+				timeoutMs: 40,
+			}),
+		).rejects.toBeInstanceOf(ChunkIngestError);
+		expect(Date.now() - startedAt).toBeLessThan(1000);
+		expect(cancelCount).toBeGreaterThanOrEqual(1);
+		expect(controller.isIngesting()).toBe(false);
+	});
+
+	test("surfaces standalone Google ToS account-disabled banner as 403 without leaking appeal URL or poisoning tips", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-disabled-"));
+		let mode = "disabled";
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ emitUpdate }) => {
+				if (mode === "disabled") {
+					emitUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "prior thought" } });
+					emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n" } });
+					emitUpdate({
+						sessionUpdate: "agent_message_chunk",
+						content: {
+							type: "text",
+							text: "⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n",
+						},
+					});
+					return { stopReason: "end_turn" };
+				}
+				// Quoting the banner inside normal prose must NOT be falsely rejected!
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The error text is: " } });
+				emitUpdate({
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: "⚠ This service has been disabled in this account for violation of Terms of Service.",
+					},
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => {
+					throw new Error("no exec");
+				},
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		let caught = null;
+		try {
+			await host.step(
+				TEST_MODEL,
+				{ systemPrompt: ["SYS"], messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }], tools: [] },
+				{},
+				w1,
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeTruthy();
+		expect(caught.status).toBe(403);
+		expect(caught.code).toBe("ACCOUNT_DISABLED");
+		// Appeal URL was never emitted to writer output and tipRegistry stayed clean.
+		expect(JSON.stringify(w1.output.content)).not.toContain("antigravity.google.com/appeal");
+		expect(patchHandle.tipRegistry.size()).toBe(0);
+
+		// Normal prose quoting the banner passes through untouched.
+		mode = "quoted";
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SYS"], messages: [{ role: "user", content: [{ type: "text", text: "quote it" }], timestamp: 2 }], tools: [] },
+			{},
+			w2,
+		);
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((b) => b.type === "text")?.text).toContain("The error text is:");
+
+		await host.dispose();
+	});
+});

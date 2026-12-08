@@ -88,7 +88,7 @@
     "error-redact.mjs",
     "forge-worker.mjs",
     "forge-bridge",
-    "agy-shim",
+    "agy-fix",
     "ipc-response.mjs",
     "local-codec.mjs",
     "local.mjs",
@@ -112,6 +112,6 @@
     "plugins"
   ],
   "scripts": {
-    "test": "./bin/bun test ./*.test.mjs --timeout 30000"
+    "test": "./bin/bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/dispatcher-tosban.test.mjs --timeout 30000"
   }
 }

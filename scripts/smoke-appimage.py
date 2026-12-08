@@ -65,20 +65,23 @@ def main():
         upstream = manifest.get("upstream") or {}
         if not recorded_commit(upstream.get("upstream"), upstream):
             raise RuntimeError("The image manifest lost the OMP source revision.")
-        if not (plugin / "bin/agy-shim").is_file():
-            raise RuntimeError("The image lost the bundled agy shim.")
+        if not (plugin / "agy-fix/src/main.mjs").is_file():
+            raise RuntimeError("The image lost the bundled agy-fix runtime patch.")
         run([bun, "-e", 'import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry"; '
              'import { LazyRouter } from "./router/router.mjs"; '
+             'import { AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host"; '
+             'import activateAgyFix from "./agy-fix/src/main.mjs"; '
              'await import("@oh-my-pi/pi-ai/providers/openai-chat-server"); '
-             'if (typeof ModelRegistry !== "function" || typeof LazyRouter !== "function") '
-             'throw new Error("OMP import failed"); process.exit(0);'],
+             'await activateAgyFix(); '
+             'if (typeof ModelRegistry !== "function" || typeof LazyRouter !== "function" || !AgyHost.prototype[Symbol.for("agy-fix.patch-installed.v1")]) '
+             'throw new Error("OMP import or agy-fix activation failed"); process.exit(0);'],
             cwd=plugin, env=bundle_environment, timeout=30)
         run([bun, plugin / "vendor/omp/packages/coding-agent/src/cli.ts", "--help"],
             cwd=plugin, env=bundle_environment, stdout=subprocess.DEVNULL, timeout=30)
         run([sys.executable, ROOT / "scripts/smoke-native.py", "--binary", launcher], env=environment, timeout=90)
         run([sys.executable, ROOT / "scripts/smoke-omp.py", "--binary", launcher, "--omp-dir", plugin],
             env=environment, timeout=150)
-    print("AppImage smoke passed: extracted NativeAOT core, bundled Bun, OMP with the agy shim, direct relay, and split response conversion.")
+    print("AppImage smoke passed: extracted NativeAOT core, bundled Bun, OMP with in-process agy-fix, direct relay, and split response conversion.")
 
 
 if __name__ == "__main__":

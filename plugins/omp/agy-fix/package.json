@@ -1,0 +1,12 @@
+{
+	"name": "agy-fix",
+	"version": "1.0.0",
+	"type": "module",
+	"description": "Standalone omp extension fixing Antigravity CLI system-prompt demotion, dense checkpoints, official ACP session/fork recovery, and zero-garbage chunked prefix ingestion.",
+	"omp": {
+		"extensions": ["./src/main.mjs"]
+	},
+	"scripts": {
+		"test": "bun test"
+	}
+}

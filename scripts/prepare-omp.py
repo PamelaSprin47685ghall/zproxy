@@ -117,11 +117,9 @@ def main():
     viewer_manifest = PLUGIN / "vendor/omp/packages/coding-agent/src/export/html/viewer.generated.json"
     if not viewer_manifest.is_file():
         viewer_manifest.write_text(json.dumps({"file": "viewer.js", "integrity": ""}) + "\n")
-    # Compile the vendored agy shim into a single binary the remote process points
-    # PI_AGY_PATH at. The shim demotes the OMP system prompt out of the upstream
-    # system-instruction slot; see agy-shim/agy-shim.mjs.
-    shim_out = PLUGIN / "bin/agy-shim"
-    run([bun, "build", "--compile", "agy-shim/agy-shim.mjs", "--outfile", str(shim_out)], cwd=PLUGIN)
+    # Legacy static bin/agy-shim has been replaced by the in-process agy-fix
+    # runtime patch (plugins/omp/agy-fix/src/main.mjs); remove any stale artifact.
+    (PLUGIN / "bin/agy-shim").unlink(missing_ok=True)
     # Provider plugins are pinned by exact version in plugins/package.json and install
     # beside the OMP runtime, so the remote plugin bridge finds them without a user directory.
     run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN / "plugins")
@@ -130,7 +128,9 @@ def main():
     if bun != (PLUGIN / "bin/bun").resolve():
         shutil.copy2(bun, PLUGIN / "bin/bun")
     run([bun, "-e", 'import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry"; '
-         'if (typeof ModelRegistry !== "function") throw new Error("OMP import failed"); process.exit(0);'], cwd=PLUGIN)
+         'import activateAgyFix from "./agy-fix/src/main.mjs"; '
+         'if (typeof ModelRegistry !== "function" || typeof activateAgyFix !== "function") '
+         'throw new Error("OMP import failed"); process.exit(0);'], cwd=PLUGIN)
     commit = read_source_commit(source)
     print(f"OMP {commit} prepared at {source}")
     print(f"Bun {bun_version}: {bun}")

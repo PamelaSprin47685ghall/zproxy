@@ -2,7 +2,7 @@
 
 The normal `zproxy-linux-x64` artifact contains the small NativeAOT core. The
 optional `zproxy-omp-linux-x64` artifact is a real AppImage containing that core,
-Bun, OMP source, its production packages and native addon, the vendored agy shim binary, and the non-glibc
+Bun, OMP source, its production packages and native addon, the in-process agy-fix patch, and the non-glibc
 shared-library closure. Pass `--omp` to activate the OMP plugin. Merely using
 the larger AppImage does not start OMP.
 
@@ -49,7 +49,7 @@ The image includes these important paths:
 | `usr/bin/ZProxy` | NativeAOT core |
 | `usr/bin/bun` | Pinned baseline x86-64 Bun |
 | `usr/lib/zproxy/omp` | Optional plugin and complete OMP runtime graph |
-| `usr/lib/zproxy/omp/bin/agy-shim` | Static agy system-prompt shim (PI_AGY_PATH target) |
+| `usr/lib/zproxy/omp/agy-fix` | In-process agy-fix runtime patch (system-prompt demotion, chunked replay, stateless recovery) |
 | `usr/lib/zproxy/lib` | zstd, OpenSSL, and non-glibc dependency closure |
 | `usr/share/zproxy/bundle.json` | Source, lock, binary, library, and platform provenance |
 | `usr/share/licenses/zproxy-omp` | Runtime notices; npm notices also remain in their packages |

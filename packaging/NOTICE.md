@@ -2,7 +2,7 @@
 
 This AppImage includes the zproxy NativeAOT program, Bun, the pinned Oh My Pi
 source, its production JavaScript dependencies, its Linux x86-64 native addon,
-the vendored static agy shim binary, and the non-glibc shared libraries used
+the in-process agy-fix runtime patch, and the non-glibc shared libraries used
 by these components. OMP support remains optional: pass `--omp` to use it.
 No upstream account or credential is included.
 

@@ -45,7 +45,7 @@ jobs:
 
       - name: Run OMP plugin tests
         working-directory: plugins/omp
-        run: bin/bun test ./*.test.mjs --timeout 30000
+        run: bin/bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/dispatcher-tosban.test.mjs --timeout 30000
 
       - name: Restore packages
         run: dotnet restore zproxy.slnx
