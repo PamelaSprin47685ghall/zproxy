@@ -501,6 +501,59 @@ test("private HTTP IPC sends response bytes before request EOF", async () => {
   }
 });
 
+test("local /decode queues muse streams, bounds the wait queue, and recovers after cancellation", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "local-queue-"));
+  const socketPath = join(directory, "local.sock");
+  const server = await startLocal(socketPath, { maxActive: 2, maxWaiting: 1 });
+  const request = { ...chatRequest, model: "muse-code/fixture", stream: true };
+  const original = encoder.encode(JSON.stringify(request));
+  const envelope = encoder.encode(JSON.stringify({
+    version: 1, path: "/v1/chat/completions", requestBytes: original.length,
+    metadata: { decoder: "omp-response", version: 1, recipe: recipe("openai-responses") },
+    status: 200, headers: [["content-type", "text/event-stream"]],
+  }));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(envelope.length);
+  const prefix = Buffer.concat([length, envelope, original]);
+  const wire = encoder.encode(sse(responseEvents));
+  const send = signal => {
+    let input;
+    const body = new ReadableStream({ start(controller) { input = controller; controller.enqueue(prefix); } });
+    return fetch("http://localhost/decode", { unix: socketPath, method: "POST", body, signal })
+      .then(response => ({ response, end() { input.enqueue(wire); input.close(); } }));
+  };
+  try {
+    const active = [await send(), await send()];
+    expect(active.every(item => item.response.status === 200)).toBe(true);
+
+    const controller = new AbortController();
+    let queuedSettled = false;
+    const queued = send(controller.signal).then(value => { queuedSettled = true; return value; }, error => { queuedSettled = true; throw error; });
+    await Bun.sleep(50);
+    expect(queuedSettled).toBe(false);
+
+    const overflow = await send();
+    expect(overflow.response.status).toBe(503);
+    expect((await overflow.response.json()).error.message).toBe("The local OMP parser is busy.");
+
+    controller.abort();
+    await expect(queued).rejects.toBeDefined();
+
+    const next = send();
+    active[0].end();
+    expect(await active[0].response.text()).toContain("Hello");
+    const resumed = await next;
+    expect(resumed.response.status).toBe(200);
+    resumed.end();
+    active[1].end();
+    expect(await resumed.response.text()).toContain("Hello");
+    expect(await active[1].response.text()).toContain("Hello");
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("local /request and /decode preserve real status and redacted error bodies", async () => {
   const { extractErrorText, redactErrorText } = await import("./error-redact.mjs");
   expect(redactErrorText("Bearer sk-live-secret123456 user@example.com projects/my-proj project_number=987654"))
