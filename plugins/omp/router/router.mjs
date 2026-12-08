@@ -1274,7 +1274,6 @@ export class LazyRouter {
     if (candidate.unit.credentialId !== undefined && !outcome.upstreamContacted) {
       this.emit("pin-unverified", where);
     }
-    this.affinity.remember(candidate.unit.key, digests);
 
     let measured = outcome.response;
     if (typeof this.perf.wrapStream === "function") {
@@ -1290,6 +1289,15 @@ export class LazyRouter {
       release: () => slot.release(),
       onEnd: (ok) => {
         outcome.proof?.finish?.(ok);
+        // Headers alone (or an adapter-only response) do not warm a prefix.
+        // Never let an interrupted stream change the next request's route.
+        if (ok && outcome.upstreamContacted) {
+          try {
+            this.affinity.remember(candidate.unit.key, digests);
+          } catch {
+            // Affinity is advisory; a store failure must not break the stream.
+          }
+        }
         // A clean end is a complete sample; an abort or stream error is
         // censored. Both update the model's speed posterior.
         const elapsedMs = Math.max(0, Date.now() - startedAt);

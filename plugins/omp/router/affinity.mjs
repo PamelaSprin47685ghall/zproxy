@@ -160,7 +160,8 @@ export class PrefixAffinity {
   }
 
   /**
-   * Record the prefix digests one unit served. Entries shorter than
+   * Record the prefix digests one unit served. A sibling on another unit can
+   * claim its new suffix but cannot evict a live shared prefix. Entries shorter than
    * `minPrefixBytes` are ignored; an entry without a length is ignored too,
    * because it cannot be compared with another prefix.
    */
@@ -193,9 +194,12 @@ export class PrefixAffinity {
       this.store.putAffinity(digest, length, unitKey, expiresAt);
       return;
     }
+    const now = expiresAt - this.ttlMs;
+    const incumbent = this.local.get(digest);
+    if (incumbent && incumbent.expiresAt > now && incumbent.unitKey !== unitKey) return;
     this.local.delete(digest);
     this.local.set(digest, { length, unitKey, expiresAt });
-    this.#pruneLocal(expiresAt - this.ttlMs);
+    this.#pruneLocal(now);
     while (this.local.size > this.maxEntries) this.local.delete(this.local.keys().next().value);
   }
 

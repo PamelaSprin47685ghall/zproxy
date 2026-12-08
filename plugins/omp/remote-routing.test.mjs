@@ -947,3 +947,31 @@ test("router reports redacted cooling reasons and ISO nextProbeAt when every can
     router.dispose();
   }
 });
+
+test("router learns affinity only from a completed upstream response", async () => {
+  for (const [contacted, cancel, expected] of [[true, false, 1], [true, true, 0], [false, false, 0]]) {
+    const { router } = buildTestRouter({
+      candidates: [{ routeId: "lazy/test", provider: "fixture", account: "default",
+        unitKey: "fixture/default", model: "fixture/one", effort: "default" }],
+      catalogMap: {},
+      runAttemptFn: async () => ({
+        verdict: { ok: true, status: 200, source: VERDICT_SOURCE.UPSTREAM },
+        response: new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(payload));
+            if (!cancel) controller.close();
+          },
+        }), { headers: { "content-type": "text/event-stream" } }),
+        upstreamContacted: contacted,
+      }),
+    });
+    let remembered = 0;
+    router.affinity = { remember() { remembered += 1; } };
+    const response = await serveTestRouter(router);
+    expect(response.status).toBe(200);
+    expect(remembered).toBe(0);
+    if (cancel) await response.body.cancel("fixture disconnected");
+    else await response.text();
+    expect(remembered).toBe(expected);
+  }
+});

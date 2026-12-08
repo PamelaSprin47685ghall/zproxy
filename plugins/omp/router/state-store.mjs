@@ -586,7 +586,8 @@ export class StateStore {
       upsertAffinity: db.prepare(
         `INSERT INTO affinity (digest, length, unit_key, expires_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(digest) DO UPDATE SET length = excluded.length, unit_key = excluded.unit_key,
-           expires_at = excluded.expires_at`,
+           expires_at = excluded.expires_at
+         WHERE affinity.unit_key = excluded.unit_key OR affinity.expires_at <= ?`,
       ),
       pruneAffinityExpired: db.prepare("DELETE FROM affinity WHERE expires_at <= ?"),
       pruneAffinityCount: db.prepare(
@@ -1158,7 +1159,7 @@ export class StateStore {
   putAffinity(digest, length, unitKey, expiresAt) {
     if (!this.db) return;
     try {
-      this.statements.upsertAffinity.run(digest, Math.max(0, Math.floor(length)), unitKey, expiresAt);
+      this.statements.upsertAffinity.run(digest, Math.max(0, Math.floor(length)), unitKey, expiresAt, this.now());
     } catch (error) {
       this.#fail("putAffinity", error);
     }
