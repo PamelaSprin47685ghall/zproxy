@@ -259,9 +259,7 @@ test("the checked OMP patch is idempotent and rejects drift", async () => {
   const copy = await mkdtemp(join(tmpdir(), "zproxy-patch-"));
   const { mkdir } = await import("node:fs/promises");
   await mkdir(join(copy, "packages/ai/src/auth-gateway"), { recursive: true });
-  await mkdir(join(copy, "packages/ai/src/registry/oauth"), { recursive: true });
-  const files = ["packages/ai/src/auth-gateway/dispatch.ts", "packages/ai/src/auth-gateway/server.ts",
-    "packages/ai/src/registry/oauth/index.ts"];
+  const files = ["packages/ai/src/auth-gateway/dispatch.ts", "packages/ai/src/auth-gateway/server.ts"];
   for (const file of files) {
     await writeFile(join(copy, file), await readFile(join(source, file)));
   }

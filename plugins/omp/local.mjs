@@ -3,8 +3,6 @@
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodeUpstream, errorResponse, finishBody, jsonResponse } from "./local-codec.mjs";
-import { parseRecipe } from "./contract.mjs";
-import { createAgWorker } from "./ag-worker.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { createForgeWorker } from "./forge-worker.mjs";
@@ -90,7 +88,7 @@ export async function readDecodeRequest(request) {
   }
 }
 
-export async function startLocal(socket, { reasoningOrder = false, onShutdown, agWorker, maxActive = MAX_ACTIVE, maxWaiting = MAX_WAITING } = {}) {
+export async function startLocal(socket, { reasoningOrder = false, onShutdown, maxActive = MAX_ACTIVE, maxWaiting = MAX_WAITING } = {}) {
   socket = resolve(socket);
   try {
     const existing = await lstat(socket);
@@ -146,13 +144,12 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
     });
   };
   let stopping = false;
-  const ag = agWorker ?? createAgWorker({ onExit: () => { void stop(true); } });
   const forge = createForgeWorker();
   const stop = async failed => {
     if (stopping) return;
     stopping = true;
     server.stop(true);
-    await Promise.all([ag.close(), forge.close()]);
+    await forge.close();
     onShutdown?.(failed === true);
   };
   const handle = async request => {
@@ -210,29 +207,14 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, a
         return errorResponse(error instanceof Error ? error.message : "Forge failed.", 502);
       } finally { trace?.close(); }
     }
-    if (request.method === "POST" && path === "/request") {
-      if (stopping) return errorResponse("The local codec is stopping.", 503);
-      if (!ag.started) return new Response(request.body, { headers: { "content-type": "application/json" } });
-      try { return await ag.augment(request.body, request.signal); }
-      catch (error) {
-        const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
-        const raw = typeof error?.detail === "string" && error.detail ? error.detail
-          : error instanceof Error && error.message ? error.message : "";
-        const detail = raw ? extractErrorText(raw, MAX_ERROR_DETAIL_CHARS) : undefined;
-        const message = detail || "The Antigravity request context could not be restored.";
-        process.stderr.write(`zproxy-omp local /request error status=${status}: ${JSON.stringify(message)}\n`);
-        return errorResponse(message, status, detail);
-      }
-    }
     if (request.method !== "POST" || path !== "/decode") return errorResponse("Unknown local decoder route.", 404);
     if (stopping) return errorResponse("The local OMP parser is stopping.", 503);
     let release = () => {};
     let decode;
     try {
       decode = await readDecodeRequest(request);
-      const isAg = parseRecipe(decode.recipe).api === "antigravity2api";
-      if (!isAg) release = await acquire(decode.signal);
-      const response = isAg ? await ag.decode(decode, reasoningOrder) : await decodeUpstream({ ...decode, reasoningOrder });
+      release = await acquire(decode.signal);
+      const response = await decodeUpstream({ ...decode, reasoningOrder });
       return new Response(finishBody(response.body, release), { status: response.status, headers: response.headers });
     } catch (error) {
       release();

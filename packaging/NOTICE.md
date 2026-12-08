@@ -2,10 +2,9 @@
 
 This AppImage includes the zproxy NativeAOT program, Bun, the pinned Oh My Pi
 source, its production JavaScript dependencies, its Linux x86-64 native addon,
-the optional static AG2API codec worker, and the non-glibc shared libraries used
+the vendored static agy shim binary, and the non-glibc shared libraries used
 by these components. OMP support remains optional: pass `--omp` to use it.
-AG2API support must also be enabled in the remote configuration. No upstream
-account or credential is included.
+No upstream account or credential is included.
 
 The build records source revisions, download hashes, the npm lock hash, library
 package versions, and the required glibc version in
@@ -18,22 +17,10 @@ The routing engine and host bridge in `usr/lib/zproxy/omp/router` and
 snapshot of the MIT-licensed `omp-shims` project and have been reorganised and
 edited here; the provenance and license terms are recorded in
 `usr/lib/zproxy/omp/NOTICE-shims.md`.
-The AG2API worker is built from the pinned module plus additive zproxy codec
-files. The source repository and exact revision are in the build record.
-It does not start the AG2API application, account store, login flow, updater,
-or account balancer.
-The build record includes the Go toolchain pin, overlay hashes, worker hash,
-and the actual Go module versions. Their licenses and the Go notices are in
-the `ag2api` subdirectory. The image does not include the AG2API source build
-tree, a Go compiler, or a Go module cache.
 
 OMP source: https://github.com/can1357/oh-my-pi
 
 routing layer provenance (omp-shims snapshot, reorganized here): https://github.com/PamelaSprin47685ghall/omp-shims
-
-AG2API source: https://github.com/Mag1cFall/Antigravity2API
-
-Go source: https://go.googlesource.com/go
 
 Bun source and JavaScriptCore notices: https://github.com/oven-sh/bun
 

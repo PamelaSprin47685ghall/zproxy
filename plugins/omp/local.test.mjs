@@ -287,26 +287,11 @@ describe("the narrow parser contract", () => {
     expect(() => parseRecipe(recipe("openai-completions") + " ".repeat(8193))).toThrow();
   });
 
-  test("admits only the AG provider and a known public codec family", () => {
-    const base = JSON.parse(recipe("openai-completions"));
-    const ag = { ...base, api: "antigravity2api", provider: "google-antigravity", compat: { agProvider: "google" } };
-    for (const family of ["google", "anthropic", "openai"]) {
-      expect(parseRecipe(serializeRecipe({ ...ag, compat: { agProvider: family } })).compat.agProvider).toBe(family);
-    }
-    for (const invalid of [
-      { ...ag, compat: {} }, { ...ag, compat: { agProvider: "unknown" } },
-      { ...ag, provider: "other" }, { ...ag, api: "google-gemini-cli" },
-      { ...ag, compat: { agProvider: "google", projectId: "server-only" } },
-    ]) expect(() => parseRecipe(JSON.stringify(invalid))).toThrow();
-  });
-
   test("normalizes only optional nulls and tool identifier slots", () => {
-    const body = { ...chatRequest, tools: null, metadata: null, _zproxy_ag: { version: 1, messages: [] }, messages: [{ role: "assistant", content: null, tool_calls: [{ id: "long-id", type: "function", function: { name: "f", arguments: '{"tool_call_id":"opaque"}' } }] }, { role: "tool", tool_call_id: "long-id", content: "ok" }] };
+    const body = { ...chatRequest, tools: null, metadata: null, messages: [{ role: "assistant", content: null, tool_calls: [{ id: "long-id", type: "function", function: { name: "f", arguments: '{"tool_call_id":"opaque"}' } }] }, { role: "tool", tool_call_id: "long-id", content: "ok" }] };
     const normalized = normalizeOpenAIRequest("/v1/chat/completions", body);
     expect(normalized.tools).toBeUndefined();
     expect(normalized.metadata).toBeUndefined();
-    expect(normalized._zproxy_ag).toBeUndefined();
-    expect(body._zproxy_ag).toEqual({ version: 1, messages: [] });
     expect(normalized.messages[0].content).toBeNull();
     expect(normalized.messages[0].tool_calls[0].function.arguments).toBe('{"tool_call_id":"opaque"}');
     expect(normalized.messages[0].tool_calls[0].id).toBe(normalized.messages[1].tool_call_id);
@@ -570,52 +555,8 @@ test("local /request and /decode preserve real status and redacted error bodies"
   const directory = await mkdtemp(join(import.meta.dir, "local-err-"));
   const socketPath = join(directory, "local.sock");
   let server;
-  const agWorker = {
-    started: true,
-    async augment() {
-      throw Object.assign(new Error("augment failed"), {
-        status: 400,
-        detail: JSON.stringify({ error: { message: "bad capsule for owner@fixture.invalid in projects/p-1" } }),
-      });
-    },
-    async decode() {
-      throw Object.assign(new Error("decode failed"), {
-        status: 503,
-        detail: "codec unavailable for Bearer ya29.secret_decode_token_99999",
-      });
-    },
-    async close() {},
-  };
   try {
-    server = await startLocal(socketPath, { agWorker });
-    const reqRes = await fetch("http://localhost/request", {
-      unix: socketPath, method: "POST", body: "{}", headers: { "content-type": "application/json" },
-    });
-    expect(reqRes.status).toBe(400);
-    const reqBody = await reqRes.json();
-    expect(reqBody.error.message).toBe("bad capsule for *** in projects/***");
-    expect(reqBody.error.detail).toBe("bad capsule for *** in projects/***");
-
-    const original = encoder.encode(JSON.stringify({ ...chatRequest, stream: false }));
-    const agRecipe = JSON.stringify({
-      api: "antigravity2api", provider: "google-antigravity", id: "gemini-4-argon-low",
-      reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 1024, compat: { agProvider: "google" },
-    });
-    const envelope = encoder.encode(JSON.stringify({
-      version: 1, path: "/v1/chat/completions", requestBytes: original.length,
-      metadata: { decoder: "omp-response", version: 1, recipe: agRecipe },
-      status: 200, headers: [["content-type", "text/event-stream"]],
-    }));
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(envelope.length);
-    const decRes = await fetch("http://localhost/decode", {
-      unix: socketPath, method: "POST", body: Buffer.concat([length, envelope, original]),
-    });
-    expect(decRes.status).toBe(503);
-    const decBody = await decRes.json();
-    expect(decBody.error.message).toBe("codec unavailable for Bearer ***");
-    expect(decBody.error.detail).toBe("codec unavailable for Bearer ***");
-
+    server = await startLocal(socketPath);
     // Errors without an HTTP status default to 502 rather than 400.
     const badRes = await fetch("http://localhost/decode", {
       unix: socketPath, method: "POST", body: new Uint8Array([0, 0, 0, 0]),

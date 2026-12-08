@@ -50,13 +50,6 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 64_000;
 /** A JSON usage tail is bounded; the whole body is never buffered. */
 const USAGE_JSON_TAIL_CHARS = 64 * 1024;
 
-/**
- * Cloud Code hosts OMP uses for google-antigravity. models.db may record any
- * one of them, while the plugin transport may call another; the pin and the
- * verdict must match either way.
- */
-const ANTIGRAVITY_HOSTS = Object.freeze(["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"]);
-
 /** Response headers that tell a client which unit served it. */
 export const SERVED_BY_HEADERS = Object.freeze({
   unit: "x-lazy-router-unit",
@@ -1129,17 +1122,6 @@ export class LazyRouter {
         this.emit("rejected", { ...where, ...this.#describe(outcome.verdict) });
         return { failure };
       }
-      // zproxy: the official endpoint refused this request's content. The
-      // worker classifies that privately, and the pinned service answers it
-      // without cooling the account because every account would refuse the
-      // same content.
-      if (outcome.verdict?.refusal === "request") {
-        this.emit("refused", where);
-        const id = this.modelIdOf(route);
-        const reason = redactErrorText(outcome.verdict?.detail || outcome.verdict?.message || "", 1000);
-        return { response: jsonResponse(429,
-          format.errorBody(`${id}: the request was refused by the provider${reason ? `: ${reason}` : ""}`, "rate_limit_error")) };
-      }
       this.emit("attempt-failed", { ...where, try: tries, failure: kind, ...this.#describe(outcome.verdict) });
       if (kind === FAILURE.REQUEST || kind === FAILURE.ADAPTER) {
         return { failure };
@@ -1239,9 +1221,6 @@ export class LazyRouter {
     try {
       const url = new URL(text);
       const hosts = new Set([url.hostname]);
-      if (candidate.provider === "google-antigravity") {
-        for (const host of ANTIGRAVITY_HOSTS) hosts.add(host);
-      }
       return { hosts: [...hosts], paths: [url.pathname], allowHttp: url.protocol === "http:" };
     } catch {
       return { hosts: [], paths: [], allowHttp: false };

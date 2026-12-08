@@ -1,8 +1,7 @@
 // Account directory: enabled credentials plus the live tier of each account.
 //
-// agent.db rows do not carry a plan tier. Two providers publish it elsewhere:
-//   - openai-codex: the ChatGPT plan is a JWT claim of the OAuth token;
-//   - google-antigravity: loadCodeAssist reports the paid/current tier.
+// agent.db rows do not carry a plan tier. openai-codex publishes it elsewhere:
+//   - openai-codex: the ChatGPT plan is a JWT claim of the OAuth token.
 // A resolver caches a known tier for `tierRefreshMs` and keeps the last known
 // value when a lookup fails. The account list itself is rechecked every
 // `recheckMs`, so a new login joins its tier without a restart.
@@ -10,22 +9,17 @@
 // The directory never returns a secret. The router uses the row id to pin one
 // attempt; the label never includes the id, e-mail, or key.
 
-import { withCredentialPin } from "../shim/contracts.mjs";
 
 /** Re-read a known tier this often. */
 export const TIER_REFRESH_MS = 21_600_000;
 /** Look for new, removed, or unresolved accounts this often. */
 export const TIER_RECHECK_MS = 60_000;
 /** Give up on one tier lookup after this long. */
-export const TIER_LOOKUP_TIMEOUT_MS = 15_000;
 
 /** The OpenAI OAuth claim that carries the ChatGPT plan. */
 const OPENAI_AUTH_CLAIM = "https://api.openai.com/auth";
 /** Cloud Code Assist endpoint that reports the Google AI subscription. */
-export const CODE_ASSIST_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const LOAD_CODE_ASSIST_PATH = "/v1internal:loadCodeAssist";
 /** Without this client user agent, loadCodeAssist omits the account's tiers. */
-const CODE_ASSIST_USER_AGENT = "antigravity";
 
 /** "g1-ultra-tier" -> "ultra", "Plus" -> "plus". */
 export function normalizeTier(raw) {
@@ -64,40 +58,6 @@ export async function resolveAccountTier(row, { credentials, fetch, refresh = fa
     const credential = await credentials.resolve("openai-codex", { id: row.id });
     if (!credential?.secret) return undefined;
     return normalizeTier(decodeJwtPayload(credential.secret)?.[OPENAI_AUTH_CLAIM]?.chatgpt_plan_type);
-  }
-  if (row.provider === "google-antigravity") {
-    let credential = await credentials.resolve("google-antigravity", { id: row.id });
-    if (!credential?.secret) return undefined;
-    if (
-      refresh &&
-      Number.isFinite(credential.expiresAt) &&
-      credential.expiresAt > 0 &&
-      now() >= credential.expiresAt - 120_000
-    ) {
-      const fresh = await credentials.refresh(row.id, { timeoutMs: TIER_LOOKUP_TIMEOUT_MS });
-      if (fresh?.secret) {
-        credential = { ...credential, secret: fresh.secret, expiresAt: fresh.expiresAt ?? credential.expiresAt };
-      }
-    }
-    const response = await withCredentialPin(
-      { provider: "google-antigravity", credentialId: row.id, secret: credential.secret },
-      () =>
-        fetch(`${CODE_ASSIST_ENDPOINT}${LOAD_CODE_ASSIST_PATH}`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${credential.secret}`,
-            "content-type": "application/json",
-            "user-agent": CODE_ASSIST_USER_AGENT,
-          },
-          body: JSON.stringify({
-            metadata: { ideType: "ANTIGRAVITY", platform: "PLATFORM_UNSPECIFIED", pluginType: "GEMINI" },
-          }),
-          signal: AbortSignal.timeout(TIER_LOOKUP_TIMEOUT_MS),
-        }),
-    );
-    if (!response.ok) throw new Error(`loadCodeAssist answered ${response.status}`);
-    const answer = await response.json();
-    return normalizeTier(answer?.paidTier?.id ?? answer?.currentTier?.id);
   }
   return normalizeTier(row.tier);
 }
@@ -220,7 +180,6 @@ export class AccountDirectory {
       tier = await resolveAccountTier(row, {
         credentials: this.credentials,
         fetch: this.fetch,
-        refresh: provider === "google-antigravity",
         now: this.now,
       });
     } catch (error) {

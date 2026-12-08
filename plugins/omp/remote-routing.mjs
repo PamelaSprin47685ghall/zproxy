@@ -33,7 +33,7 @@ const PRIVATE_METADATA = "x-zproxy-private-metadata";
 const PRIVATE_PROBE = "x-zproxy-private-probe";
 const utf8 = new TextEncoder();
 
-export const AG_PROVIDER = "google-antigravity";
+export const AG_PROVIDER = "antigravity-cli";
 
 /**
  * How long one account-level upstream refusal benches the whole account.
@@ -294,7 +294,7 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
     // Only inject while a schedulable account exists, so an account-less provider
     // keeps answering through the gateway (401) instead of the router (503).
     const injected = planWithDirectRoutes(loaded.routes,
-      config.antigravity2api && antigravityAccounts() ? registry.getAll("chat") : []);
+      antigravityAccounts() ? registry.getAll("chat") : []);
     planData = { ...loaded, routes: injected.routes,
       maxInFlight: { ...loaded.maxInFlight, ...settings.maxInFlight } };
     const fresh = new ComposedPolicy(planData);
@@ -308,11 +308,11 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
       return prioritizeDirectAccounts(candidates, resolveModel(route),
         storage.credentials.list(AG_PROVIDER));
     };
-    if (config.antigravity2api) {
+    {
       const limit = fresh.maxInFlight.bind(fresh);
       fresh.maxInFlight = (unit) => {
         const key = typeof unit === "string" ? unit : unit?.key ?? unit?.provider;
-        return typeof key === "string" && /^google-antigravity(?:$|[/#])/.test(key)
+        return typeof key === "string" && /^antigravity-cli(?:$|[/#])/.test(key)
           ? 0 : limit(unit);
       };
     }
@@ -433,7 +433,7 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
             ? `${resolved.provider}/${resolved.id}` : undefined;
           // The catalog and the credential list both move. Recompile whenever the
           // injected set disagrees with whether an account can serve right now.
-          const hasAccounts = config.antigravity2api && antigravityAccounts();
+          const hasAccounts = antigravityAccounts();
           if (candidate !== undefined && (directModels.has(candidate)
             ? !hasAccounts : hasAccounts && !router.handles(candidate))) {
             installPolicy();

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { createRemoteGateway } from "./remote.mjs";
-import { acquireProviderOptIn } from "./remote-opt-in.mjs";
 import { excludeBlockedAccounts, unpackRoutingResponse, packRoutingResponse, prioritizeDirectAccounts,
   antigravitySchedulable, planWithDirectRoutes, dropPrivateHeaders,
   planProvidersOfRoutes, createAccountCooldowns } from "./remote-routing.mjs";
@@ -57,7 +56,6 @@ test("a second refusal extends the bench and a shorter one cannot cut it", () =>
   now += 1_000;
   expect(cooldowns.blocked("provider", 7)).toBe(false);
 });
-
 
 const encoder = new TextEncoder();
 const payload = 'data: {"choices":[{"index":0,"delta":{"content":"raw answer"},"finish_reason":null}]}\n\n'
@@ -284,54 +282,6 @@ test("lazy router fails over past 200 SSE monthly-usage and insufficient-credits
   }
 }, 20000);
 
-test("the private IPC hop carries the refusal classification and nothing else", async () => {
-  // The Go child sets the classification on an official rejection, and this is
-  // the only hop between it and the adapter. The allowlist must pass that one
-  // header and drop every other child header, so no upstream header can reach
-  // the adapter and no worker text can reach a caller.
-  const { createAgWorker } = await import("./ag-worker.mjs");
-  const { spyOn } = await import("bun:test");
-  const encoder = new TextEncoder();
-  let server;
-  let exiting;
-  const previous = process.env.TMPDIR;
-  process.env.TMPDIR = import.meta.dir;
-  const spawn = spyOn(Bun, "spawn").mockImplementation(args => {
-    server = Bun.serve({
-      unix: args[2],
-      fetch(request) {
-        const path = new URL(request.url).pathname;
-        if (path !== "/official-send") return new Response(null, { status: 404 });
-        return new Response("data: {}\n\n", { headers: { "content-type": "text/event-stream",
-          "x-zproxy-refusal": "request", "retry-after": "9", "x-account-secret": "server-only" } });
-      },
-    });
-    return {
-      exitCode: null,
-      stdout: new ReadableStream({ start(target) { target.enqueue(encoder.encode("READY\n")); target.close(); } }),
-      stderr: new ReadableStream({ start(target) { target.close(); } }),
-      exited: new Promise(resolve => { exiting = resolve; }),
-      kill() { exiting(0); },
-    };
-  });
-  const worker = createAgWorker({ binary: "/fixture/codec" });
-  try {
-    const response = await worker.officialSend({ version: 1, handle: "h",
-      body: { project: "", model: "m", requestType: "agent", request: {} } });
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-zproxy-refusal")).toBe("request");
-    expect(response.headers.get("retry-after")).toBe("9");
-    expect(response.headers.get("x-account-secret")).toBeNull();
-    await response.body.cancel();
-  } finally {
-    await worker.close();
-    server?.stop(true);
-    spawn.mockRestore();
-    if (previous === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previous;
-  }
-}, 10000);
-
 test("direct AG scheduling prefers eligible fresh accounts and skips inaccessible accounts", () => {
   const candidates = [1, 2, 3, 4].map(account => ({ account }));
   const credentials = [
@@ -345,81 +295,36 @@ test("direct AG scheduling prefers eligible fresh accounts and skips inaccessibl
 });
 
 test("direct route injection keeps a configured route and ignores an unschedulable model", () => {
-  const configuredRoutes = { "google-antigravity/kept": { graph: { type: "fallback", children: [
+  const configuredRoutes = { "antigravity-cli/kept": { graph: { type: "fallback", children: [
     { type: "model", model: "fixture/one" }, { type: "model", model: "fixture/two" },
   ] } } };
   const models = [
-    { provider: "google-antigravity", id: "kept", contextWindow: 1000, maxTokens: 100 },
-    { provider: "google-antigravity", id: "added", contextWindow: 2000, maxTokens: 200 },
-    { provider: "google-antigravity", id: "no-window", maxTokens: 200 },
-    { provider: "google-antigravity", id: "zero-tokens", contextWindow: 2000, maxTokens: 0 },
+    { provider: "antigravity-cli", id: "kept", contextWindow: 1000, maxTokens: 100 },
+    { provider: "antigravity-cli", id: "added", contextWindow: 2000, maxTokens: 200 },
+    { provider: "antigravity-cli", id: "no-window", maxTokens: 200 },
+    { provider: "antigravity-cli", id: "zero-tokens", contextWindow: 2000, maxTokens: 0 },
     { provider: "other", id: "ignored", contextWindow: 2000, maxTokens: 200 },
   ];
   expect(antigravitySchedulable(models[2])).toBe(false);
   expect(antigravitySchedulable(models[3])).toBe(false);
   const injected = planWithDirectRoutes(configuredRoutes, models);
   // A configured route keeps its graph: the plan, not the catalog, decides it.
-  expect(injected.routes["google-antigravity/kept"].graph.type).toBe("fallback");
-  expect(injected.direct.has("google-antigravity/kept")).toBe(false);
-  expect(injected.routes["google-antigravity/added"]).toEqual({
+  expect(injected.routes["antigravity-cli/kept"].graph.type).toBe("fallback");
+  expect(injected.direct.has("antigravity-cli/kept")).toBe(false);
+  expect(injected.routes["antigravity-cli/added"]).toEqual({
     contextWindow: 2000, maxOutputTokens: 200,
-    graph: { type: "model", model: "google-antigravity/added" },
+    graph: { type: "model", model: "antigravity-cli/added" },
   });
-  expect([...injected.direct]).toEqual(["google-antigravity/added"]);
+  expect([...injected.direct]).toEqual(["antigravity-cli/added"]);
   // An injected direct route stays callable by name but is never advertised.
-  expect([...injected.hidden]).toEqual(["google-antigravity/added"]);
+  expect([...injected.hidden]).toEqual(["antigravity-cli/added"]);
   // A model the catalog gains later joins its own route on the next compile.
   const later = planWithDirectRoutes(configuredRoutes, [...models,
-    { provider: "google-antigravity", id: "late", contextWindow: 4000, maxTokens: 400 }]);
-  expect([...later.direct].sort()).toEqual(["google-antigravity/added", "google-antigravity/late"]);
-  expect([...later.hidden].sort()).toEqual(["google-antigravity/added", "google-antigravity/late"]);
-  expect([...planProvidersOfRoutes(later)].sort()).toEqual(["fixture", "google-antigravity"]);
+    { provider: "antigravity-cli", id: "late", contextWindow: 4000, maxTokens: 400 }]);
+  expect([...later.direct].sort()).toEqual(["antigravity-cli/added", "antigravity-cli/late"]);
+  expect([...later.hidden].sort()).toEqual(["antigravity-cli/added", "antigravity-cli/late"]);
+  expect([...planProvidersOfRoutes(later)].sort()).toEqual(["antigravity-cli", "fixture"]);
 });
-
-test("a direct Antigravity model without a schedulable account is never taken over by the router", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "zproxy-ag-no-account-"));
-  let gateway;
-  try {
-    const modelsFile = join(folder, "models.yml");
-    // The catalog publishes the model, but auth.db holds no Antigravity credential.
-    await writeFile(modelsFile, JSON.stringify({ providers: { "google-antigravity": {
-      api: "google-generative-ai", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
-      models: [{ id: "gemini-fixture", name: "Fixture", reasoning: false, input: ["text"],
-        contextWindow: 8192, maxTokens: 1024,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-    } } }));
-    await writeFile(join(folder, "routes.json"), JSON.stringify({ contextWindow: 8192,
-      maxOutputTokens: 1024, peakWindows: [{ from: "00:00", to: "24:00" }], routes: {} }));
-    const shimsConfig = join(folder, "shims.json");
-    await writeFile(shimsConfig, JSON.stringify({ version: 2,
-      stateDbPath: join(folder, "routing.db"),
-      features: { "lazy-router": { enabled: true, routesFile: "routes.json", store: "memory",
-        headerTimeoutMs: 3000 }, "plugin-bridge": { enabled: false },
-      "kiro-credential-sync": { enabled: false } } }));
-    let upstreamCalls = 0;
-    gateway = await createRemoteGateway({ version: 1, antigravity2api: true, discovery: "offline",
-      authDatabase: join(folder, "auth.db"), modelsFile, shimsConfig,
-      headerTimeoutMs: 1000, idleTimeoutMs: 1000 }, {
-      agWorker: { async prepare() { throw new Error("no account may reach the codec"); },
-        close() {} },
-      async fetch() { upstreamCalls++; return new Response("unexpected"); },
-    });
-    const response = await gateway.handle(new Request("http://private/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-zproxy-user-id": "b".repeat(32),
-        "x-zproxy-user-nickname": Buffer.from("Fixture").toString("base64url") },
-      body: JSON.stringify({ model: "google-antigravity/gemini-fixture", stream: true,
-        messages: [{ role: "user", content: "hello" }] }),
-    }));
-    const text = await response.text();
-    // The gateway answers for the missing credential; no lazy route may claim it.
-    expect(response.status).toBe(401);
-    expect(text).not.toContain("lazy_router_unavailable");
-    expect(text).not.toContain("no healthy candidate");
-    expect(upstreamCalls).toBe(0);
-  } finally { await gateway?.close(); await rm(folder, { recursive: true, force: true }); }
-}, 20000);
-
 
 test("a direct provider 402 is retried once and then kept as 402", async () => {
   const folder = await mkdtemp(join(tmpdir(), "zproxy-direct-402-"));
@@ -501,186 +406,11 @@ test("configured rating weights select the upstream model through the gateway", 
   } finally { server.stop(true); await rm(folder, { recursive: true, force: true }); }
 }, 20000);
 
-/**
- * Build one direct Antigravity gateway over two stored accounts.
- *
- * A fixed private codec stands in for the Go child: it derives no device and
- * reaches no upstream, and each test decides what its send answers.
- */
-async function agGateway(folder, send) {
-  const { AuthStorage } = await import("@oh-my-pi/pi-ai/auth-storage");
-  const authDatabase = join(folder, "auth.db");
-  const storage = await AuthStorage.create(authDatabase);
-  await storage.credentials.set("google-antigravity", [
-    { type: "oauth", access: "first-test-access", refresh: "first-test-refresh",
-      expires: Date.now() + 3600000, projectId: "first-project", email: "first@fixture.invalid" },
-    { type: "oauth", access: "second-test-access", refresh: "second-test-refresh",
-      expires: Date.now() + 3600000, projectId: "second-project", email: "second@fixture.invalid" },
-  ]);
-  storage.close();
-  const id = "gemini-3.8-flash";
-  const modelsFile = join(folder, "models.yml");
-  await writeFile(modelsFile, JSON.stringify({ providers: { "google-antigravity": {
-    api: "google-generative-ai", auth: "oauth", baseUrl: "http://ag-fixture.invalid",
-    models: [{ id, reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 2048,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  } } }));
-  await writeFile(join(folder, "routes.json"), JSON.stringify({ contextWindow: 8192, maxOutputTokens: 2048,
-    peakWindows: [{ from: "00:00", to: "24:00" }],
-    routes: { "lazy/ag": { displayName: "AG", graph: { type: "model", model: `google-antigravity/${id}` } } } }));
-  const shimsConfig = join(folder, "shims.json");
-  await writeFile(shimsConfig, JSON.stringify({ version: 2, stateDbPath: join(folder, "routing.db"),
-    features: { "lazy-router": { enabled: true, routesFile: "routes.json", store: "memory",
-      headerTimeoutMs: 3000 }, "plugin-bridge": { enabled: false },
-    "kiro-credential-sync": { enabled: false } } }));
-  const device = { os: "linux", arch: "x64", user_name: "first", app_data_dir: "/home/first/.gemini/antigravity",
-    time_zone: "UTC", installation_id: "fixture-installation" };
-  const encoder = new TextEncoder();
-  const body = 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fixture answer"}]}}]}}\n\n'
-    + 'data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\n\n';
-  return createRemoteGateway({ version: 1, antigravity2api: true, discovery: "offline", authDatabase,
-    modelsFile, shimsConfig, headerTimeoutMs: 1000, idleTimeoutMs: 1000 }, {
-    agWorker: {
-      started: false,
-      async device(email) { return { ...device, user_name: email.split("@")[0] }; },
-      async officialPrepare(value) {
-        return { body: { project: value.project, model: value.model.id, requestType: "agent",
-          request: { contents: [] } } };
-      },
-      async officialSend(value, options) {
-        return send({ ...value, signal: options?.signal });
-      },
-      async close() {},
-    },
-  });
-}
-
 /** The one direct Antigravity request every classification test sends. */
-function agRequest(id) {
-  return new Request("http://private/v1/chat/completions", { method: "POST",
-    headers: { "content-type": "application/json", "x-zproxy-user-id": "c".repeat(32),
-      "x-zproxy-user-nickname": Buffer.from("Fixture").toString("base64url") },
-    body: JSON.stringify({ model: `google-antigravity/${id}`, stream: true, reasoning_effort: "low",
-      messages: [{ role: "user", content: "hello" }] }) });
-}
-
-const agStream = () => new Response('data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fixture answer"}]}}]}}\n\n',
-  { headers: { "content-type": "text/event-stream" } });
-
-test("a request-content refusal keeps one account and answers the caller 429", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "zproxy-ag-refusal-"));
-  const release = acquireProviderOptIn("google-antigravity");
-  let gateway;
-  const sent = [];
-  try {
-    gateway = await agGateway(folder, value => {
-      sent.push(value.accessToken);
-      // The Go child's private classification of a request-content refusal.
-      return Response.json({ error: { type: "rate_limit_error", message: "the official upstream rejected the request" } },
-        { status: 429, headers: { "x-zproxy-refusal": "request" } });
-    });
-    const response = await gateway.handle(agRequest("gemini-3.8-flash"));
-    expect(response.status).toBe(429);
-    // One account, one attempt: a refusal is about the request, not the account.
-    expect(sent).toEqual(["first-test-access"]);
-    // Keep the private classification header internal, but return the error body.
-    expect(response.headers.has("x-zproxy-refusal")).toBe(false);
-    const text = await response.text();
-    expect(text).toContain("the official upstream rejected the request");
-    expect(text).not.toContain("first-project");
-    expect(text).not.toContain("fixture.invalid");
-  } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
-}, 20000);
-
-test("a genuine quota 429 still fails over to the next account and cools for 30 minutes", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "zproxy-ag-quota-"));
-  const release = acquireProviderOptIn("google-antigravity");
-  let gateway;
-  const sent = [];
-  try {
-    gateway = await agGateway(folder, value => {
-      sent.push(value.accessToken);
-      // A quota rejection names no refusal: the account is spent, so the router
-      // must keep its account-status path and try the next account.
-      if (sent.length === 1) {
-        return Response.json({ error: { type: "insufficient_quota",
-          message: "the official upstream rejected the request" } }, { status: 429 });
-      }
-      return agStream();
-    });
-    const before = Date.now();
-    const response = await gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST",
-      headers: { "content-type": "application/json", "x-zproxy-user-id": "c".repeat(32),
-        "x-zproxy-user-nickname": Buffer.from("Fixture").toString("base64url") },
-      body: JSON.stringify({ model: "lazy/ag", stream: true, reasoning_effort: "low",
-        messages: [{ role: "user", content: "hello" }] }) }));
-    expect(response.status).toBe(200);
-    await response.arrayBuffer();
-    expect(sent).toEqual(["first-test-access", "second-test-access"]);
-    const snapshot = JSON.parse(gateway.statusSnapshot());
-    const units = snapshot.routes.flatMap(route => (route.channels ?? []).flatMap(channel => channel.units ?? []));
-    const benched = units.find(unit => unit.health === "cooling");
-    expect(benched).toBeDefined();
-    expect(benched.reason).toBe("quota: gateway 429 Too Many Requests");
-    expect(Date.parse(benched.nextProbeAt) - before).toBeGreaterThanOrEqual(29 * 60_000);
-  } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
-}, 20000);
 
 // An account the upstream withdrew is benched for the whole account, not just
 // for the model of that one attempt: the first request fails over to the other
 // account, and every later request of any model skips the benched one.
-test("an account-level refusal benches the whole account for later requests", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "zproxy-ag-blocked-"));
-  const release = acquireProviderOptIn("google-antigravity");
-  let gateway;
-  const sent = [];
-  try {
-    gateway = await agGateway(folder, value => {
-      sent.push(value.accessToken);
-      if (value.accessToken === "first-test-access") {
-        return Response.json({ error: { type: "upstream_error",
-          message: "the official upstream rejected the request" } },
-        { status: 403, headers: { "x-zproxy-refusal": "blocked" } });
-      }
-      return agStream();
-    });
-    const first = await gateway.handle(agRequest("gemini-3.8-flash"));
-    expect(first.status).toBe(200);
-    await first.arrayBuffer();
-    expect(sent).toEqual(["first-test-access", "second-test-access"]);
-    // A later request never selects the benched account again, and its refusal
-    // never reaches the caller.
-    const second = await gateway.handle(agRequest("gemini-3.8-flash"));
-    expect(second.status).toBe(200);
-    await second.arrayBuffer();
-    expect(sent).toEqual(["first-test-access", "second-test-access", "second-test-access"]);
-    expect(second.headers.has("x-zproxy-refusal")).toBe(false);
-  } finally { await gateway?.close(); release(); await rm(folder, { recursive: true, force: true }); }
-}, 20000);
-
-test("a refusal classification on an ordinary answer changes nothing", async () => {
-  // The header is authoritative only for the 429 refusal it describes. A
-  // successful answer that carried it (a broken peer, not a real one) must be
-  // passed through untouched.
-  const response = dropPrivateHeaders(new Response("data: {}\n\n", { status: 200,
-    headers: { "content-type": "text/event-stream", "x-zproxy-refusal": "request" } }));
-  expect(response.status).toBe(200);
-  expect(response.headers.has("x-zproxy-refusal")).toBe(false);
-  expect(await response.text()).toBe("data: {}\n\n");
-  const untouched = new Response("plain", { status: 200, headers: { "content-type": "text/plain" } });
-  expect(dropPrivateHeaders(untouched)).toBe(untouched);
-});
-
-test("only 429 answers are classified, and their text never leaves the process", async () => {
-  // A 403 with a reasonless body and a RetryInfo-less 400 are not the refusal
-  // the worker reports, so neither is treated as one.
-  for (const [status, headers] of [[403, { "x-zproxy-refusal": "request" }], [400, {}]]) {
-    const response = dropPrivateHeaders(new Response(JSON.stringify({ error: { message: "private body" } }),
-      { status, headers: { "content-type": "application/json", ...headers } }));
-    expect(response.status).toBe(status);
-    expect(await response.text()).not.toContain("x-zproxy-refusal");
-  }
-});
 
 function buildTestRouter({ candidates, catalogMap, runAttemptFn, nowMs = Date.UTC(2026, 11, 1, 0, 0, 0) }) {
   const health = new HealthRegistry({ now: () => nowMs });
@@ -730,17 +460,17 @@ test("router avoids duplicate provider prefix, skips same model on local 400, an
   const called = [];
   const { router } = buildTestRouter({
     candidates: [
-      { routeId: "lazy/test", provider: "google-antigravity", account: 1, unitKey: "google-antigravity/a1", model: "google-antigravity/gemini-4-argon", effort: "default" },
-      { routeId: "lazy/test", provider: "google-antigravity", account: 2, unitKey: "google-antigravity/a2", model: "google-antigravity/gemini-4-argon", effort: "default" },
+      { routeId: "lazy/test", provider: "antigravity-cli", account: 1, unitKey: "antigravity-cli/a1", model: "antigravity-cli/gemini-4-argon", effort: "default" },
+      { routeId: "lazy/test", provider: "antigravity-cli", account: 2, unitKey: "antigravity-cli/a2", model: "antigravity-cli/gemini-4-argon", effort: "default" },
       { routeId: "lazy/test", provider: "backup", account: "default", unitKey: "backup/default", model: "bare-model", effort: "default" },
     ],
     catalogMap: {
-      "google-antigravity/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+      "antigravity-cli/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
       "bare-model": { contextWindow: 128_000, input: ["text"], baseUrl: "http://backup.invalid" },
     },
     runAttemptFn: async (attempt) => {
       called.push(`${attempt.unit.key}:${attempt.model}`);
-      if (attempt.provider === "google-antigravity") {
+      if (attempt.provider === "antigravity-cli") {
         // Uncontacted local 400 must NOT short-circuit other providers, but skips repeat accounts of the same model.
         return {
           verdict: {
@@ -768,10 +498,10 @@ test("router avoids duplicate provider prefix, skips same model on local 400, an
   try {
     const response = await serveTestRouter(router);
     expect(response.status).toBe(503);
-    expect(called).toEqual(["google-antigravity/a1:google-antigravity/gemini-4-argon", "backup/default:bare-model"]);
+    expect(called).toEqual(["antigravity-cli/a1:antigravity-cli/gemini-4-argon", "backup/default:bare-model"]);
     const text = (await response.json()).error.message;
-    expect(text).toContain("google-antigravity/gemini-4-argon");
-    expect(text).not.toContain("google-antigravity/google-antigravity/");
+    expect(text).toContain("antigravity-cli/gemini-4-argon");
+    expect(text).not.toContain("antigravity-cli/antigravity-cli/");
     expect(text).toContain("backup/bare-model");
     expect(text).toContain("local projection rejected");
     expect(text).toContain("backup overloaded");
@@ -921,16 +651,16 @@ test("router reports redacted cooling reasons and ISO nextProbeAt when every can
   const { router, health } = buildTestRouter({
     nowMs,
     candidates: [
-      { routeId: "lazy/test", provider: "google-antigravity", account: 1, unitKey: "google-antigravity/a1", model: "google-antigravity/gemini-4-argon", effort: "default" },
+      { routeId: "lazy/test", provider: "antigravity-cli", account: 1, unitKey: "antigravity-cli/a1", model: "antigravity-cli/gemini-4-argon", effort: "default" },
     ],
     catalogMap: {
-      "google-antigravity/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+      "antigravity-cli/gemini-4-argon": { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
     },
     runAttemptFn: async () => {
       throw new Error("cooling candidate must not be invoked");
     },
   });
-  health.markDead("google-antigravity/a1", "google-antigravity/gemini-4-argon", {
+  health.markDead("antigravity-cli/a1", "antigravity-cli/gemini-4-argon", {
     reason: "quota: upstream 429 for hidden@example.com",
     until: untilMs,
   });
@@ -938,8 +668,8 @@ test("router reports redacted cooling reasons and ISO nextProbeAt when every can
     const response = await serveTestRouter(router);
     expect(response.status).toBe(503);
     const message = (await response.json()).error.message;
-    expect(message).toContain("google-antigravity/gemini-4-argon");
-    expect(message).not.toContain("google-antigravity/google-antigravity/");
+    expect(message).toContain("antigravity-cli/gemini-4-argon");
+    expect(message).not.toContain("antigravity-cli/antigravity-cli/");
     expect(message).toContain("quota: upstream 429");
     expect(message).toContain(`until ${new Date(untilMs).toISOString()}`);
     expect(message).not.toContain("hidden@example.com");

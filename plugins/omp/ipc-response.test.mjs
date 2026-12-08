@@ -56,7 +56,7 @@ test("private short JSON responses stay chunked through passthrough, augmentatio
     if (path === "/passthrough") response = new Response(request.body, { headers: { "content-type": "application/json" } });
     else {
       const value = await request.json();
-      if (path === "/augment") response = Response.json({ ...value, _zproxy_ag: { version: 1, messages: [] } });
+      if (path === "/augment") response = Response.json({ ...value, augmented: true });
       else response = Response.json({ error: "fixture rejection" }, { status: 400,
         headers: { "retry-after": "1", "x-private-secret": "must-stay-private" } });
     }
@@ -71,7 +71,7 @@ test("private short JSON responses stay chunked through passthrough, augmentatio
       const path = paths[index];
       expect(head).toStartWith(`HTTP/1.1 ${path.endsWith("error") ? 400 : 200} `);
       if (path === "/passthrough") expect(body).toBe(original);
-      else if (path === "/augment") expect(JSON.parse(body)).toEqual({ ...JSON.parse(original), _zproxy_ag: { version: 1, messages: [] } });
+      else if (path === "/augment") expect(JSON.parse(body)).toEqual({ ...JSON.parse(original), augmented: true });
       else expect(JSON.parse(body)).toEqual({ error: "fixture rejection" });
       if (path === "/remote-error") {
         expect(head.toLowerCase()).toContain("retry-after: 1");

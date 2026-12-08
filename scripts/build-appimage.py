@@ -125,32 +125,14 @@ def copy_plugin(destination):
         ignored_names = {".git", ".cache", "__pycache__"}
         if Path(directory) == PLUGIN:
             ignored_names.update(set(names) - included)
-        if Path(directory) == PLUGIN / "vendor":
-            ignored_names.add("ag2api")  # Go uses the compiled worker, not its source tree.
         return ignored_names.intersection(names)
 
     shutil.copytree(PLUGIN, destination, symlinks=True, ignore=ignored)
     (destination / "bin").mkdir()
     (destination / "bin/bun").symlink_to(os.path.relpath(destination.parents[2] / "bin/bun", destination / "bin"))
-    copy_file(PLUGIN / "bin/zproxy-ag", destination / "bin/zproxy-ag")
-
-
-def checked_ag_worker():
-    metadata = PLUGIN / "bin/zproxy-ag.bundle.json"
-    if not metadata.is_file():
-        raise RuntimeError("Run scripts/prepare-ag2api.py to build the codec worker first.")
-    manifest = json.loads(metadata.read_text())
-    if not manifest["static"] or manifest["workerSha256"] != sha256(PLUGIN / "bin/zproxy-ag"):
-        raise RuntimeError("The AG2API codec binary does not match its build record.")
-    overlay = PLUGIN / "ag2api"
-    actual = {path.relative_to(overlay).as_posix(): sha256(path) for path in sorted(overlay.rglob("*.go"))}
-    if actual != manifest["overlaySha256"]:
-        raise RuntimeError("The AG2API codec overlay changed after its last build.")
-    notices = PLUGIN / "bin/zproxy-ag-licenses"
-    actual = {path.relative_to(notices).as_posix(): sha256(path) for path in sorted(notices.rglob("*")) if path.is_file()}
-    if actual != manifest["licenseSha256"]:
-        raise RuntimeError("The AG2API codec licenses do not match the build record.")
-    return manifest
+    # The vendored agy shim is the PI_AGY_PATH target the remote process rewrites
+    # the OMP system prompt through. See agy-shim/agy-shim.mjs.
+    copy_file(PLUGIN / "bin/agy-shim", destination / "bin/agy-shim")
 
 
 def check_links(appdir):
@@ -167,7 +149,6 @@ def copy_notices(lock, cache, appdir, dotnet_root):
     destination = appdir / "usr/share/licenses/zproxy-omp"
     copy_file(PLUGIN / "vendor/omp/LICENSE", destination / "OMP-LICENSE")
     copy_file(PLUGIN / "NOTICE-shims.md", destination / "omp-shims-NOTICE.md")
-    shutil.copytree(PLUGIN / "bin/zproxy-ag-licenses", destination / "ag2api")
     for key, name in (("bunLicense", "Bun-LICENSE.md"), ("appImageRuntimeLicense", "AppImage-runtime-LICENSE")):
         copy_file(download(lock[key], cache / name), destination / name)
     for name in ("LICENSE.txt", "ThirdPartyNotices.txt"):
@@ -207,10 +188,10 @@ def main():
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error("--binary must be the published NativeAOT executable.")
     lock = read_lock()
-    for name, script in (("omp", "prepare-omp.py"), ("ag2api", "prepare-ag2api.py")):
-        if not (PLUGIN / "vendor" / name / "SOURCE_COMMIT").is_file():
-            raise RuntimeError(f"Run scripts/{script} for the newest {name} revision first.")
-    ag_worker = checked_ag_worker()
+    if not (PLUGIN / "vendor/omp/SOURCE_COMMIT").is_file():
+        raise RuntimeError("Run scripts/prepare-omp.py for the newest omp revision first.")
+    if not (PLUGIN / "bin/agy-shim").is_file():
+        raise RuntimeError("Run scripts/prepare-omp.py to compile the agy shim first.")
     bun = PLUGIN / "bin/bun"
     if not bun.is_file():
         raise RuntimeError("Run scripts/prepare-omp.py to install Bun first.")
@@ -238,7 +219,7 @@ def main():
         copy_plugin(plugin)
         license_dir = copy_notices(lock, cache, appdir, dotnet_root.resolve())
         addons = list((plugin / "node_modules/@oh-my-pi/pi-natives-linux-x64").glob("*.node"))
-        binaries = [appdir / "usr/bin/ZProxy", appdir / "usr/bin/bun", plugin / "bin/zproxy-ag", *addons]
+        binaries = [appdir / "usr/bin/ZProxy", appdir / "usr/bin/bun", plugin / "bin/agy-shim", *addons]
         libraries, platform = bundle_libraries(appdir, binaries, license_dir)
         binaries.extend((appdir / "usr/lib/zproxy/lib").iterdir())
         manifest = {
@@ -250,12 +231,10 @@ def main():
             "zproxySha256": sha256(binary),
             "bunSha256": sha256(bun),
             "nativeAddonSha256": {path.name: sha256(path) for path in addons},
-            "ag2apiWorker": ag_worker,
             "upstream": {
                 "config": lock,
                 "ompCommit": read_source_commit(PLUGIN / "vendor/omp"),
                 "ompVersion": json.loads((PLUGIN / "vendor/omp/package.json").read_text()).get("version"),
-                "ag2apiCommit": read_source_commit(PLUGIN / "vendor/ag2api"),
                 "bunVersion": output([bun, "--version"]).strip(),
             },
             "npmLockSha256": sha256(PLUGIN / "bun.lock"),

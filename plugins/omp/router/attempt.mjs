@@ -8,9 +8,7 @@
 //     what the router decides on;
 //   - stops further provider calls once the attempt has failed, so the
 //     gateway's own retries cannot outrun the router's failover;
-//   - writes the attempt's effort into provider bodies whose plugin drops it;
-//   - re-sanitizes every Antigravity body, including retries and continuation
-//     replays, and leaves a clean body byte-identical.
+//   - writes the attempt's effort into provider bodies whose plugin drops it.
 //
 // A call to any other host passes through untouched and cannot settle the
 // verdict. Credentials never leave the allowlist.
@@ -21,7 +19,6 @@ import { extractErrorText } from "../error-redact.mjs";
 import { matchHttpsHost, report } from "../shim/contracts.mjs";
 import { requestBody, requestUrl, withRequestBody } from "../shim/outbound.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
-import { providerOf, sanitizeAntigravityBody } from "./formats.mjs";
 import { withUpstreamEffort } from "./upstream-effort.mjs";
 
 /** Where an attempt's verdict came from. */
@@ -359,11 +356,7 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
     }
 
     const upstreamBody = requestBody(call.target, call.init);
-    let rewritten = withUpstreamEffort(attempt.provider, upstreamBody, attempt.effort);
-    if (providerOf(attempt.model) === "google-antigravity" && typeof (rewritten ?? upstreamBody) === "string") {
-      const sanitized = sanitizeAndSerialize(rewritten ?? upstreamBody, attempt);
-      if (sanitized !== undefined) rewritten = sanitized;
-    }
+    const rewritten = withUpstreamEffort(attempt.provider, upstreamBody, attempt.effort);
     if (rewritten !== undefined) call = withRequestBody(call.target, call.init, rewritten);
 
     onUpstreamRequest(attempt, url, requestBody(call.target, call.init));
@@ -419,71 +412,6 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
     }
     return response;
   };
-}
-
-/**
- * Parse, sanitize, and serialize one Antigravity body.
- *
- * Return the rewritten body only when an enum changed; otherwise return
- * undefined so the caller sends the original bytes untouched. A body that
- * cannot be parsed or serialized is never sent unchanged: the attempt fails as
- * a local adapter error instead. A rejected call is better than a silent
- * sanitizer bypass.
- */
-function sanitizeAndSerialize(body, attempt) {
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    report("lazy-router: Antigravity body is not JSON; attempt rejected", { model: attempt.model });
-    const message = "Antigravity request body is not valid JSON";
-    attempt.settle({ ok: false, status: 502, source: VERDICT_SOURCE.ADAPTER, message });
-    throw new AttemptAbandoned(message);
-  }
-  if (!parsed || typeof parsed !== "object") {
-    report("lazy-router: Antigravity body is not a JSON object; attempt rejected", { model: attempt.model });
-    const message = "Antigravity request body is not an object";
-    attempt.settle({ ok: false, status: 502, source: VERDICT_SOURCE.ADAPTER, message });
-    throw new AttemptAbandoned(message);
-  }
-
-  if (!sanitizeAntigravityBody(parsed)) return undefined;
-  try {
-    return JSON.stringify(parsed);
-  } catch {
-    // A hostile schema can still make serialization fail. Drop the schema
-    // fields inside tool declarations and retry once; never send the original
-    // body, and never touch conversation history.
-    dropSchemaFields(parsed);
-    try {
-      return JSON.stringify(parsed);
-    } catch {
-      report("lazy-router: Antigravity body cannot be serialized; attempt rejected", { model: attempt.model });
-      const message = "Antigravity request body cannot be serialized";
-      attempt.settle({ ok: false, status: 502, source: VERDICT_SOURCE.ADAPTER, message });
-      throw new AttemptAbandoned(message);
-    }
-  }
-}
-
-/** Remove every parameter schema from the tool declarations of a parsed body. */
-function dropSchemaFields(body) {
-  for (const tools of [body?.request?.tools, body?.tools]) {
-    if (!Array.isArray(tools)) continue;
-    for (const tool of tools) {
-      if (!tool || typeof tool !== "object") continue;
-      for (const key of ["functionDeclarations", "function_declarations"]) {
-        const declarations = tool[key];
-        if (!Array.isArray(declarations)) continue;
-        for (const declaration of declarations) {
-          if (!declaration || typeof declaration !== "object") continue;
-          for (const schemaKey of ["parameters", "parametersJsonSchema", "parameters_json_schema"]) {
-            delete declaration[schemaKey];
-          }
-        }
-      }
-    }
-  }
 }
 
 /** Read the abort signal of a call pair, for callers that need it. */

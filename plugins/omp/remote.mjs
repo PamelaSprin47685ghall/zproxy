@@ -16,8 +16,6 @@ import { continueGoogle } from "./remote-google.mjs";
 import { legacyResponse, legacyStream } from "./local-codec.mjs";
 import { createRemoteFeatures, getWireInfo } from "./remote-features.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
-import { createAgWorker } from "./ag-worker.mjs";
-import { acquireProviderOptIn } from "./remote-opt-in.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
@@ -28,7 +26,7 @@ const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
 const HEADER_NAMES = ["content-type", "cache-control", "retry-after", "x-zproxy-decode"];
 const CONFIG_KEYS = new Set(["version", "authDatabase", "modelsFile", "modelCache", "aliases", "providerOrder",
   "disabledProviders", "discovery", "refreshMs", "headerTimeoutMs", "idleTimeoutMs", "maxRequestBytes",
-  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders", "antigravity2api"]);
+  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders"]);
 const utf8 = new TextEncoder();
 
 function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
@@ -86,8 +84,6 @@ export function validateConfig(value, base = process.cwd()) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.version !== 1) throw new Error("Invalid OMP server configuration version.");
   for (const key of Object.keys(value)) if (!CONFIG_KEYS.has(key)) throw new Error(`Unknown OMP configuration field: ${key}`);
   const config = { ...value };
-  config.antigravity2api ??= false;
-  if (typeof config.antigravity2api !== "boolean") throw new Error("Invalid antigravity2api option.");
   for (const key of ["authDatabase", "modelsFile", "modelCache", "shimsConfig"]) {
     if (config[key] !== undefined) config[key] = resolve(base, plain(config[key], 4096, key));
   }
@@ -159,15 +155,13 @@ export function chunkedResponse(response) {
   return ipcResponse(response, HEADER_NAMES);
 }
 
-export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, agWorker: suppliedAgWorker, onWorkerExit } = {}) {
+export async function createRemoteGateway(input, { fetch: testFetch, routingFactory } = {}) {
   const config = validateConfig(input);
-  const releaseOptIn = config.antigravity2api ? acquireProviderOptIn("google-antigravity") : () => {};
   let storage;
   let timer;
   let gateway;
   let routing;
   let features;
-  let agWorker;
   let closing;
   const active = new Set();
   try {
@@ -182,9 +176,6 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     features = await createRemoteFeatures({ config, storage, registry, fetch: testFetch });
     let index;
     const disabled = new Set(config.disabledProviders);
-    // A direct Antigravity model id still resolves and still serves. It is only
-    // left out of the advertised list: the caller publishes the lazy aliases.
-    const hiddenProviders = new Set(config.antigravity2api ? ["google-antigravity"] : []);
     let refreshing;
     const refresh = () => refreshing ??= (async () => {
       await storage.credentials.poll();
@@ -208,7 +199,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     });
     gateway = createAuthGatewayRouter({
       storage, resolveModel,
-      listModels: () => index.models.filter(model => !hiddenProviders.has(model.provider)),
+      listModels: () => index.models,
       excludeProviders: disabled,
       fetch: testFetch,
       rawResponseHandoff(turn) {
@@ -233,35 +224,8 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     });
     const passthrough = createPassthrough({ config, storage, registry, resolveModel, fetch: testFetch,
       observeTurn: model => routing?.observeTurn?.(model) ?? {}, usesCustomTransport: model => features.usesCustomTransport(model) });
-    let antigravity;
-    if (config.antigravity2api) {
-      const [{ createAntigravity }, { createAgDeviceProfiles }] = await Promise.all([
-        import("./remote-antigravity.mjs"), import("./remote-ag-devices.mjs"),
-      ]);
-      // Only the remote worker owns official accounts, so only it receives a
-      // state directory; the local worker starts without one and cannot reach
-      // the official routes at all.
-      const stateDir = resolve(dirname(config.authDatabase), "antigravity");
-      agWorker = suppliedAgWorker ?? createAgWorker({ onExit: onWorkerExit, stateDir });
-      // One device profile per credential identity, derived once by the pinned
-      // official factory in the private child and kept in a private file.
-      const devices = createAgDeviceProfiles({
-        path: resolve(dirname(config.authDatabase), "ag-devices.json"),
-        // A worker that cannot derive a device fails that lookup; the store
-        // then reports it and no profile is invented in its place.
-        generate: email => {
-          if (typeof agWorker.device !== "function") throw new Error("The Antigravity device factory is unavailable.");
-          return agWorker.device(email);
-        },
-      });
-      antigravity = createAntigravity({ config, storage, registry, resolveModel, devices,
-        prepare: (value, options) => agWorker.officialPrepare(value, options),
-        send: (value, options) => agWorker.officialSend(value, options),
-        observeTurn: model => routing?.observeTurn?.(model) ?? {} });
-    }
     const dispatch = (request, peer, scope) => features.dispatch(request, peer, scope,
-      async (request, peer, scope) => await antigravity?.(request, scope)
-        ?? await passthrough(request, scope) ?? gateway.route(request, peer, scope));
+      async (request, peer, scope) => await passthrough(request, scope) ?? gateway.route(request, peer, scope));
     if (routingFactory) routing = await routingFactory({ config, storage, registry, dispatch, resolveModel });
     else if (config.shimsConfig) {
       const { createRemoteRouting } = await import("./remote-routing.mjs");
@@ -311,7 +275,6 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         try {
           original = await readBody(request, config.maxRequestBytes);
           trace?.write("incoming_request", { requestId: trace.requestId, path: url.pathname, headers: traceHeaders(request.headers), body: original });
-          scope.antigravityContext = original?._zproxy_ag;
           scope.completionPath = url.pathname;
           scope.toolIds = buildToolIdMap(original);
           body = normalizeOpenAIRequest(url.pathname, original);
@@ -365,33 +328,38 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       },
       close() {
         return closing ??= (async () => {
-          try {
-            clearInterval(timer);
-            for (const controller of active) controller.abort(new DOMException("The gateway stopped.", "AbortError"));
-            active.clear();
-            await routing?.close?.();
-            gateway.close();
-            await features.close();
-            await agWorker?.close();
-            storage.close();
-          } finally { releaseOptIn(); }
+          clearInterval(timer);
+          for (const controller of active) controller.abort(new DOMException("The gateway stopped.", "AbortError"));
+          active.clear();
+          await routing?.close?.();
+          gateway.close();
+          await features.close();
+          storage.close();
         })();
       },
     };
   } catch (error) {
-    try {
-      clearInterval(timer);
-      await routing?.close?.();
-      gateway?.close();
-      await features?.close();
-      await agWorker?.close();
-      storage?.close();
-    } finally { releaseOptIn(); }
+    clearInterval(timer);
+    await routing?.close?.();
+    gateway?.close();
+    await features?.close();
+    storage?.close();
     throw error;
   }
 }
 
 async function main() {
+  // The Antigravity CLI (agy) is the official OMP antigravity-cli transport: an
+  // ACP subprocess OMP spawns here, on the server. Point PI_AGY_PATH at the
+  // vendored shim, not the raw binary. The shim demotes the OMP system prompt
+  // from the upstream system-instruction slot into user content, because the
+  // upstream answers that phrasing with a 429 agy would retry forever. It is a
+  // passive pipe otherwise. An explicit PI_AGY_PATH from the environment always
+  // wins. resolveAgyBinary reads $env (= Bun.env = process.env, one live object)
+  // at spawn time, so setting it here precedes any agy launch.
+  if (!process.env.PI_AGY_PATH) {
+    process.env.PI_AGY_PATH = resolve(import.meta.dir, "bin", "agy-shim");
+  }
   const args = process.argv.slice(2);
   if (args.length !== 4 || args[0] !== "--socket" || args[2] !== "--config" || !isAbsolute(args[1])) throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH");
   const socket = args[1];
@@ -399,9 +367,7 @@ async function main() {
   const text = await readFile(configPath, "utf8");
   if (utf8.encode(text).length > 1048576) throw new Error("The OMP server configuration exceeds its limit.");
   const config = validateConfig(JSON.parse(text), dirname(configPath));
-  const { registerGoogleAntigravityOAuth } = await import("./ag-oauth.mjs");
-  await registerGoogleAntigravityOAuth();
-  const app = await createRemoteGateway(config, { onWorkerExit: () => process.exit(1) });
+  const app = await createRemoteGateway(config);
   let stopping = false;
   let server;
   const stop = async () => {

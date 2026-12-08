@@ -39,7 +39,6 @@ function loadPreset(relativePath) {
   throw new Error(`zproxy-omp: cannot read preset ${relativePath}`);
 }
 
-const antigravityPolicy = loadPreset("../presets/antigravity.json");
 const clinePolicy = loadPreset("../presets/cline.json");
 const copilotPolicy = loadPreset("../presets/copilot.json");
 const rankingPolicy = loadPreset("../presets/ranking.json");
@@ -57,11 +56,11 @@ const TOP_LEVEL_KEYS = new Set(["version", "runtime", "stateDbPath", "features",
 
 /** v1 feature names and what replaced them. */
 const LEGACY_FEATURES = new Map([
-  ["antigravity-system-instruction", "antigravity"],
-  ["antigravity-routing", "antigravity"],
-  ["antigravity-continuation", "antigravity"],
-  ["antigravity-capture", "antigravity"],
-  ["antigravity-account-routing", "antigravity"],
+  ["antigravity-system-instruction", null],
+  ["antigravity-routing", null],
+  ["antigravity-continuation", null],
+  ["antigravity-capture", null],
+  ["antigravity-account-routing", null],
   ["vendor-shims", null],
   ["native-loop-guard", null],
 ]);
@@ -101,32 +100,6 @@ export const FEATURE_CATALOG = deepFreeze({
     phase: PHASES.OUTBOUND,
     summary: "Give every tool-call id a short stable id so upstream accepts long or colliding ids.",
     defaults: { enabled: true },
-  },
-  antigravity: {
-    phase: PHASES.OUTBOUND,
-    summary: "Unified Antigravity shim: system instruction, tier routing, continuation recovery, capture.",
-    defaults: {
-      enabled: true,
-      systemInstruction: true,
-      forceSystemInstruction: false,
-      routing: false,
-      effort: "high",
-      continuation: true,
-      maxContinuations: 3,
-      locationRetries: 3,
-      idleTimeoutMs: 0,
-      capture: false,
-      captureOut: null,
-      sampleEvery: 0,
-      accountRouting: true,
-      ultraAccounts: [],
-      proAccounts: [],
-      cooldownMs: 60_000,
-      tieredPattern: antigravityPolicy.tieredPattern,
-      ultraModelPattern: antigravityPolicy.ultraModelPattern,
-      accountsOut: null,
-      continuationOut: null,
-    },
   },
   "copilot-auto": {
     phase: PHASES.OUTBOUND,

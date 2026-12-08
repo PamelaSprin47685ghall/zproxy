@@ -101,21 +101,21 @@
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "basis": "Anthropic API 标准等效"
     },
-    "google-antigravity/claude-opus-5-5": {
+    "antigravity-cli/claude-opus-5-5": {
       "input": 4.0,
       "cached": 0.2,
       "output": 20.0,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "basis": "Anthropic API 标准等效"
     },
-    "google-antigravity/gemini-4-argon": {
+    "antigravity-cli/gemini-4-argon": {
       "input": 2.0,
       "cached": 0.1,
       "output": 10.0,
       "source": "https://ai.google.dev/gemini-api/docs/latest-model",
       "basis": "Google API 2026-11-30 前参考价"
     },
-    "google-antigravity/gemini-3.8-flash": {
+    "antigravity-cli/gemini-3.8-flash": {
       "input": 0.75,
       "cached": 0.075,
       "output": 3.75,

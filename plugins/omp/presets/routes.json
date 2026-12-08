@@ -29,17 +29,17 @@
         "children": [
           {
             "type": "model",
-            "model": "google-antigravity/gemini-4-neon",
+            "model": "antigravity-cli/gemini-4-neon",
             "effort": "passthrough"
           },
           {
             "type": "model",
-            "model": "google-antigravity/gemini-4-hydrogen",
+            "model": "antigravity-cli/gemini-4-hydrogen",
             "effort": "passthrough"
           },
           {
             "type": "model",
-            "model": "google-antigravity/gemini-4-argon",
+            "model": "antigravity-cli/gemini-4-argon",
             "effort": "passthrough"
           }
         ]
@@ -57,7 +57,7 @@
           },
           {
             "type": "model",
-            "model": "google-antigravity/claude-sonnet-5-5",
+            "model": "antigravity-cli/claude-sonnet-5-5",
             "effort": "passthrough"
           },
           {

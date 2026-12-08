@@ -31,23 +31,15 @@ export { isCloudCodeStreamUrl as isCloudCodeStream, preserveResponseUrl } from "
  * Fetch-layer priorities. A smaller value sits further out.
  *
  * The order keeps the v1 onion: tool-id-hash sees the final response after
- * every inner rewrite. Account routing sits outside continuation, so a
- * re-issue re-enters continuation. Copilot Auto sits outside the lazy router.
- * The lazy router sits outside Cline and the Antigravity routing rewrite. IPv6
- * pinning is innermost except the always-on Antigravity sanitizer.
+ * every inner rewrite. Copilot Auto sits outside the lazy router. The lazy
+ * router sits outside Cline. IPv6 pinning is innermost.
  */
 export const outboundPriority = Object.freeze({
   toolIdHash: 10,
-  antigravityCapture: 20,
-  antigravityAccountRouting: 30,
-  antigravityContinuation: 40,
-  antigravitySystemInstruction: 50,
   copilotAuto: 55,
   lazyRouter: 60,
   clinePinUpstream: 65,
-  antigravityRouting: 70,
   ipv6First: 80,
-  antigravitySanitizer: 90,
 });
 
 const state = {

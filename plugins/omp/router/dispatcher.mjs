@@ -246,21 +246,6 @@ export class GatewayDispatcher {
   async #judgeResponse(attempt, response, controller, pending, waiting) {
     if (response.status !== 200) {
       const error = await readErrorVerdict(response);
-      // zproxy: an Antigravity answer can carry the private classification of
-      // a request-content refusal. That classification is authoritative, it is
-      // never provider text, and it stays inside this process: the verdict
-      // keeps one flag and no body, reason, account, or project.
-      const refusal =
-        response.status === 429 &&
-        attempt.provider === "google-antigravity" &&
-        response.headers.get("x-zproxy-refusal") === "request";
-      // zproxy: the same header also reports that the upstream withdrew the
-      // account. That answer covers every model of the account, so the verdict
-      // carries its own flag and the router benches the account instead of one
-      // model. It stays inside this process like the refusal flag.
-      const blocked =
-        attempt.provider === "google-antigravity" &&
-        response.headers.get("x-zproxy-refusal") === "blocked";
       response.body?.cancel().catch(() => {});
       return this.#abandon(attempt, controller, pending, {
         ok: false,
@@ -269,8 +254,6 @@ export class GatewayDispatcher {
         message: error.message,
         category: error.category,
         detail: error.detail,
-        ...(refusal ? { refusal: "request" } : {}),
-        ...(blocked ? { refusal: "blocked" } : {}),
       });
     }
 
@@ -369,6 +352,12 @@ export class GatewayDispatcher {
         if (output) {
           if (!sawOutput) {
             sawOutput = true;
+            // Genuine model output is proof the upstream served this request,
+            // whatever the transport. A provider without an HTTP seam (the
+            // Antigravity ACP subprocess) never trips the fetch interception
+            // that sets `contacted`, so its stream would never warm a prefix or
+            // count as a real sample. Mark contact here, at the same evidence.
+            attempt.contacted = true;
             waiting.onOutput?.();
           }
           answered = true;

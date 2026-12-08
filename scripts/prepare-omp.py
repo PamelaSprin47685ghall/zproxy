@@ -51,19 +51,26 @@ def link_native():
               f"{expected}; linking the published binaries anyway.")
     # OMP treats its source tree as a workspace and checks the native directory first.
     addon_dir = PLUGIN / "node_modules/@oh-my-pi/pi-natives-linux-x64"
+    # OMP 19.4.8+ publishes a single unified `pi_natives.linux-x64.node`; earlier
+    # leaves shipped baseline and modern variants. Link whichever shape exists.
+    unified = addon_dir / "pi_natives.linux-x64.node"
     baseline = addon_dir / "pi_natives.linux-x64-baseline.node"
     modern = addon_dir / "pi_natives.linux-x64-modern.node"
-    for source in (baseline, modern):
-        if not source.is_file():
-            raise RuntimeError("The Linux native addons were not installed.")
-    # OMP 19.4 resolves the default name, while the published leaf still ships
-    # only baseline and modern. Use the baseline binary for that lookup.
-    default_source = addon_dir / "pi_natives.linux-x64.node"
-    links = [
-        (baseline.name, baseline),
-        (modern.name, modern),
-        ("pi_natives.linux-x64.node", default_source if default_source.is_file() else baseline),
-    ]
+    links = []
+    if unified.is_file():
+        links.append(("pi_natives.linux-x64.node", unified))
+    if baseline.is_file():
+        links.append((baseline.name, baseline))
+    if modern.is_file():
+        links.append((modern.name, modern))
+    if not links:
+        raise RuntimeError("The Linux native addons were not installed.")
+    # Older loaders probe the variant names first; when only the unified addon
+    # exists, satisfy those probes with it too so a mixed-version lookup cannot miss.
+    if unified.is_file() and not baseline.is_file():
+        links.append((baseline.name, unified))
+    if unified.is_file() and not modern.is_file():
+        links.append((modern.name, unified))
     for name, source in links:
         destination = PLUGIN / "vendor/omp/packages/natives/native" / name
         destination.unlink(missing_ok=True)
@@ -101,6 +108,20 @@ def main():
     (PLUGIN / "bun.lock").unlink(missing_ok=True)
     run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN)
     link_native()
+    # `src/export/html/index.ts` statically imports `viewer.generated.json`, a build
+    # artifact gitignored upstream and produced by the collab-web viewer build, which
+    # this bundle does not compile. zproxy never exports session HTML, but the import
+    # chain still parses the module when tests load coding-agent. Write the minimal
+    # manifest shape (`file`/`integrity`) so the static import resolves; the HTML
+    # export path stays unreachable in this deployment.
+    viewer_manifest = PLUGIN / "vendor/omp/packages/coding-agent/src/export/html/viewer.generated.json"
+    if not viewer_manifest.is_file():
+        viewer_manifest.write_text(json.dumps({"file": "viewer.js", "integrity": ""}) + "\n")
+    # Compile the vendored agy shim into a single binary the remote process points
+    # PI_AGY_PATH at. The shim demotes the OMP system prompt out of the upstream
+    # system-instruction slot; see agy-shim/agy-shim.mjs.
+    shim_out = PLUGIN / "bin/agy-shim"
+    run([bun, "build", "--compile", "agy-shim/agy-shim.mjs", "--outfile", str(shim_out)], cwd=PLUGIN)
     # Provider plugins are pinned by exact version in plugins/package.json and install
     # beside the OMP runtime, so the remote plugin bridge finds them without a user directory.
     run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN / "plugins")

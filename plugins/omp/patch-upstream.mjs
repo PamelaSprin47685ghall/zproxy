@@ -7,13 +7,6 @@ import { resolve } from "node:path";
 // needs no change. Otherwise the anchor must occur exactly once in the file.
 const patches = [
   {
-    "path": "packages/ai/src/registry/oauth/index.ts",
-    "marker": "export function getUnpausedProviders",
-    "anchor": "/**\n * Turns paused providers back on:",
-    "position": "before",
-    "insert": "/** zproxy: read a copy so server opt-in leases preserve the user's existing choices. */\nexport function getUnpausedProviders(): ReadonlySet<string> {\n\treturn new Set(unpausedProviders);\n}\n\n"
-  },
-  {
     "path": "packages/ai/src/auth-gateway/dispatch.ts",
     "marker": "rawResponseHandoff?: (",
     "anchor": "\t/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */\n\tfetch?: FetchImpl;",
