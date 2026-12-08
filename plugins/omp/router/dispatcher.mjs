@@ -27,6 +27,33 @@ function streamErrorStatus(data, quota) {
   return undefined;
 }
 
+/**
+ * Infrastructure wording an upstream emits when the account itself is banned.
+ * It is delivered as ordinary model output, so without this check the router
+ * would accept it as a successful answer and never fail over. The phrase is
+ * account plumbing, not creative text, so a real completion cannot carry it.
+ */
+const ACCOUNT_BAN_WORDING = /disabled in this account for violation of Terms of Service/i;
+
+/**
+ * Candidate ban text of one SSE output event across the three served formats.
+ * Only the visible-text carrier matters: the ban notice leads the stream as
+ * ordinary content, never as reasoning or tool-call arguments.
+ */
+function outputText(event) {
+  const data = event?.data;
+  if (!data) return "";
+  let text = "";
+  for (const choice of data.choices ?? []) {
+    if (typeof choice.delta?.content === "string") text += choice.delta.content;
+  }
+  const type = data.type ?? event?.name ?? "";
+  if (type === "response.output_text.delta" && typeof data.delta === "string") text += data.delta;
+  if (type === "content_block_delta" && typeof data.delta?.text === "string") text += data.delta.text;
+  if (type === "content_block_start" && typeof data.content_block?.text === "string") text += data.content_block.text;
+  return text;
+}
+
 /** Origin used for requests the router makes on its own (probes). */
 const INTERNAL_ORIGIN = "http://127.0.0.1";
 
@@ -351,13 +378,29 @@ export class GatewayDispatcher {
               : kind === STREAM_EVENT.PROGRESS;
         if (output) {
           if (!sawOutput) {
-            sawOutput = true;
             // Genuine model output is proof the upstream served this request,
             // whatever the transport. A provider without an HTTP seam (the
             // Antigravity ACP subprocess) never trips the fetch interception
             // that sets `contacted`, so its stream would never warm a prefix or
             // count as a real sample. Mark contact here, at the same evidence.
             attempt.contacted = true;
+            // A banned account answers with its ban notice as ordinary content.
+            // The notice leads the stream, so the first output event carries
+            // it; the held prefix is dropped and the router fails over instead
+            // of streaming a denial to the client as a successful answer.
+            const text = outputText(event);
+            if (text && ACCOUNT_BAN_WORDING.test(text)) {
+              reader.cancel().catch(() => {});
+              return this.#abandon(attempt, controller, pending, {
+                ok: false,
+                status: 403,
+                source: VERDICT_SOURCE.STREAM,
+                message: "upstream account disabled",
+                category: "credential",
+                detail: extractErrorText(text, 1000),
+              });
+            }
+            sawOutput = true;
             waiting.onOutput?.();
           }
           answered = true;
