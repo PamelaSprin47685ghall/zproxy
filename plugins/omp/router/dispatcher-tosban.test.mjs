@@ -197,6 +197,50 @@ test("R9: empty content delta then ban delta — ban is still caught as the firs
   expect(outcome.verdict.status).toBe(403);
 });
 
+// ——— R10: the reasoning-model hole — the most important real-world case ———
+//
+// Gemini-class reasoning models emit reasoning_content BEFORE any visible
+// content. The ban notice arrives in the visible-content channel, so the FIRST
+// output event is the reasoning delta, not the ban. A naive implementation
+// that checks only the literal first output event (whatever channel it is)
+// lets the ban through. The contract requires the ban to be caught when it is
+// the first VISIBLE-CONTENT event regardless of preceding reasoning.
+
+test("R10: reasoning_content first, then ban in the first real content delta — must still abandon", async () => {
+  const outcome = await runChat([
+    chatRole,
+    chatFrame({ reasoning_content: "thinking about the answer" }),
+    chatContent(BAN_CORE),
+    chatStop,
+  ]);
+  expect(outcome.verdict.ok).toBe(false);
+  expect(outcome.verdict.status).toBe(403);
+  expect(outcome.response).toBeUndefined();
+});
+
+test("R10b: multiple reasoning deltas then ban content — must still abandon", async () => {
+  const outcome = await runChat([
+    chatRole,
+    chatFrame({ reasoning_content: "step one" }),
+    chatFrame({ reasoning_content: "step two" }),
+    chatContent(BAN_CORE),
+    chatStop,
+  ]);
+  expect(outcome.verdict.ok).toBe(false);
+  expect(outcome.verdict.status).toBe(403);
+});
+
+test("R10c: reasoning then GENUINE content passes (guard against over-correction)", async () => {
+  const outcome = await runChat([
+    chatRole,
+    chatFrame({ reasoning_content: "thinking" }),
+    chatContent("the actual answer"),
+    chatStop,
+  ]);
+  expect(outcome.verdict.ok).toBe(true);
+  expect(outcome.response).toBeDefined();
+});
+
 // ——— cross-cutting invariants ———
 
 test("X1: client receives zero bytes of the banned prefix (held bytes discarded)", async () => {
