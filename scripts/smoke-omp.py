@@ -235,6 +235,16 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
     bypass_release = threading.Event()
     legacy_ready = threading.Event()
     signature = "owned-fixture-thought-signature"
+    expected_forge_usage = {
+        "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8,
+        "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
+    forge_usage = {
+        "input_tokens": 5, "output_tokens": 3, "total_tokens": 8,
+        "input_tokens_details": {"cached_tokens": 2},
+        "output_tokens_details": {"reasoning_tokens": 1},
+    }
     original = {"model": "fixture-alias", "messages": [{"role": "user", "content": "stream-smoke " + "context " * 8192}], "stream": True, "stream_options": {"include_usage": True}}
     request_bytes = json.dumps(original, separators=(",", ":")).encode()
     legacy_bytes = b'{"model":"fixture-alias","prompt":"legacy-smoke","stream":false}'
@@ -446,7 +456,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                         self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": commentary}))
                     item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "mcp__omp__respond" if "forge-synthetic" in scenario else "respond", "arguments": '{"message":"hello"}' if "forge-synthetic" in scenario else '{}'}
                 self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
-                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}}))
+                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item], "usage": forge_usage}}))
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
                 return
@@ -485,7 +495,7 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                 else:
                     item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "lookup", "arguments": "{}"}
                 self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
-                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}}))
+                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item], "usage": forge_usage}}))
                 self.chunk(b"data: [DONE]\n\n")
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -829,6 +839,12 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                         require(response.status == 200, f"Forge request failed: {response.status} {output[:500]!r}")
                         require(b'lookup' in output, "Forge lost the final tool call.")
                         require(b'reasoning_content' in output and b'final-thought' in output, "Forge lost the final reasoning.")
+                        if streaming:
+                            events = [json.loads(line[6:]) for line in output.decode().splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+                            require(events[-1].get("usage") == expected_forge_usage, "Streaming Forge lost the complete upstream usage.")
+                        else:
+                            completed = json.loads(output)
+                            require(completed.get("usage") == expected_forge_usage, f"Forge lost the complete upstream usage: {completed.get('usage')!r}")
                 require(len(forge_attempts) == 4, f"Forge did not make exactly two attempts per request: {len(forge_attempts)}")
                 require(all("first-thought" in json.dumps(forge_attempts[index].get("input")) for index in (1, 3)), "Forge did not replay the first attempt reasoning.")
                 require(all("call respond with your final message to end the turn" in json.dumps(forge_attempts[index].get("input")) for index in (1, 3)), "Forge did not send the respond-aware retry nudge.")
@@ -858,10 +874,13 @@ def run(binary, omp_dir, timeout, antigravity=False, tls=None):
                         if streaming:
                             events = [json.loads(line[6:]) for line in output.decode().splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
                             choices = [event["choices"][0] for event in events if event.get("choices")]
+                            require(events[-1].get("usage") == expected_forge_usage, f"{scenario} lost the complete upstream usage: {events[-1].get('usage')!r}")
                             require("".join(choice.get("delta", {}).get("content", "") or "" for choice in choices) == "hello", "Streaming synthetic respond lost its final message.")
                             require(any(choice.get("finish_reason") == "stop" for choice in choices) and all(not choice.get("delta", {}).get("tool_calls") for choice in choices), "Streaming synthetic respond did not terminate cleanly.")
                         else:
-                            choice = json.loads(output)["choices"][0]
+                            completed = json.loads(output)
+                            require(completed.get("usage") == expected_forge_usage, f"{scenario} lost the complete upstream usage: {completed.get('usage')!r}")
+                            choice = completed["choices"][0]
                             message = choice["message"]
                             if scenario == "forge-synthetic":
                                 require(choice["finish_reason"] == "stop" and message.get("content") == "hello" and not message.get("tool_calls"), "Synthetic respond was not stripped.")

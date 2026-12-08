@@ -61,6 +61,157 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(peer.sent[1]['body']['messages'][0]['role'], 'system')
                 self.assertEqual(peer.sent[1]['body']['reasoning_effort'], 'high')
 
+    async def test_usage_survives_text_tool_json_and_sse(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    message = {'tool_calls': [{'function': {
+                        'name': self.name, 'arguments': '{"message":"hello"}' if self.name == 'respond' else '{}',
+                    }}]}
+                    self.clients['id'].pending.set_result({'choices': [{'message': message}], 'usage': self.raw})
+        for name in ('respond', 'lookup'):
+            for raw in (None, {}, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                        {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
+                         "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 2},
+                         "completion_tokens_details": {"reasoning_tokens": 4},
+                         "cost": {"input": 0.01, "output": 0.02, "total": 0.03},
+                         "provider_extension": {"kept": True}}):
+                for stream in (False, True):
+                    with self.subTest(name=name, raw=raw, stream=stream):
+                        peer, peer.name, peer.raw = Peer(), name, raw
+                        body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream,
+                                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]}
+                        await worker.execute(peer, "id", body, {})
+                        result = peer.sent[-1]
+                        self.assertEqual(result["type"], "result")
+                        if stream:
+                            events = result["response"]
+                            if raw is None:
+                                self.assertTrue(all("usage" not in event for event in events))
+                            else:
+                                self.assertEqual(events[-1]["usage"], raw)
+                                self.assertTrue(all("usage" not in event for event in events[:-1]))
+                        elif raw is None:
+                            self.assertNotIn("usage", result["response"])
+                        else:
+                            self.assertEqual(result["response"]["usage"], raw)
+                        if name == "respond" and not stream:
+                            self.assertEqual(result["response"]["choices"][0]["message"]["content"], "hello")
+                        if name == "lookup" and not stream:
+                            self.assertEqual(result["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup")
+
+    async def test_missing_usage_is_not_replaced_with_zeroes(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    message = {'tool_calls': [{'function': {'name': 'lookup', 'arguments': '{}'}}]}
+                    self.clients['id'].pending.set_result({'choices': [{'message': message}]})
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                peer = Peer()
+                body = {'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream,
+                        'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}]}
+                await worker.execute(peer, 'id', body, {})
+                response = peer.sent[-1]['response']
+                if stream:
+                    self.assertTrue(all('usage' not in event for event in response))
+                else:
+                    self.assertNotIn('usage', response)
+
+    async def test_empty_and_zero_usage_remain_distinct_from_missing_usage(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    self.clients['id'].pending.set_result({
+                        'choices': [{'message': {'content': 'hello'}}],
+                        'usage': self.usage,
+                    })
+        for usage in ({}, {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}, None):
+            for stream in (False, True):
+                with self.subTest(usage=usage, stream=stream):
+                    peer = Peer()
+                    peer.usage = usage
+                    await worker.execute(peer, 'id', {'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream}, {})
+                    response = peer.sent[-1]['response']
+                    if stream:
+                        events = response
+                        if usage is None:
+                            self.assertTrue(all('usage' not in event for event in events))
+                        else:
+                            self.assertEqual(events[-1]['usage'], usage)
+                    elif usage is None:
+                        self.assertNotIn('usage', response)
+                    else:
+                        self.assertEqual(response['usage'], usage)
+
+    async def test_direct_text_uses_the_same_usage_capture(self):
+        usage = {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5, 'cost': 0.1}
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    self.clients['id'].pending.set_result({
+                        'choices': [{'message': {'content': 'hello'}}], 'usage': usage,
+                    })
+        peer = Peer()
+        await worker.execute(peer, 'id', {'messages': [{'role': 'user', 'content': 'hi'}]}, {})
+        self.assertEqual(peer.sent[-1]['response']['usage'], usage)
+
+    async def test_retries_report_the_successful_attempt_usage(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    attempt = data['attempt']
+                    message = ({'content': 'bare'} if attempt == 1 else
+                               {'tool_calls': [{'function': {'name': 'lookup', 'arguments': '{}'}}]})
+                    self.clients['id'].pending.set_result({
+                        'choices': [{'message': message}],
+                        'usage': {'prompt_tokens': attempt, 'completion_tokens': 2, 'total_tokens': attempt + 2},
+                    })
+        peer = Peer()
+        body = {'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}]}
+        await worker.execute(peer, 'id', body, {})
+        result = peer.sent[-1]
+        self.assertEqual(result['meta']['attempts'], 2)
+        self.assertEqual(result['response']['usage'], {'prompt_tokens': 2, 'completion_tokens': 2, 'total_tokens': 4})
+
+    async def test_exhaustion_reports_the_last_attempt_usage(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    attempt = data['attempt']
+                    message = {'tool_calls': [{'function': {'name': 'missing', 'arguments': '{}'}}]}
+                    self.clients['id'].pending.set_result({
+                        'choices': [{'message': message}],
+                        'usage': {'prompt_tokens': attempt, 'completion_tokens': 1, 'total_tokens': attempt + 1},
+                    })
+        peer = Peer()
+        body = {'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}]}
+        await worker.execute(peer, 'id', body, {})
+        result = peer.sent[-1]
+        self.assertTrue(result['meta']['exhausted'])
+        self.assertEqual(result['meta']['attempts'], 4)
+        self.assertEqual(result['response']['usage'], {'prompt_tokens': 4, 'completion_tokens': 1, 'total_tokens': 5})
+
     async def test_exception_diagnostic_is_sanitized(self):
         import contextlib
         import io

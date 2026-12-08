@@ -5,8 +5,9 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import dataclass
 
-from forge.clients.base import decode_tool_args, format_tool
+from forge.clients.base import TokenUsage, _capture_usage, decode_tool_args, format_tool
 from forge.context.manager import ContextManager
 from forge.context.strategies import NoCompact
 from forge.core.inference import run_inference
@@ -36,6 +37,50 @@ class Validator(ResponseValidator):
         elif isinstance(response, TextResponse):
             self.rescued = True
         return result
+
+
+@dataclass(frozen=True)
+class CapturedUsage(TokenUsage):
+    raw: dict | None = None
+
+
+def normalize_usage(raw):
+    if not isinstance(raw, dict):
+        return None
+    details = raw.get("prompt_tokens_details")
+    if not isinstance(details, dict):
+        details = {}
+    def count(value):
+        return value if type(value) is int and value >= 0 else 0
+    cache_write = count(raw.get("cache_creation_input_tokens", details.get("cache_write_tokens")))
+    cache_read = count(details.get("cached_tokens", raw.get("cache_read_input_tokens")))
+    # OpenAI prompt_tokens includes cached input; Forge keeps cache counts separate.
+    prompt = max(0, count(raw.get("prompt_tokens")) - cache_read - cache_write)
+    completion = count(raw.get("completion_tokens"))
+    return CapturedUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        cache_creation_input_tokens=cache_write,
+        cache_read_input_tokens=cache_read,
+        raw=raw,
+    )
+
+
+def restore_usage(output, usage, stream):
+    raw = getattr(usage, "raw", None)
+    if stream:
+        for event in output:
+            if "usage" in event:
+                if raw is None:
+                    event.pop("usage")
+                else:
+                    event["usage"] = raw
+    elif raw is None:
+        output.pop("usage", None)
+    else:
+        output["usage"] = raw
+    return output
 
 
 class Client:
@@ -79,6 +124,7 @@ class Client:
         self.pending = asyncio.get_running_loop().create_future()
         await self.peer.send({"type": "infer", "id": self.identifier, "attempt": self.attempts, "body": body})
         data = await self.pending
+        normalize_usage(data.get("usage"))
         message = data["choices"][0]["message"]
         self.reasoning = message.get("reasoning_content") or message.get("reasoning") or message.get("reasoning_text")
         calls = message.get("tool_calls")
@@ -142,11 +188,14 @@ async def execute_request(peer, identifier, body, options):
     passthrough = {k: v for k, v in body.items() if k not in ("messages", "tools", "stream", "stream_options")}
     replay = options.get("reasoningReplay", "full")
     result = None
+    usage = None
     exhausted = False
     try:
         if not specs:
-            response = await client.send(body.get("messages", []), passthrough={**passthrough, **({"tools": raw_tools} if raw_tools else {})})
-            output = emit_text(response.content if isinstance(response, TextResponse) else "", model, stream, None, client.reasoning if replay != "none" else None)
+            with _capture_usage() as capture:
+                response = await client.send(body.get("messages", []), passthrough={**passthrough, **({"tools": raw_tools} if raw_tools else {})})
+            usage = capture.usage
+            output = emit_text(response.content if isinstance(response, TextResponse) else "", model, stream, usage, client.reasoning if replay != "none" else None)
         else:
             try:
                 messages = [{**message, "role": "system"} if message.get("role") == "developer" else message
@@ -158,8 +207,10 @@ async def execute_request(peer, identifier, body, options):
                     raw_openai_tools=raw_tools, reasoning_replay=replay)
             except ToolCallError as exc:
                 exhausted = True
-                output = emit_text(exc.raw_response or "", model, stream, getattr(exc, "usage", None), client.reasoning if replay != "none" else None)
+                usage = getattr(exc, "usage", None)
+                output = emit_text(exc.raw_response or "", model, stream, usage, client.reasoning if replay != "none" else None)
             if result is not None:
+                usage = result.usage
                 calls = result.response
                 stripped = [c for c in calls if synthetic and c.tool == "respond"]
                 calls = [c for c in calls if not (synthetic and c.tool == "respond")]
@@ -168,6 +219,7 @@ async def execute_request(peer, identifier, body, options):
                               else tool_calls_to_openai(calls, model=model, usage=result.usage, reasoning_replay="none" if replay == "none" else "keep-last"))
                 else:
                     output = emit_text(stripped[0].args.get("message", "") if stripped else "", model, stream, result.usage, client.reasoning if replay != "none" else None)
+        output = restore_usage(output, usage, stream)
         await peer.send({"type": "result", "id": identifier, "response": output,
             "meta": {"attempts": client.attempts, "retries": max(0, client.attempts - 1), "rescued": validator.rescued,
                      "validationErrors": validator.errors, "respondStripped": bool(result and synthetic and any(c.tool == 'respond' for c in result.response)), "exhausted": exhausted}})

@@ -69,6 +69,45 @@ test("respond injection, collision, stream reasoning and text nudge", async () =
   } finally { await worker.close(); }
 });
 
+test("preserves complete upstream usage for text and tool calls in JSON and SSE", async () => {
+  const usage = {
+    prompt_tokens: 11, completion_tokens: 7, total_tokens: 18,
+    prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 2 },
+    completion_tokens_details: { reasoning_tokens: 4 },
+    cost: { input: 0.01, output: 0.02, total: 0.03 },
+    provider_extension: { kept: true },
+  };
+  const worker = createForgeWorker();
+  try {
+    for (const textMode of [true, false]) {
+      for (const stream of [false, true]) {
+        const result = await worker.runForge({ request: request(undefined, stream), infer: async () => ({
+          ...(textMode ? call("respond", '{"message":"hello"}') : call("lookup")), usage,
+        }) });
+        if (stream) {
+          expect(result.response.at(-1).usage).toEqual(usage);
+          expect(result.response.slice(0, -1).every(event => !("usage" in event))).toBe(true);
+        } else {
+          expect(result.response.usage).toEqual(usage);
+          if (textMode) expect(result.response.choices[0].message.content).toBe("hello");
+          else expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+        }
+      }
+    }
+  } finally { await worker.close(); }
+});
+
+test("omits usage when the upstream does not report it", async () => {
+  const worker = createForgeWorker();
+  try {
+    for (const stream of [false, true]) {
+      const result = await worker.runForge({ request: request(undefined, stream), infer: async () => call("lookup") });
+      if (stream) expect(result.response.every(event => !("usage" in event))).toBe(true);
+      else expect("usage" in result.response).toBe(false);
+    }
+  } finally { await worker.close(); }
+});
+
 test("concurrent requests and cancellation remain isolated", async () => {
   const worker = createForgeWorker();
   try {

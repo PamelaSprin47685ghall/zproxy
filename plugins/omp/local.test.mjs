@@ -342,6 +342,11 @@ test("Forge route retries through a private socket and preserves upstream errors
   const directory = await mkdtemp(join(import.meta.dir, "forge-local-"));
   const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
   let attempts = 0, fail = false;
+  const usage = attempt => ({
+    prompt_tokens: 10 + attempt, completion_tokens: 7, total_tokens: 17 + attempt,
+    prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
+    cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { attempt },
+  });
   const upstream = createHttpServer((req, res) => {
     const chunks = [];
     req.on("data", chunk => chunks.push(chunk));
@@ -353,7 +358,7 @@ test("Forge route retries through a private socket and preserves upstream errors
       const message = attempts === 1 ? { role: "assistant", content: "bare narration" }
         : { role: "assistant", reasoning_content: "final thought", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message }] }));
+      res.end(JSON.stringify({ choices: [{ message }], usage: usage(attempts) }));
     });
   });
   await new Promise(resolve => upstream.listen(callback, resolve));
@@ -363,12 +368,70 @@ test("Forge route retries through a private socket and preserves upstream errors
     const send = () => fetch("http://localhost/forge", { unix: socket, method: "POST", headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
     const result = await send();
     expect(result.status).toBe(200);
-    expect((await result.json()).choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    const completed = await result.json();
+    expect(completed.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    expect(completed.usage).toEqual(usage(2));
     expect(attempts).toBe(2);
     fail = true;
     const rejected = await send();
     expect(rejected.status).toBe(502);
     expect((await rejected.json()).error.message).toBe("fixture failure");
+  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Forge route preserves reported usage and omits missing usage for text and tools", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "forge-usage-"));
+  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
+  const usage = {
+    prompt_tokens: 11, completion_tokens: 7, total_tokens: 18,
+    prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
+    cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { kept: true },
+  };
+  let textMode = false, reportUsage = true;
+  const upstream = createHttpServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const message = textMode
+        ? { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "respond", arguments: '{"message":"hello"}' } }] }
+        : { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message }], usage: reportUsage ? usage : undefined }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(callback, resolve));
+  const server = await startLocal(socket);
+  try {
+    for (const reported of [true, false]) {
+      reportUsage = reported;
+      for (const text of [true, false]) {
+        textMode = text;
+        for (const stream of [false, true]) {
+          const body = { model: "muse-code/model", messages: [{ role: "user", content: "hi" }], stream,
+            tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
+          const response = await fetch("http://localhost/forge", { unix: socket, method: "POST",
+            headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
+          expect(response.status).toBe(200);
+          if (stream) {
+            expect(response.headers.get("content-type")).toContain("text/event-stream");
+            const wire = await response.text();
+            expect(wire.endsWith("data: [DONE]\n\n")).toBe(true);
+            const events = wire.trim().split("\n\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+            if (reported) expect(events.at(-1).usage).toEqual(usage);
+            else expect(events.every(event => !("usage" in event))).toBe(true);
+            expect(events.at(-1).choices[0]).toEqual({ index: 0, delta: {}, finish_reason: text ? "stop" : "tool_calls" });
+            expect(events.slice(0, -1).every(event => !("usage" in event))).toBe(true);
+            if (text) expect(events[0].choices[0].delta.content).toBe("hello");
+            else expect(events[0].choices[0].delta.tool_calls[0].function.name).toBe("lookup");
+          } else {
+            const completed = await response.json();
+            if (reported) expect(completed.usage).toEqual(usage);
+            else expect("usage" in completed).toBe(false);
+            if (text) expect(completed.choices[0].message.content).toBe("hello");
+            else expect(completed.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+          }
+        }
+      }
+    }
   } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
 });
 
