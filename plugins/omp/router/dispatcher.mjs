@@ -54,6 +54,34 @@ function outputText(event) {
   return text;
 }
 
+/**
+ * Whether one SSE output event carries the visible answer — user-facing
+ * content, a tool call, or a finish — as opposed to reasoning alone. The
+ * verdict holds the stream until this point: reasoning proves the upstream is
+ * working, but the ban notice rides the visible channel, so the gate cannot
+ * open on reasoning alone without letting the notice through unchecked.
+ */
+function hasVisibleAnswer(event) {
+  const data = event?.data;
+  if (!data) return false;
+  for (const choice of data.choices ?? []) {
+    if (typeof choice.delta?.content === "string" && choice.delta.content !== "") return true;
+    if (choice.delta?.tool_calls?.length) return true;
+    if (choice.finish_reason) return true;
+  }
+  const type = data.type ?? event?.name ?? "";
+  if (type === "response.output_text.delta" && typeof data.delta === "string" && data.delta !== "") return true;
+  if (type === "response.completed" || type === "response.output_item.done") return true;
+  if (type === "content_block_delta" && typeof data.delta?.text === "string" && data.delta.text !== "") return true;
+  if (type === "content_block_start") {
+    const block = data.content_block;
+    if (typeof block?.text === "string" && block.text !== "") return true;
+    if (block?.type === "tool_use") return true;
+  }
+  if (type === "message_delta" || type === "message_stop") return true;
+  return false;
+}
+
 /** Origin used for requests the router makes on its own (probes). */
 const INTERNAL_ORIGIN = "http://127.0.0.1";
 
@@ -384,10 +412,17 @@ export class GatewayDispatcher {
             // that sets `contacted`, so its stream would never warm a prefix or
             // count as a real sample. Mark contact here, at the same evidence.
             attempt.contacted = true;
-            // A banned account answers with its ban notice as ordinary content.
-            // The notice leads the stream, so the first output event carries
-            // it; the held prefix is dropped and the router fails over instead
-            // of streaming a denial to the client as a successful answer.
+            sawOutput = true;
+            waiting.onOutput?.();
+          }
+          // Reasoning counts as output evidence above, but the gate cannot open
+          // on reasoning alone: the ban notice rides the visible channel behind
+          // it. Hold until the first visible answer, inspect it for the ban,
+          // and only then release the held prefix. An account answering with
+          // its notice is abandoned before the client sees a byte. The check
+          // runs once: the gate opens at the same event, so a stream that
+          // merely quotes the phrase later is never killed.
+          if (!answered && hasVisibleAnswer(event)) {
             const text = outputText(event);
             if (text && ACCOUNT_BAN_WORDING.test(text)) {
               reader.cancel().catch(() => {});
@@ -400,10 +435,8 @@ export class GatewayDispatcher {
                 detail: extractErrorText(text, 1000),
               });
             }
-            sawOutput = true;
-            waiting.onOutput?.();
+            answered = true;
           }
-          answered = true;
         }
       }
       return undefined;
