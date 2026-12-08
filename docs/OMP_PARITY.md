@@ -11,9 +11,8 @@
 | OMP | 构建时取 `oh-my-pi` 默认分支最新提交，实际 commit 写入 `bundle.json` | [官方源代码](https://github.com/can1357/oh-my-pi) |
 | 路由引擎 | 本仓库 `plugins/omp/router`、`plugins/omp/shim`（源自 omp-shims 2.0.0 快照，已重组并自维护） | [功能与默认配置](plugins/omp/shim/config.mjs) |
 | Bun | 构建时取官方最新发布版 | [Bun 发布](https://github.com/oven-sh/bun/releases) |
-| Antigravity2API（选配） | 构建时取默认分支最新提交，实际 commit 写入 worker manifest | [上游仓库](https://github.com/Mag1fall/Antigravity2API)、[适配边界](AG2API.md) |
 
-构建取样最新上游源码，按唯一精确锚点幂等应用 gateway 交接及 opt-in 状态读取补丁：锚点缺失或出现多次即构建失败并提示需要复核补丁语义，不会把旧补丁盲目套到重构后的文件上。补丁不复制 provider 解析器。选配 AG codec 的 Go 适配文件在取样模块内编译，复用原协议包，构建产物的 manifest 记录本次实际提交与摘要。[补丁实现](../plugins/omp/patch-upstream.mjs)、[Go 构建](../scripts/prepare-ag2api.py)
+构建取样最新上游源码，按唯一精确锚点幂等应用 gateway 交接补丁：锚点缺失或出现多次即构建失败并提示需要复核补丁语义，不会把旧补丁盲目套到重构后的文件上。补丁不复制 provider 解析器。[补丁实现](../plugins/omp/patch-upstream.mjs)
 
 对 Mistral 官方 `/v1/chat/completions`，出站请求按 [Vibe v3.1.3 的 Mistral 请求构造](https://github.com/mistralai/mistral-vibe/blob/v3.1.3/harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/adapters/mistral.py#L130-L185)省略 OpenAI 专用的 `stream_options`，有工具时默认设置 `parallel_tool_calls: true`。默认 UA 与 [Vibe 的 Mistral 后端](https://github.com/mistralai/mistral-vibe/blob/v3.1.3/vibe/utils/http.py#L285-L298)一致，可用服务端模型配置覆盖，不接受调用方 UA。此规则也适用于 Mistral 托管的 DeepSeek，不影响其他 DeepSeek 供应商。
 
@@ -45,7 +44,6 @@ Mistral 的 `metadata` 是请求体协议的一部分。仅对上述官方端点
 - [stock gateway 的模型目录边界](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/coding-agent/src/cli/auth-gateway-cli.ts)
 - [官方 provider/OAuth/custom API 注册](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/coding-agent/src/config/model-registry.ts)
 - [共享凭据数据库变化的采用](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/auth/pool.ts)与[账户优先级、保留配额和限制租约](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/auth/types.ts)
-- [Antigravity/CCA 请求、wire profile、显式续传与响应处理](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/providers/google-gemini-cli.ts)及[Google schema 规范化](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/utils/schema/normalize.ts)
 - [官方 OpenAI 路由字段应用](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/providers/openai-shared.ts)与[Copilot 请求认证头](https://github.com/can1357/oh-my-pi/blob/67ef5342de6c24587fc59a6dbd3a2ab918510541/packages/ai/src/providers/github-copilot-headers.ts)
 
 ## 哪些上游真的移到本地解析
@@ -59,7 +57,6 @@ Mistral 的 `metadata` 是请求体协议的一部分。仅对上述官方端点
 | `anthropic-messages` | 原始 Messages SSE | 官方 `streamAnthropic` |
 | `google-generative-ai`、`google-vertex` | 原始 Google SSE | 官方 `streamGoogle` |
 | `google-gemini-cli` | 原始 CCA 封装 SSE | 官方 `streamGoogleGeminiCli` |
-| 启用 `antigravity2api` 后的 `google-antigravity` | 远端 OMP 账户与路由、Go 请求准备，交接原始 AG SSE | 本地 Go 复用 Antigravity2API 的 decoder、输出规则与 OpenAI 字段映射 |
 | Bedrock、Cursor、Ollama、CLI/ACP、Apple 等其他 API | 保留官方远端完整处理 | 本地直接透传官方 OpenAI 结果 |
 | 插件自定义 transport，包括覆盖标准 API 名称的实现 | 保留官方远端完整处理 | 不假定其网络请求可被 fetch 接口拦截 |
 
@@ -88,7 +85,7 @@ providers:
 
 `modelOverrides.<model>.api` 只影响该模型的 wire 形态，不动 OMP 的目录发现与凭据。语音与图像模型（`grok-tts`、`grok-imagine-image`）不属于补全端点，不要一并覆盖。
 
-普通 OMP 路径的 Chat streaming 与非 streaming 使用官方 OpenAI 编码器，保留文本、reasoning、工具调用和参数、Google thought signature、finish reason、错误和 usage。选配 AG 路径使用 Antigravity2API 的输出规则和 OpenAI 字段映射，账户和共享路由仍留在 OMP；具体差别见 [AG2API.md](AG2API.md)。非 streaming 请求仍可在远端请求原始 SSE，由本地汇总最终 JSON。
+普通 OMP 路径的 Chat streaming 与非 streaming 使用官方 OpenAI 编码器，保留文本、reasoning、工具调用和参数、Google thought signature、finish reason、错误和 usage。非 streaming 请求仍可在远端请求原始 SSE，由本地汇总最终 JSON。
 
 旧 `/v1/completions` 接受一个文本 prompt，或只含一个文本的数组，`n` 为 1。它经官方 Chat 请求/响应适配后输出 `text_completion`。批量 prompt、token ID prompt、`echo`、`suffix`、`logprobs`、`best_of > 1` 和 `n > 1` 不做不可靠模拟，明确拒绝。只提供 Chat 的上游不天然具有旧文本补全接口的所有能力。[入口与限制](../plugins/omp/contract.mjs)
 
@@ -96,7 +93,7 @@ providers:
 
 安全 recipe 只包含固定 API 枚举、公开 provider/model 名、输入类型、模型容量和少数已列举的解析兼容开关。F# 与 JS 两端拒绝未知字段、重复字段、控制字符和越界值。禁止 URL、header、API key、OAuth token、credential ID、账户快照和任意 options 包。recipe 最多 8 KiB，私有 IPC 的上下文 envelope 最多 64 KiB。[契约](../plugins/omp/contract.mjs)、[F# 校验](../src/ZProxy/OmpMetadata.fs)
 
-原请求最多 64 MiB，由本地 F# 保存到私有临时文件；关闭响应或取消请求会清理。普通 Bun 本地解析最多同时 4 路，每个原始响应最多 128 MiB。选配 AG codec 在 Go 中解析，不设 AG 固定并发上限；原始响应仍限 128 MiB，累计解码内容限 16 MiB。两者的选配 reasoning 排序另有 16 MiB 上限。事件对象和最终 message 仍需要内存；这些限制不等于常数内存，也不代表已经测得某个固定的内存下降比例。[AG 接入与签名缓存](AG2API.md)
+原请求最多 64 MiB，由本地 F# 保存到私有临时文件；关闭响应或取消请求会清理。普通 Bun 本地解析最多同时 4 路，每个原始响应最多 128 MiB，累计解码内容限 16 MiB。选配 reasoning 排序另有 16 MiB 上限。事件对象和最终 message 仍需要内存；这些限制不等于常数内存，也不代表已经测得某个固定的内存下降比例。
 
 验证包括五类官方响应解析器的实际 wire fixture、reasoning 与工具参数、原 ID 恢复、Google signature、usage、错误与截断、取消、字节上限、严格 recipe、Copilot 跨协议工具历史、Kiro 官方存储调用、真实插件导入及初始化超时清理。私有 Unix HTTP 测试要求请求体尚未 EOF 时已经收到响应；`smoke-omp.py` 则用本地假上游启动真实 NativeAOT server/client 与两个 Bun worker，检查转换后的内容提前到达、并发请求、远端认证头、公开昵称统计、原始字节统计和子进程退出。
 

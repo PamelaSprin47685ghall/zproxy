@@ -10,10 +10,10 @@ import subprocess
 import sys
 import tempfile
 
-from bundle_support import ROOT, run, sha256
+from bundle_support import ROOT, run
 
 
-COMMIT_KEYS = ("commit", "ompCommit", "ag2apiCommit")
+COMMIT_KEYS = ("commit", "ompCommit")
 
 
 def recorded_commit(*candidates):
@@ -42,9 +42,9 @@ def main():
         plugin = appdir / "usr/lib/zproxy/omp"
         commands = working / "commands"
         commands.mkdir()
-        # AppRun and the isolated AG fixture need these host tools. No host
-        # Bun, dotnet, or Go command is available to the extracted bundle.
-        for name in ("dirname", "unshare", "true", "ip", "mount", "openssl"):
+        # AppRun needs these host tools. No host Bun, dotnet, or Go command is
+        # available to the extracted bundle.
+        for name in ("dirname", "true"):
             executable = shutil.which(name) or shutil.which(name, path="/usr/sbin:/sbin")
             if not executable:
                 raise RuntimeError(f"The extracted AppImage smoke requires {name}.")
@@ -65,15 +65,8 @@ def main():
         upstream = manifest.get("upstream") or {}
         if not recorded_commit(upstream.get("upstream"), upstream):
             raise RuntimeError("The image manifest lost the OMP source revision.")
-        worker = plugin / "bin/zproxy-ag"
-        worker_manifest = manifest.get("ag2apiWorker") or {}
-        if worker_manifest.get("workerSha256") != sha256(worker):
-            raise RuntimeError("The image includes a different AG2API codec worker.")
-        if not recorded_commit(worker_manifest.get("source"), worker_manifest):
-            raise RuntimeError("The image manifest lost the AG2API source revision.")
-        if (plugin / "vendor/ag2api").exists():
-            raise RuntimeError("The AG2API source build tree must not enter the image.")
-        run([sys.executable, ROOT / "scripts/smoke-ag2api.py", "--binary", worker], env=environment, timeout=60)
+        if not (plugin / "bin/agy-shim").is_file():
+            raise RuntimeError("The image lost the bundled agy shim.")
         run([bun, "-e", 'import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry"; '
              'import { LazyRouter } from "./router/router.mjs"; '
              'await import("@oh-my-pi/pi-ai/providers/openai-chat-server"); '
@@ -85,9 +78,7 @@ def main():
         run([sys.executable, ROOT / "scripts/smoke-native.py", "--binary", launcher], env=environment, timeout=90)
         run([sys.executable, ROOT / "scripts/smoke-omp.py", "--binary", launcher, "--omp-dir", plugin],
             env=environment, timeout=150)
-        run([sys.executable, ROOT / "scripts/smoke-omp.py", "--binary", launcher, "--omp-dir", plugin, "--antigravity2api"],
-            env=environment, timeout=150)
-    print("AppImage smoke passed: extracted NativeAOT core, bundled Bun, OMP and Go codec, direct relay, and split response conversion.")
+    print("AppImage smoke passed: extracted NativeAOT core, bundled Bun, OMP with the agy shim, direct relay, and split response conversion.")
 
 
 if __name__ == "__main__":

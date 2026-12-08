@@ -48,22 +48,20 @@ python3 scripts/smoke-native.py --binary artifacts/linux-x64/ZProxy
 
 ### 可选 OMP 与 AppImage
 
-重插件不固定上游版本：每次准备构建时，`scripts/prepare-omp.py` 与 `scripts/prepare-ag2api.py` 取样 OMP、Antigravity2API 的默认分支最新提交，并从各自官方源取最新的 Bun、Go、native addon 与 AppImage 工具。路由引擎与宿主桥接（`plugins/omp/router`、`plugins/omp/shim`）由本仓库维护，来源与许可见 [NOTICE-shims.md](plugins/omp/NOTICE-shims.md)。交接补丁按唯一精确锚点幂等应用，上游一移动就重新校验语义，不会默默套用失效补丁。npm 依赖树随取样源码重新解析，`bun.lock` 在构建时重生成。没有下载摘要固定表；产物把本次实际的 OMP commit、AG2API commit、Bun 版本、worker 与 addon 摘要写入随包的 `bundle.json`，供事后追溯。同一份源码重跑构建结果不变，不同日期取样得到不同上游版本，这是预期行为。
+重插件不固定上游版本：每次准备构建时，`scripts/prepare-omp.py` 取样 OMP 的默认分支最新提交，并从官方源取最新的 Bun、native addon 与 AppImage 工具。agy-shim 随本仓库维护，不随上游取样。路由引擎与宿主桥接（`plugins/omp/router`、`plugins/omp/shim`）由本仓库维护，来源与许可见 [NOTICE-shims.md](plugins/omp/NOTICE-shims.md)。交接补丁按唯一精确锚点幂等应用，上游一移动就重新校验语义，不会默默套用失效补丁。npm 依赖树随取样源码重新解析，`bun.lock` 在构建时重生成。没有下载摘要固定表；产物把本次实际的 OMP commit、Bun 版本、worker 与 addon 摘要写入随包的 `bundle.json`，供事后追溯。同一份源码重跑构建结果不变，不同日期取样得到不同上游版本，这是预期行为。
 
 在已有 NativeAOT 产物基础上，使用 Python 3.11 或更新版本：
 
 ```sh
 sudo apt-get install --no-install-recommends -y desktop-file-utils
 python3 scripts/prepare-omp.py
-python3 scripts/prepare-ag2api.py
 plugins/omp/bin/bun run --cwd plugins/omp test
 python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugins/omp
-python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugins/omp --antigravity2api
 python3 scripts/build-appimage.py --binary artifacts/linux-x64/ZProxy
 python3 scripts/smoke-appimage.py --image artifacts/zproxy-omp-linux-x64.AppImage
 ```
 
-AppImage 包含本体、Bun、OMP 运行所需源码和 production npm 包、native addon、静态 AG 协议 worker、Zstd/OpenSSL 及非 glibc 动态依赖。它不要求主机安装 Bun、Go 或 .NET；主机仍提供 Linux 内核、glibc 和 CA 信任根。构建用 `readelf` 计算所需 GLIBC 符号下限，并把结果与二进制 hash、源版本、库版本写入随包的 `bundle.json`。Ubuntu 24.04 是构建基线，实际 ABI 下限以该次产物的 manifest 为准。产物不承诺在任意 Linux 发行版上运行。
+AppImage 包含本体、Bun、OMP 运行所需源码和 production npm 包、native addon、agy-shim、Zstd/OpenSSL 及非 glibc 动态依赖。它不要求主机安装 Bun、Go 或 .NET；主机仍提供 Linux 内核、glibc 和 CA 信任根。构建用 `readelf` 计算所需 GLIBC 符号下限，并把结果与二进制 hash、源版本、库版本写入随包的 `bundle.json`。Ubuntu 24.04 是构建基线，实际 ABI 下限以该次产物的 manifest 为准。产物不承诺在任意 Linux 发行版上运行。
 
 安装 FUSE 时可以直接执行 AppImage；也可以解包运行：
 
@@ -204,19 +202,13 @@ server 与 client 命令分别在远端和本机执行，且沿用前文各自�
 
 `routesFile` 和日志路径按 `shims.json` 所在目录解析。`stateDbPath` 由原配置模块处理；建议使用明确的服务器私有绝对路径。`plugin-bridge` 启用且未配置 `pluginsDir` 时，默认加载随包的 `plugins/omp/plugins`（包含固定版本的 `oh-my-pi-plugin-command-code`，使 Command Code 走 `/alpha/generate` 插件传输而非 `/provider/v1`）。`shimsConfig` 不是把所有旧猴子补丁无条件重新装上：已由官方功能接管的 shim 删除，必须保留的部分在对应边界实现。每项处理和限制见 [OMP_PARITY.md](docs/OMP_PARITY.md)。原路由事件日志属于远端私有诊断；公开 `/reports` 仍只显示昵称及聚合计数。
 
-### Antigravity 使用 Go 协议适配
+### Antigravity 经官方 agy
 
-在远端 `remote.json` 加入以下字段，令路由最终选中的 `google-antigravity` 模型使用 Antigravity2API 的请求与响应规则：
+Antigravity 现在由服务器端的官方 OMP `antigravity-cli` 提供方承载：远端 OMP 启动 agy ACP 子进程，负责账户选择、模型解析、凭据刷新、会话状态和全部解码，输出标准 OpenAI SSE。agy 连接上游的方式不在 zproxy 边界内。
 
-```json
-"antigravity2api": true
-```
+zproxy 保留其核心职责：本地到服务器的压缩隧道与 HTTP/1.1 式多路复用承载这条流量，降低跨国线路的握手开销。本地端收到的是标准 OpenAI SSE，不带解码标记，按 identity 元数据原样透传，不在本地运行任何 Antigravity 专用解码器。agy 的解码在服务器侧完成，不给本地进程添负担。
 
-默认关闭。启用后，远端仍由现有 OMP 账户库和共享路由选择账户、解析模型、刷新凭据并发起 HTTP 请求；Go 只准备请求正文。原始下行通过原隧道到本机，交给本地 Go worker 解析并输出 OpenAI chat / text completions。客户端从受限的 `antigravity2api` recipe 自动选择该 codec，无需取得服务器配置。两个 Go worker 均按需启动，随所属 OMP worker 关闭。
-
-这条路径不启动 Antigravity2API 自带的账号池、管理服务、数据库或调度器。AG 的模型、provider、账户容量不再套旧路由的固定并发上限，本地 Go 解析也不套普通 OMP 解析器的 4 路限制。zproxy 的每隧道 `--max-streams`、内存额度、取消和背压仍然有效，上游实际返回的 429 和配额状态仍由远端路由处理。它不会把上游拒绝解释成无限重试。
-
-本地缓存匹配当前对话的 thought signature，下一轮把所需签名作为私有请求上下文交回远端。缓存上限 256 条 / 4 MiB、有效期 30 分钟，进程退出即清空；它不含账户凭据。已有工具签名会保留。`reasoning_effort: "none"` 对必须思考的模型只隐藏输出思考；只有目录明确支持关闭的模型才按其 off 路由关闭。完整边界、构建方式和验证见 [AG2API.md](docs/AG2API.md)。
+远端 OMP 通过 `PI_AGY_PATH` 找到随包的 agy-shim。agy-shim 把 OMP 系统提示从上游 system-instruction 槽位移入用户内容——上游对那种措辞直接返回 429,而 agy 会无限重试。`lazy/*` 别名解析到 `antigravity-cli` 模型并保留跨模型回退链；路由的账户轮转、健康、亲和与速度采样对这些模型同样有效。zproxy 除每隧道 `--max-streams`、内存额度、取消和背压外不设额外的并发上限,上游实际的 429 与配额状态由远端路由处理。本地不需要任何凭据。
 
 ### 同接口提供方直接通过
 
@@ -338,7 +330,7 @@ handler 的调用者持有输入请求，并在最终响应使用完后释放它
 
 `dotnet test zproxy.slnx --configuration Release` 覆盖用户凭据、持久化、管理权限和报告隔离，以及 HTTP 分段、帧、加密、压缩历史、双工、额度、并发、取消、断线不重放、插件短路、recipe 校验和解码器行为。`plugins/omp` 下的 Bun 测试直接使用固定版本官方模块、原路由组件和自有假上游，检查响应交接、格式转换、凭据边界及补丁漂移。
 
-[CI](.github/workflows/ci.yml) 的发布门槛包括：运行 F#、Bun、Go 测试，构建静态 AG worker 并检查私有 Unix HTTP，发布 Linux x64 NativeAOT，运行 [smoke-native.py](scripts/smoke-native.py) 和 [smoke-omp.py](scripts/smoke-omp.py) 的普通 OMP / AG 两种模式，构建真实 AppImage，再通过 [smoke-appimage.py](scripts/smoke-appimage.py) 解包验证。解包测试执行普通转发、OMP 分拆和 AG 全链路；不依赖主机 Bun、Go 或 .NET。AG 测试包括首字提前到达、六个并发文本补全以及下一轮签名恢复。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤完成才上传对应产物；当前运行是否通过以 PR 的 CI 结果为准。
+[CI](.github/workflows/ci.yml) 的发布门槛包括：运行 F# 与 Bun 测试，发布 Linux x64 NativeAOT，运行 [smoke-native.py](scripts/smoke-native.py) 和 [smoke-omp.py](scripts/smoke-omp.py)，构建真实 AppImage，再通过 [smoke-appimage.py](scripts/smoke-appimage.py) 解包验证。解包测试执行普通转发与 OMP 分拆；不依赖主机 Bun 或 .NET。OMP 测试包括首字提前到达与并发文本补全。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤完成才上传对应产物；当前运行是否通过以 PR 的 CI 结果为准。
 
 目前没有发布吞吐、首字延迟或 RSS 测量结果。缩小窗口会改变可复用的历史，不能单凭参数推断速度和压缩比。一条 TCP 连接中的流可以交错发送，但丢包恢复仍可能让所有流共同等待。
 
