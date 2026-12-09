@@ -2,7 +2,7 @@
 // The local worker has no account store, upstream URL, or network fetch path.
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
-import { decodeUpstream, errorResponse, finishBody, jsonResponse } from "./local-codec.mjs";
+import { decodeUpstream, errorResponse, jsonResponse } from "./local-codec.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { createForgeWorker } from "./forge-worker.mjs";
@@ -11,8 +11,6 @@ import { createTrace } from "./trace.mjs";
 
 const MAX_ENVELOPE = 65536;
 const MAX_REQUEST = 64 * 1024 * 1024;
-const MAX_ACTIVE = 4;
-const MAX_WAITING = 256;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 class InputReader {
@@ -88,61 +86,13 @@ export async function readDecodeRequest(request) {
   }
 }
 
-export async function startLocal(socket, { reasoningOrder = false, onShutdown, maxActive = MAX_ACTIVE, maxWaiting = MAX_WAITING } = {}) {
+export async function startLocal(socket, { reasoningOrder = false, onShutdown } = {}) {
   socket = resolve(socket);
   try {
     const existing = await lstat(socket);
     if (!existing.isSocket()) throw new Error("The local socket path is not a socket.");
     await unlink(socket);
   } catch (error) { if (error.code !== "ENOENT") throw error; }
-  let active = 0;
-  const waiters = [];
-  const wake = () => {
-    while (active < maxActive && waiters.length > 0) waiters.shift()();
-  };
-  const acquire = signal => {
-    if (active < maxActive && waiters.length === 0) {
-      active++;
-      let released = false;
-      return Promise.resolve(() => {
-        if (released) return;
-        released = true;
-        active--;
-        wake();
-      });
-    }
-    if (waiters.length >= maxWaiting) {
-      return Promise.reject(Object.assign(new Error("The local OMP parser is busy."), { status: 503 }));
-    }
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        active--;
-        wake();
-      };
-      const ready = () => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", cancel);
-        active++;
-        resolve(release);
-      };
-      const cancel = () => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", cancel);
-        const index = waiters.indexOf(ready);
-        if (index >= 0) waiters.splice(index, 1);
-        reject(signal.reason ?? new Error("The local OMP parser wait was cancelled."));
-      };
-      waiters.push(ready);
-      signal.addEventListener("abort", cancel, { once: true });
-      if (signal.aborted) cancel();
-    });
-  };
   let stopping = false;
   const forge = createForgeWorker();
   const stop = async failed => {
@@ -209,15 +159,11 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown, m
     }
     if (request.method !== "POST" || path !== "/decode") return errorResponse("Unknown local decoder route.", 404);
     if (stopping) return errorResponse("The local OMP parser is stopping.", 503);
-    let release = () => {};
     let decode;
     try {
       decode = await readDecodeRequest(request);
-      release = await acquire(decode.signal);
-      const response = await decodeUpstream({ ...decode, reasoningOrder });
-      return new Response(finishBody(response.body, release), { status: response.status, headers: response.headers });
+      return await decodeUpstream({ ...decode, reasoningOrder });
     } catch (error) {
-      release();
       await decode?.body.cancel(error).catch(() => {});
       const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 502;
       const raw = typeof error?.detail === "string" && error.detail ? error.detail

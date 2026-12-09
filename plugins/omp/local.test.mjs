@@ -486,10 +486,10 @@ test("private HTTP IPC sends response bytes before request EOF", async () => {
   }
 });
 
-test("local /decode queues muse streams, bounds the wait queue, and recovers after cancellation", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "local-queue-"));
+test("local /decode streams a fifth Muse response without waiting for the first four", async () => {
+  const directory = await mkdtemp(join(import.meta.dir, "local-concurrent-"));
   const socketPath = join(directory, "local.sock");
-  const server = await startLocal(socketPath, { maxActive: 2, maxWaiting: 1 });
+  const server = await startLocal(socketPath);
   const request = { ...chatRequest, model: "muse-code/fixture", stream: true };
   const original = encoder.encode(JSON.stringify(request));
   const envelope = encoder.encode(JSON.stringify({
@@ -508,31 +508,21 @@ test("local /decode queues muse streams, bounds the wait queue, and recovers aft
       .then(response => ({ response, end() { input.enqueue(wire); input.close(); } }));
   };
   try {
-    const active = [await send(), await send()];
-    expect(active.every(item => item.response.status === 200)).toBe(true);
+    const deadline = AbortSignal.timeout(2500);
+    const firstFour = await Promise.all(Array.from({ length: 4 }, () => send(deadline)));
+    expect(firstFour.every(item => item.response.status === 200)).toBe(true);
 
-    const controller = new AbortController();
-    let queuedSettled = false;
-    const queued = send(controller.signal).then(value => { queuedSettled = true; return value; }, error => { queuedSettled = true; throw error; });
-    await Bun.sleep(50);
-    expect(queuedSettled).toBe(false);
+    // Keep all four response bodies and their upstream streams open.
+    const fifth = await send(deadline);
+    expect(fifth.response.status).toBe(200);
+    fifth.end();
+    expect(await fifth.response.text()).toContain("Hello");
 
-    const overflow = await send();
-    expect(overflow.response.status).toBe(503);
-    expect((await overflow.response.json()).error.message).toBe("The local OMP parser is busy.");
-
-    controller.abort();
-    await expect(queued).rejects.toBeDefined();
-
-    const next = send();
-    active[0].end();
-    expect(await active[0].response.text()).toContain("Hello");
-    const resumed = await next;
-    expect(resumed.response.status).toBe(200);
-    resumed.end();
-    active[1].end();
-    expect(await resumed.response.text()).toContain("Hello");
-    expect(await active[1].response.text()).toContain("Hello");
+    await firstFour[0].response.body.cancel();
+    for (const item of firstFour.slice(1)) item.end();
+    for (const item of firstFour.slice(1)) {
+      expect(await item.response.text()).toContain("Hello");
+    }
   } finally {
     await server.close();
     await rm(directory, { recursive: true, force: true });
