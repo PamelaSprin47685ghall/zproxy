@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { installAgyFixPatch } from "../src/patch.mjs";
+import { hasNativeCheckpoint, installAgyFixPatch } from "../src/patch.mjs";
 import { SYSTEM_OPEN } from "../src/demoter.mjs";
 import {
 	ChunkIngestError,
@@ -75,7 +75,7 @@ const TEST_MODEL = {
  * unstable_forkSession, closeSession, setSessionConfigOption, prompt, cancel,
  * and MCP tool calls for deterministic end-to-end AgyHost tests.
  */
-function createFakeAcpHarness({ failFork = false, onPromptTurn = null } = {}) {
+function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPromptTurn = null } = {}) {
 	let nextSessionSeq = 1;
 	const calls = {
 		newSession: [],
@@ -115,6 +115,9 @@ function createFakeAcpHarness({ failFork = false, onPromptTurn = null } = {}) {
 			},
 			async loadSession(params) {
 				calls.loadSession.push(structuredClone(params));
+				if (typeof onLoadSession === "function") {
+					await onLoadSession(params);
+				}
 				if (!sessions.has(params.sessionId)) sessions.set(params.sessionId, { prompts: [] });
 				return {
 					configOptions: [
@@ -815,6 +818,303 @@ describe("agy-fix runtime patch integration", () => {
 		);
 		expect(w2.output.stopReason).toBe("stop");
 		expect(w2.output.content.find((b) => b.type === "text")?.text).toContain("The error text is:");
+
+		await host.dispose();
+	});
+
+	test("skips mutated #park SQLite checkpoints, restores earlier durable end_turn checkpoint, and never emits >150KB error on async QA fork", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-mutated-ckpt-"));
+		const sourceConvId = crypto.randomUUID();
+		createFakeAgyConversationDb(tmpDir, sourceConvId);
+		const storePath = conversationStorePath(tmpDir, sourceConvId);
+
+		const bigPad = "P".repeat(170_000);
+		const u1 = { role: "user", content: [{ type: "text", text: `big prefix ${bigPad}` }], timestamp: 1 };
+		const a1 = {
+			role: "assistant",
+			content: [{ type: "text", text: "durable end_turn answer" }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			stopReason: "stop",
+			timestamp: 2,
+		};
+		const endTurnDigest = transcriptDigest([u1, a1]);
+		const durableCkpt = readConversationCheckpoint(tmpDir, sourceConvId, endTurnDigest);
+		a1.providerPayload = {
+			type: "antigravityCli",
+			conversationId: sourceConvId,
+			digest: endTurnDigest,
+			checkpoint: durableCkpt,
+		};
+
+		// Simulate an in-flight #park (toolUse) step written into SQLite, recorded as a
+		// stale legacy checkpoint, and then mutated in-place by agy when the tool returned.
+		const db = new Database(storePath);
+		db.run("INSERT INTO steps VALUES (2, X'AA')");
+		db.run("INSERT INTO parent_references VALUES (2, 1)");
+		db.run("INSERT INTO gen_metadata VALUES (1, X'01')");
+		db.close();
+
+		const u2 = { role: "user", content: [{ type: "text", text: "run async qa" }], timestamp: 3 };
+		const a2 = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-async", name: "todo", arguments: { mode: "async", role: "qa" } }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			stopReason: "toolUse",
+			timestamp: 4,
+		};
+		const staleToolDigest = transcriptDigest([u1, a1, u2, a2]);
+		const staleToolCkpt = readConversationCheckpoint(tmpDir, sourceConvId, staleToolDigest);
+		a2.providerPayload = {
+			type: "antigravityCli",
+			conversationId: sourceConvId,
+			digest: staleToolDigest,
+			checkpoint: staleToolCkpt,
+		};
+
+		// Mutate step 2 in place (exact behavior of agy 1.5.25 when MCP tool result arrives).
+		const dbMut = new Database(storePath);
+		dbMut.run("UPDATE steps SET payload = X'BBCC' WHERE idx = 2");
+		dbMut.close();
+
+		// Pre-check: mutated #park checkpoint MUST be rejected; durable end_turn checkpoint MUST survive.
+		expect(hasNativeCheckpoint(conversationStorePath, tmpDir, sourceConvId, staleToolCkpt, staleToolDigest)).toBe(false);
+		expect(hasNativeCheckpoint(conversationStorePath, tmpDir, sourceConvId, durableCkpt, endTurnDigest)).toBe(true);
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ emitUpdate }) => {
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "QA_FORK_OK" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const tr2 = {
+			role: "toolResult",
+			toolCallId: "tc-async",
+			toolName: "todo",
+			isError: false,
+			content: [{ type: "text", text: "QA started" }],
+			timestamp: 5,
+		};
+		const uQa = { role: "user", content: [{ type: "text", text: "execute qa checks" }], timestamp: 6 };
+
+		// Fresh AgyHost (exact behavior of async QA sub-session) with >170KB inherited prefix
+		const qaHost = new AgyHost(tmpDir);
+		const wQa = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await qaHost.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SYS"], messages: [u1, a1, u2, a2, tr2, uQa], tools: [] },
+			{},
+			wQa,
+		);
+
+		expect(wQa.output.stopReason).toBe("stop");
+		expect(wQa.output.content.find((b) => b.type === "text")?.text).toBe("QA_FORK_OK");
+		// Restored durable a1 checkpoint via loadSession (NOT crashed with 150,000-byte limit!)
+		expect(harness.calls.loadSession).toHaveLength(1);
+		expect(harness.calls.newSession).toHaveLength(0);
+
+		// Also verify new toolUse turns never pollute providerPayload.checkpoint
+		const parentHarness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate, onCall }) => {
+				emitUpdate({ sessionUpdate: "tool_call", title: "mcp_ide-tools_bash" });
+				void onCall("bash", { command: "echo ok" }, sessionId);
+				return new Promise(() => {});
+			},
+		});
+		patchHandle.uninstall();
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => ({ steps: 99, generations: 9, executions: 2 }),
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: parentHarness.startTransportFactory },
+		);
+		const parentHost = new AgyHost(tmpDir);
+		const wTool = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await parentHost.step(
+			TEST_MODEL,
+			{
+				systemPrompt: ["SYS"],
+				messages: [{ role: "user", content: [{ type: "text", text: "run tool" }], timestamp: 10 }],
+				tools: [{ name: "bash", description: "run", parameters: { type: "object", properties: { command: { type: "string" } } } }],
+			},
+			{},
+			wTool,
+		);
+		expect(wTool.output.stopReason).toBe("toolUse");
+		expect(wTool.output.providerPayload?.checkpoint).toBeUndefined();
+
+		await qaHost.dispose();
+		await parentHost.dispose();
+	});
+
+	test("falls back cleanly to Tier 2 chunking when Tier 1A loadSession fails on a >180KB conversation (zero 150KB leak)", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-t1a-fallback-"));
+		const sourceConvId = crypto.randomUUID();
+		createFakeAgyConversationDb(tmpDir, sourceConvId);
+
+		const bigText = "X".repeat(185_000);
+		const u1 = { role: "user", content: [{ type: "text", text: bigText }], timestamp: 1 };
+		const a1 = {
+			role: "assistant",
+			content: [{ type: "text", text: "turn 1 done" }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			stopReason: "stop",
+			timestamp: 2,
+		};
+		const d1 = transcriptDigest([u1, a1]);
+		const ckpt = readConversationCheckpoint(tmpDir, sourceConvId, d1);
+		a1.providerPayload = {
+			type: "antigravityCli",
+			conversationId: sourceConvId,
+			digest: d1,
+			checkpoint: ckpt,
+		};
+		const u2 = { role: "user", content: [{ type: "text", text: "continue after load failure" }], timestamp: 3 };
+
+		let loadAttempts = 0;
+		const harness = createFakeAcpHarness({
+			onLoadSession: async () => {
+				loadAttempts += 1;
+				throw new Error("simulated incompatible native store");
+			},
+			onPromptTurn: async ({ emitUpdate }) => {
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TIER2_RESCUED" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const w = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, a1, u2], tools: [] }, {}, w);
+
+		expect(loadAttempts).toBe(1);
+		expect(w.output.stopReason).toBe("stop");
+		expect(w.output.content.find((b) => b.type === "text")?.text).toBe("TIER2_RESCUED");
+		// Fell back to Tier 2 fresh session + zero-garbage prefix chunking (at least 2 prompts: >=1 ingest + 1 final)
+		expect(harness.calls.newSession).toHaveLength(1);
+		expect(harness.calls.prompts.length).toBeGreaterThanOrEqual(2);
+
+		await host.dispose();
+	});
+
+	test("Tier 1A restore chunks oversized >160KB tails and resumes natively on Turn 2", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-t1a-chunked-tail-"));
+		const sourceConvId = crypto.randomUUID();
+		createFakeAgyConversationDb(tmpDir, sourceConvId);
+
+		const u1 = { role: "user", content: [{ type: "text", text: "anchor turn 1" }], timestamp: 1 };
+		const a1 = {
+			role: "assistant",
+			content: [{ type: "text", text: "anchor done" }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			stopReason: "stop",
+			timestamp: 2,
+		};
+		const d1 = transcriptDigest([u1, a1]);
+		const ckpt = readConversationCheckpoint(tmpDir, sourceConvId, d1);
+		a1.providerPayload = {
+			type: "antigravityCli",
+			conversationId: sourceConvId,
+			digest: d1,
+			checkpoint: ckpt,
+		};
+
+		// Oversized tail (>160KB) accumulated since durable end_turn checkpoint
+		const u2 = { role: "user", content: [{ type: "text", text: `huge tail ${"T".repeat(165_000)}` }], timestamp: 3 };
+		const u3 = { role: "user", content: [{ type: "text", text: "follow up turn" }], timestamp: 4 };
+
+		let turn = 0;
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ emitUpdate }) => {
+				turn += 1;
+				emitUpdate({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: turn === 1 ? "TAIL_CHUNKED_OK" : "TURN2_LIVE_RESUME_OK" },
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, a1, u2], tools: [] }, {}, w1);
+		expect(w1.output.stopReason).toBe("stop");
+		expect(w1.output.content.find((b) => b.type === "text")?.text).toBe("TAIL_CHUNKED_OK");
+		expect(harness.calls.loadSession).toHaveLength(1);
+		expect(harness.calls.newSession).toHaveLength(0);
+
+		// Turn 2 should hit live resume directly on the same loaded session (still only 1 loadSession, 0 newSession)
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, a1, u2, w1.output, u3], tools: [] }, {}, w2);
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((b) => b.type === "text")?.text).toBe("TURN2_LIVE_RESUME_OK");
+		expect(harness.calls.loadSession).toHaveLength(1);
+		expect(harness.calls.newSession).toHaveLength(0);
 
 		await host.dispose();
 	});

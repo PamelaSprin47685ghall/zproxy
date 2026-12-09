@@ -48,6 +48,13 @@ export class ForkFallbackError extends Error {
 	}
 }
 
+export class RestoreFallbackError extends Error {
+	constructor(message, cause) {
+		super(message, cause ? { cause } : undefined);
+		this.name = "RestoreFallbackError";
+	}
+}
+
 export class ChunkIngestError extends Error {
 	constructor(message, cause) {
 		super(message, cause ? { cause } : undefined);
@@ -203,6 +210,7 @@ export async function sendIngestChunk(
 
 export function createTransportController({ demoter = null, tipRegistry = null, log = null } = {}) {
 	let forkSourceId = null;
+	let expectRestore = false;
 	let chunkedSend = null;
 	let ingesting = false;
 	let sawOutputDuringIngest = false;
@@ -233,6 +241,16 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			const id = forkSourceId;
 			forkSourceId = null;
 			return id;
+		},
+
+		armRestore() {
+			expectRestore = true;
+		},
+
+		consumeRestoreGuard() {
+			const armed = expectRestore;
+			expectRestore = false;
+			return armed;
 		},
 
 		armChunks(prefixChunks, finalBlocks) {
@@ -333,6 +351,7 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 
 		reset() {
 			forkSourceId = null;
+			expectRestore = false;
 			chunkedSend = null;
 			ingesting = false;
 			sawOutputDuringIngest = false;
@@ -418,6 +437,11 @@ export function wrapAcpConnection(
 		},
 
 		async newSession(params) {
+			if (controller.consumeRestoreGuard()) {
+				throw new RestoreFallbackError(
+					"Tier 1A restore silently degraded to fresh newSession; aborting so patch.mjs can fall back cleanly",
+				);
+			}
 			const forkSourceId = controller.consumeForkTarget();
 			if (forkSourceId) {
 				const cleaned = demoter.beforeExistingSession("session/fork", params);
@@ -443,9 +467,11 @@ export function wrapAcpConnection(
 			return created;
 		},
 
-		loadSession(params) {
+		async loadSession(params) {
 			const cleaned = demoter.beforeExistingSession("session/load", params);
-			return rawConnection.loadSession(cleaned);
+			const loaded = await rawConnection.loadSession(cleaned);
+			controller.consumeRestoreGuard();
+			return loaded;
 		},
 
 		resumeSession(params) {

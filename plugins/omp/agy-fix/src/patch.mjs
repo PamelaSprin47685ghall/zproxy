@@ -5,6 +5,7 @@
 // AgyHost.prototype.{step, close, dispose, replayedDigests, conversationId,
 // hasPendingTurn} cleanly with full fail-open behavior.
 
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -23,9 +24,12 @@ import {
 } from "./tip-registry.mjs";
 import {
 	ForkFallbackError,
+	RestoreFallbackError,
 	createEnhancedStartTransport,
 	createTransportController,
 } from "./transport.mjs";
+
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 
 const PATCH_SLOT = Symbol.for("agy-fix.patch-installed.v1");
 const INNER_HOST = Symbol("agy-fix.inner-host");
@@ -154,9 +158,90 @@ function createGeminiDirResolver({ agyGeminiDir, conversationStorePath }) {
 	};
 }
 
+function isSqliteFile(filePath) {
+	let fd;
+	try {
+		fd = fs.openSync(filePath, "r");
+		const buf = Buffer.allocUnsafe(SQLITE_MAGIC.length);
+		const read = fs.readSync(fd, buf, 0, SQLITE_MAGIC.length, 0);
+		return read === SQLITE_MAGIC.length && buf.equals(SQLITE_MAGIC);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Ignore close failure.
+			}
+		}
+	}
+}
+
+function readNextIndex(db, table) {
+	const row = db.query(`SELECT coalesce(max(idx) + 1, 0) AS next FROM ${table}`).get();
+	return row?.next ?? 0;
+}
+
+function computeSqlitePrefixFingerprint(db, checkpoint) {
+	const hash = createHash("sha256");
+	const tables = [
+		["steps", checkpoint.steps],
+		["parent_references", checkpoint.steps],
+		["gen_metadata", checkpoint.generations],
+		["executor_metadata", checkpoint.executions],
+	];
+	for (const [table, end] of tables) {
+		hash.update(table);
+		const columns = table === "gen_metadata" ? "idx" : "*";
+		for (const row of db.query(`SELECT ${columns} FROM ${table} WHERE idx < ? ORDER BY idx`).iterate(end)) {
+			for (const key of Object.keys(row).sort()) {
+				hash.update(JSON.stringify(key));
+				const value = row[key];
+				if (value instanceof Uint8Array) {
+					hash.update(`blob:${value.byteLength}:`);
+					hash.update(value);
+				} else {
+					const text = value === null ? "null" : String(value);
+					hash.update(`${typeof value}:${text.length}:${text}`);
+				}
+			}
+			hash.update("\n");
+		}
+	}
+	return FINGERPRINT_PREFIX + hash.digest("hex");
+}
+
+function verifySqliteCheckpoint(store, conversationId, checkpoint, recordedFingerprint) {
+	let db;
+	try {
+		db = new Database(store, { readonly: true, create: false });
+		const rows = db.query("SELECT cascade_id FROM trajectory_meta").all();
+		if (rows.length !== 1 || rows[0]?.cascade_id !== conversationId) return false;
+		if (
+			checkpoint.steps > readNextIndex(db, "steps") ||
+			checkpoint.generations > readNextIndex(db, "gen_metadata") ||
+			checkpoint.executions > readNextIndex(db, "executor_metadata")
+		) {
+			return false;
+		}
+		return computeSqlitePrefixFingerprint(db, checkpoint) === recordedFingerprint;
+	} catch {
+		return false;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// Ignore close error.
+		}
+	}
+}
+
 /**
  * Check read-only whether omp's native `.checkpoints` sidecar holds a valid
- * record for `(conversationId, checkpoint, digest)` and the source DB exists.
+ * record for `(conversationId, checkpoint, digest)` AND, when the store is a
+ * real SQLite database, verify that `prefixFingerprint(db, checkpoint)` still
+ * matches (rejecting checkpoints invalidated by later in-place `#park` updates).
  */
 export function hasNativeCheckpoint(conversationStorePath, geminiDir, conversationId, checkpoint, digest) {
 	if (!geminiDir || !conversationId || !checkpoint || !digest) return false;
@@ -173,6 +258,7 @@ export function hasNativeCheckpoint(conversationStorePath, geminiDir, conversati
 	} catch {
 		return false;
 	}
+	let matchedFingerprint = null;
 	const lines = raw.split("\n");
 	for (let i = lines.length - 1; i >= 0; i -= 1) {
 		const line = lines[i];
@@ -190,13 +276,86 @@ export function hasNativeCheckpoint(conversationStorePath, geminiDir, conversati
 				rec.checkpoint.generations > 0 &&
 				rec.checkpoint.executions > 0
 			) {
-				return true;
+				matchedFingerprint = rec.fingerprint;
+				break;
 			}
 		} catch {
 			// Skip incomplete lines.
 		}
 	}
-	return false;
+	if (!matchedFingerprint) return false;
+	if (!isSqliteFile(store)) return true;
+	return verifySqliteCheckpoint(store, conversationId, checkpoint, matchedFingerprint);
+}
+
+function isFallbackableReplayError(error) {
+	if (!error) return false;
+	if (
+		error instanceof ForkFallbackError ||
+		error instanceof RestoreFallbackError ||
+		error?.cause instanceof ForkFallbackError ||
+		error?.cause instanceof RestoreFallbackError
+	) {
+		return true;
+	}
+	const message = typeof error?.message === "string" ? error.message : String(error);
+	return (
+		/above the \d+-byte limit/i.test(message) ||
+		/conversation replay is \d+ bytes/i.test(message) ||
+		/Official ACP session\/fork failed/i.test(message) ||
+		/Tier 1A restore silently degraded/i.test(message) ||
+		/Antigravity CLI checkpoint/i.test(message)
+	);
+}
+
+function stripStaleCheckpointsAfter(messages, anchorIndex) {
+	let changed = false;
+	const out = messages.map((msg, idx) => {
+		if (
+			idx > anchorIndex &&
+			msg?.role === "assistant" &&
+			msg.providerPayload?.type === "antigravityCli" &&
+			msg.providerPayload.checkpoint
+		) {
+			changed = true;
+			const { checkpoint: _stale, ...restPayload } = msg.providerPayload;
+			return { ...msg, providerPayload: restPayload };
+		}
+		return msg;
+	});
+	return changed ? out : messages;
+}
+
+function findValidNativeRestore(
+	fullMessages,
+	{ geminiDir, conversationStorePath, transcriptDigest },
+) {
+	for (let index = fullMessages.length - 1; index >= 0; index -= 1) {
+		const message = fullMessages[index];
+		if (message?.role !== "assistant") continue;
+		const payload = message.providerPayload;
+		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
+		if (transcriptDigest(fullMessages.slice(0, index + 1)) !== payload.digest) continue;
+		if (
+			!hasNativeCheckpoint(
+				conversationStorePath,
+				geminiDir,
+				payload.conversationId,
+				payload.checkpoint,
+				payload.digest,
+			)
+		) {
+			continue;
+		}
+		return {
+			anchorIndex: index,
+			conversationId: payload.conversationId,
+			digest: payload.digest,
+			checkpoint: payload.checkpoint,
+			replay: fullMessages.slice(index + 1),
+		};
+	}
+	return null;
 }
 
 function makeSentinelMessage() {
@@ -251,7 +410,13 @@ function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matc
 	return true;
 }
 
-function createAnchor(prefixMessages, sentinelMessage, transcriptDigest, stableStringifyJson) {
+function createAnchor(
+	prefixMessages,
+	sentinelMessage,
+	transcriptDigest,
+	stableStringifyJson,
+	leadingMessages = null,
+) {
 	const prefixDigests = new Set();
 	const entries = prefixMessages.map((msg) => {
 		const digest = transcriptDigest([msg]);
@@ -281,6 +446,7 @@ function createAnchor(prefixMessages, sentinelMessage, transcriptDigest, stableS
 		prefixDigests,
 		entries,
 		sentinelMessage,
+		leadingMessages,
 	};
 }
 
@@ -456,11 +622,17 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			const digestChanged = fullDigest !== providerPayload.digest;
 			nextPayload = { ...providerPayload, digest: fullDigest };
 
-			// Happy Path 1A: densely record omp's own read-only checkpoint at #park
-			// toolUse boundaries as well as end_turn (when executor_metadata >= 1).
-			// Also re-record under fullDigest when anchored/chunked sentMessages differed
-			// from fullMessages so omp's .checkpoints sidecar matches nextPayload.digest.
-			if ((!nextPayload.checkpoint || digestChanged) && geminiDir && typeof readConversationCheckpoint === "function") {
+			// Happy Path 1A: ONLY record durable SQLite checkpoints at completed turn
+			// boundaries (`reason !== "toolUse"`). Recording at `#park` (`toolUse`)
+			// snapshots an in-flight `PENDING` step row that agy mutates in place the
+			// instant the MCP tool result returns, invalidating its prefixFingerprint
+			// and masking earlier durable `end_turn` checkpoints.
+			if (reason === "toolUse") {
+				if (nextPayload.checkpoint) {
+					const { checkpoint: _mutable, ...withoutCheckpoint } = nextPayload;
+					nextPayload = withoutCheckpoint;
+				}
+			} else if ((!nextPayload.checkpoint || digestChanged) && geminiDir && typeof readConversationCheckpoint === "function") {
 				try {
 					const checkpoint = readConversationCheckpoint(geminiDir, convId, fullDigest);
 					if (checkpoint) {
@@ -475,9 +647,9 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 				}
 			}
 
-			// Index checkpoint for stateless gateway clients (OpenAI/Anthropic wires with no
-			// providerPayload), including thinking-stripped digest when thinking blocks exist.
-			if (nextPayload.checkpoint && geminiDir) {
+			// Index durable end_turn checkpoint for stateless gateway clients (OpenAI/Anthropic
+			// wires with no providerPayload), including thinking-stripped digest when thinking blocks exist.
+			if (reason !== "toolUse" && nextPayload.checkpoint && geminiDir) {
 				let noThinkingCheckpoint = null;
 				if (
 					noThinkingDigest &&
@@ -538,7 +710,14 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 
 		const fullMessages = Array.isArray(context?.messages) ? context.messages : [];
 		const hintConvId = findLastAgyConversationId(fullMessages);
-		const geminiDir = resolveGeminiDir(options?.credentialVersion, hintConvId);
+		let geminiDir = resolveGeminiDir(options?.credentialVersion, hintConvId);
+		if (!geminiDir && typeof agyGeminiDir === "function") {
+			try {
+				geminiDir = agyGeminiDir();
+			} catch {
+				geminiDir = null;
+			}
+		}
 		if (!geminiDir) {
 			return origStep.call(this, model, context, options, writer);
 		}
@@ -599,9 +778,11 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 					})
 				) {
 					const suffix = fullMessages.slice(state.anchor.anchorLength);
-					mappedMessages = state.anchor.sentinelMessage
-						? [state.anchor.sentinelMessage, ...suffix]
-						: suffix;
+					mappedMessages = state.anchor.leadingMessages
+						? [...state.anchor.leadingMessages, ...suffix]
+						: state.anchor.sentinelMessage
+							? [state.anchor.sentinelMessage, ...suffix]
+							: suffix;
 				}
 				if (
 					mappedMessages &&
@@ -611,9 +792,26 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 						stableStringifyJson,
 					})
 				) {
-					return await runInner(mappedMessages);
+					try {
+						return await runInner(mappedMessages);
+					} catch (error) {
+						if (!isFallbackableReplayError(error) || writer?.done) throw error;
+						log?.(`live resume degraded (${error.message}); falling through to 3-tier ladder`);
+					}
 				}
 			}
+
+			const resetForFallback = () => {
+				state.anchor = null;
+				state.lastTranscript = null;
+				state.lastPendingToolCallId = undefined;
+				state.controller.reset();
+				try {
+					origClose.call(state.innerHost);
+				} catch {
+					// Best-effort inner host reset before next tier.
+				}
+			};
 
 			// Not resumable on the live innerHost: run the 3-tier decision ladder.
 			state.anchor = null;
@@ -623,35 +821,42 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 
 			const leadingSystemBytes = demoterEnabled ? systemBlockBytes(systemText) : 0;
 
-			// Resolve both Tier 1A (native disk checkpoint) and Tier 1B (in-RAM tip for
-			// official ACP session/fork), then pick whichever anchors CLOSER to the tail
-			// (preferring Tier 1A on ties). If Tier 1B is closer but session/fork fails,
-			// gracefully fall back to Tier 1A before resorting to Tier 2.
+			// Resolve both Tier 1A (verified immutable disk checkpoint) and Tier 1B
+			// (in-RAM tip for official ACP session/fork), then pick whichever anchors
+			// CLOSER to the tail (preferring Tier 1A on ties). Any failure in Tier 1A
+			// or Tier 1B before output is emitted falls back cleanly to the next tier
+			// and ultimately to Tier 2 zero-garbage chunking — never exposing omp's
+			// 150,000-byte single-replay limit.
 			let tier1A = null;
 
-			const nativePlan = planTurn(fullMessages, undefined);
-			if (
-				nativePlan?.kind === "restore" &&
-				hasNativeCheckpoint(
-					conversationStorePath,
-					geminiDir,
-					nativePlan.conversationId,
-					nativePlan.checkpoint,
-					nativePlan.digest,
-				)
-			) {
-				const tailPlan = buildReplayChunks(nativePlan.replay, {
+			const nativeRestore = findValidNativeRestore(fullMessages, {
+				geminiDir,
+				conversationStorePath,
+				transcriptDigest,
+			});
+			if (nativeRestore) {
+				const tailPlan = buildReplayChunks(nativeRestore.replay, {
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
 					leadingBytes: 0,
 					stableStringify: stableStringifyJson,
 				});
-				if (!tailPlan.chunked) {
-					tier1A = {
-						anchorIndex: fullMessages.length - nativePlan.replay.length - 1,
-						run: () => runInner(fullMessages),
-					};
-				}
+				tier1A = {
+					anchorIndex: nativeRestore.anchorIndex,
+					run: async () => {
+						state.controller.armRestore();
+						if (!tailPlan.chunked) {
+							const sanitized = stripStaleCheckpointsAfter(fullMessages, nativeRestore.anchorIndex);
+							return await runInner(sanitized);
+						}
+						const sentinel = makeSentinelMessage();
+						const prefixToAnchor = fullMessages.slice(0, nativeRestore.anchorIndex + 1);
+						const leading = [...prefixToAnchor, sentinel];
+						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
+						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
+						return await runInner(leading);
+					},
+				};
 			}
 
 			const statelessCkpt = tipRegistry.findRestorableCheckpoint(fullMessages, {
@@ -678,26 +883,32 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 					leadingBytes: 0,
 					stableStringify: stableStringifyJson,
 				});
-				if (!tailPlan.chunked) {
-					tier1A = {
-						anchorIndex: statelessCkpt.anchorIndex,
-						run: () => {
-							const prefixBase = statelessCkpt.stripThinking
-								? stripThinkingMessages(fullMessages.slice(0, statelessCkpt.anchorIndex + 1))
-								: fullMessages.slice(0, statelessCkpt.anchorIndex + 1);
-							prefixBase[statelessCkpt.anchorIndex] = {
-								...prefixBase[statelessCkpt.anchorIndex],
-								providerPayload: {
-									type: "antigravityCli",
-									conversationId: statelessCkpt.conversationId,
-									digest: statelessCkpt.digest,
-									checkpoint: statelessCkpt.checkpoint,
-								},
-							};
-							return runInner([...prefixBase, ...tail]);
-						},
-					};
-				}
+				tier1A = {
+					anchorIndex: statelessCkpt.anchorIndex,
+					run: async () => {
+						const prefixBase = statelessCkpt.stripThinking
+							? stripThinkingMessages(fullMessages.slice(0, statelessCkpt.anchorIndex + 1))
+							: fullMessages.slice(0, statelessCkpt.anchorIndex + 1);
+						prefixBase[statelessCkpt.anchorIndex] = {
+							...prefixBase[statelessCkpt.anchorIndex],
+							providerPayload: {
+								type: "antigravityCli",
+								conversationId: statelessCkpt.conversationId,
+								digest: statelessCkpt.digest,
+								checkpoint: statelessCkpt.checkpoint,
+							},
+						};
+						state.controller.armRestore();
+						if (!tailPlan.chunked) {
+							return await runInner([...prefixBase, ...stripStaleCheckpointsAfter(tail, -1)]);
+						}
+						const sentinel = makeSentinelMessage();
+						const leading = [...prefixBase, sentinel];
+						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
+						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
+						return await runInner(leading);
+					},
+				};
 			}
 
 			const tipMatch = tipRegistry.findRestorableTip(fullMessages, {
@@ -709,9 +920,17 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			});
 			const usableTip = tipMatch && tipMatch.anchorIndex < fullMessages.length - 1 ? tipMatch : null;
 
+			let tier1ATried = false;
 			// Prefer Tier 1A when it is at least as recent as the in-RAM tip.
 			if (tier1A && (!usableTip || tier1A.anchorIndex >= usableTip.anchorIndex)) {
-				return await tier1A.run();
+				tier1ATried = true;
+				try {
+					return await tier1A.run();
+				} catch (error) {
+					if (!isFallbackableReplayError(error) || writer?.done) throw error;
+					log?.(`Tier 1A restore failed (${error.message}); falling back to Tier 1B/Tier 2`);
+					resetForFallback();
+				}
 			}
 
 			// Tier 1B: official public ACP `session/fork` on exact in-RAM tip
@@ -740,22 +959,22 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 					state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 					return await runInner([sentinel]);
 				} catch (error) {
-					const isForkFailure =
-						error instanceof ForkFallbackError ||
-						error?.cause instanceof ForkFallbackError ||
-						(typeof error?.message === "string" && error.message.includes("Official ACP session/fork failed"));
-					if (!isForkFailure || writer?.done) throw error;
+					if (!isFallbackableReplayError(error) || writer?.done) throw error;
+					log?.(`Tier 1B fork failed (${error.message}); falling back`);
 					tipRegistry.invalidate(usableTip.conversationId);
-					state.anchor = null;
-					state.lastTranscript = null;
-					state.lastPendingToolCallId = undefined;
-					state.controller.reset();
+					resetForFallback();
 				}
 			}
 
-			// If a newer Tier 1B fork failed, still fall back to an earlier Tier 1A checkpoint!
-			if (tier1A) {
-				return await tier1A.run();
+			// If a newer Tier 1B fork failed, still try an earlier verified Tier 1A checkpoint!
+			if (tier1A && !tier1ATried) {
+				try {
+					return await tier1A.run();
+				} catch (error) {
+					if (!isFallbackableReplayError(error) || writer?.done) throw error;
+					log?.(`Tier 1A fallback failed (${error.message}); falling back to Tier 2`);
+					resetForFallback();
+				}
 			}
 
 			// Tier 2: Universal fallback — fresh session with zero-garbage
@@ -768,7 +987,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 				stableStringify: stableStringifyJson,
 			});
 			if (!fullPlan.chunked) {
-				return await runInner(fullMessages);
+				return await runInner(stripStaleCheckpointsAfter(fullMessages, -1));
 			}
 			const sentinel = makeSentinelMessage();
 			state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson);
