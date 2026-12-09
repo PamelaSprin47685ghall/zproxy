@@ -11,11 +11,11 @@ open ZProxy
 /// is gone: validateRecipe must reject antigravity2api and any agProvider
 /// family, and the request-preparation hook must not exist in the pipeline.
 module OmpMetadataContractTests =
-    let private recipe = """{"api":"openai-completions","provider":"example","id":"model","reasoning":true,"input":["text"],"contextWindow":8192,"maxTokens":1024,"compat":{}}"""
+    let private recipe = """{"api":"openai-completions","provider":"example","id":"model","reasoning":true,"input":["text"],"compat":{}}"""
 
     let private metadata value =
         let encoded = JsonSerializer.Serialize<string>(value)
-        Encoding.UTF8.GetBytes("""{"decoder":"omp-response","version":1,"modelAlias":"public","requestId":"request","attempt":1,"isStreaming":true,"recipe":""" + encoded + "}")
+        Encoding.UTF8.GetBytes("""{"decoder":"omp-response","version":2,"modelAlias":"public","requestId":"request","attempt":1,"isStreaming":true,"recipe":""" + encoded + "}")
 
     let private accepts value =
         OmpMetadata.read (metadata value) |> ignore
@@ -60,5 +60,5 @@ module OmpMetadataContractTests =
         // regardless of which rule the implementation checks first; it must
         // never be silently accepted because a sibling field looked valid.
         let ag = recipe.Replace("openai-completions", "antigravity2api")
-        rejects (ag.Replace("\"contextWindow\":8192", "\"contextWindow\":0"))
+        rejects (ag.Replace("\"compat\":{}", "\"contextWindow\":8192,\"compat\":{}"))
         rejects (ag.Replace("\"reasoning\":true", "\"reasoning\":1"))

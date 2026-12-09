@@ -240,6 +240,48 @@ module SessionTests =
     }
 
     [<Fact>]
+    let ``Server rejects absent different and repeated release before looking up credentials`` () = task {
+        for versions in [ []; [ "5.0.1" ]; [ Crypto.Release; Crypto.Release ] ] do
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
+            let first, second = DuplexStream.Pair()
+            use client = new HttpWire.Connection(first)
+            use server = new HttpWire.Connection(second)
+            let lookup _ = failwith "Version rejection must precede credential lookup."
+            let accepting = Handshake.accept server lookup Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
+            do! client.WriteHeadAsync(
+                { StartLine = "POST /tunnel HTTP/1.1"
+                  Headers = [ "Host", "gateway.test"; "Transfer-Encoding", "chunked"
+                              for version in versions do Handshake.VersionHeader, version ] }, timeout.Token)
+            let! head = client.ReadHeadAsync(timeout.Token)
+            Assert.Equal("HTTP/1.1 426 Upgrade Required", head.StartLine)
+            Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
+            use reader = new StreamReader(client.Body)
+            let! message = reader.ReadToEndAsync(timeout.Token)
+            Assert.Contains("Upgrade the client", message)
+            Assert.Contains(Crypto.Release, message)
+            let! _ = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> accepting :> Task)
+            ()
+    }
+
+    [<Fact>]
+    let ``Client checks the release on a successful HTTP response before reading hello`` () = task {
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
+        let first, second = DuplexStream.Pair()
+        use client = new HttpWire.Connection(first)
+        use server = new HttpWire.Connection(second)
+        let connecting = Handshake.connect client (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
+        let! head = server.ReadHeadAsync(timeout.Token)
+        Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
+        let hello = Array.zeroCreate<byte> 95
+        do! server.Body.ReadExactlyAsync(hello.AsMemory(), timeout.Token)
+        do! server.WriteHeadAsync(
+            { StartLine = "HTTP/1.1 200 OK"
+              Headers = [ "Transfer-Encoding", "chunked"; Handshake.VersionHeader, "5.0.1" ] }, timeout.Token)
+        let! error = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> connecting :> Task)
+        Assert.Contains("5.0.1", error.Message)
+    }
+
+    [<Fact>]
     let ``User revocation stops a pending handshake and clears its key copy`` () = task {
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
         use revoked = new CancellationTokenSource()
@@ -254,7 +296,7 @@ module SessionTests =
         let accepting = Handshake.accept serverWire lookup Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
         do! clientWire.WriteHeadAsync(
             { StartLine = "POST /tunnel HTTP/1.1"
-              Headers = [ "Host", "gateway.test"; "Transfer-Encoding", "chunked" ] }, timeout.Token)
+              Headers = [ "Host", "gateway.test"; "Transfer-Encoding", "chunked"; Handshake.VersionHeader, Crypto.Release ] }, timeout.Token)
         do! clientWire.Body.WriteAsync(credential.Selector.AsMemory(), timeout.Token)
         do! selected.Task.WaitAsync(timeout.Token)
         revoked.Cancel()

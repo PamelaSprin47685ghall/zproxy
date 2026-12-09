@@ -77,7 +77,7 @@ function framed(metadata, raw) {
 }
 
 test("routing metrics see only raw bytes and public alias rewriting never changes provider bytes", async () => {
-  const meta = { decoder: "omp-response", version: 1, modelAlias: "模型/model", recipe: "{}" };
+  const meta = { decoder: "omp-response", version: 2, modelAlias: "模型/model", recipe: "{}" };
   const unpacked = await unpackRoutingResponse(framed(meta, payload));
   expect(unpacked.headers.get("x-zproxy-private-metadata")).toBeTruthy();
   const packed = await packRoutingResponse(unpacked, "lazy/公共");
@@ -102,7 +102,7 @@ test("a routing prefix failure releases the response and long aliases remain loc
     { headers: { "x-zproxy-private-metadata": Buffer.from("invalid json").toString("base64url") } });
   await expect(packRoutingResponse(broken, "public")).rejects.toThrow();
   expect(canceled).toBe(true);
-  const unpacked = await unpackRoutingResponse(framed({ decoder: "omp-response", version: 1 }, payload));
+  const unpacked = await unpackRoutingResponse(framed({ decoder: "omp-response", version: 2 }, payload));
   const packed = await packRoutingResponse(unpacked, "界".repeat(43));
   const bytes = new Uint8Array(await packed.arrayBuffer());
   const length = new DataView(bytes.buffer).getUint32(0);

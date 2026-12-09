@@ -1,8 +1,10 @@
 # zproxy
 
+从 5.0.0 起，客户端和服务端必须运行完全相同的发布版本（用 `zproxy --version` 查看）。新服务端拒绝旧客户端并在隧道入口返回 HTTP 426；切换时请同步升级两端。
+
 zproxy 把 OpenAI completions 请求和响应压缩、加密，通过一条 HTTP/1.1 长连接传输。F# / .NET 10 NativeAOT 本体提供 `client` 和 `server` 两个角色。可选 OMP 重插件把账户、路由留在远端，把支持的上游响应解析和 OpenAI 输出转换放到本机。
 
-当前实现使用 **v4 协议**，两端必须一起升级。v3 的用户和统计数据文件可继续使用，不必重新发 UUID。每位用户使用独立 UUID；管理主密码和上游凭据留在服务器。完整传输格式见 [PROTOCOL.md](docs/PROTOCOL.md)。
+当前实现使用 **v5 协议**，两端必须一起升级。v3 的用户和统计数据文件可继续使用，不必重新发 UUID。每位用户使用独立 UUID；管理主密码和上游凭据留在服务器。完整传输格式见 [PROTOCOL.md](docs/PROTOCOL.md)。
 
 ## 数据与职责
 

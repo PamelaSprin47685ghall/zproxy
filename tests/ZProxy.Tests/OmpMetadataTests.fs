@@ -12,11 +12,11 @@ open Xunit
 open ZProxy
 
 module OmpMetadataTests =
-    let private recipe = """{"api":"openai-completions","provider":"example","id":"model","reasoning":true,"input":["text"],"contextWindow":8192,"maxTokens":1024,"compat":{}}"""
+    let private recipe = """{"api":"openai-completions","provider":"example","id":"model","reasoning":true,"input":["text"],"compat":{}}"""
 
     let private metadata value =
         let encoded = JsonSerializer.Serialize<string>(value)
-        Encoding.UTF8.GetBytes("""{"decoder":"omp-response","version":1,"modelAlias":"public","requestId":"request","attempt":1,"isStreaming":true,"recipe":""" + encoded + "}")
+        Encoding.UTF8.GetBytes("""{"decoder":"omp-response","version":2,"modelAlias":"public","requestId":"request","attempt":1,"isStreaming":true,"recipe":""" + encoded + "}")
 
     [<Fact>]
     let ``A recipe permits only parser settings and no account state`` () =
@@ -34,8 +34,8 @@ module OmpMetadataTests =
     [<Theory>]
     [<InlineData("\"api\":\"openai-completions\"", "\"api\":\"unknown\"")>]
     [<InlineData("\"provider\":\"example\"", "\"provider\":\"\"")>]
-    [<InlineData("\"contextWindow\":8192", "\"contextWindow\":0")>]
-    [<InlineData("\"maxTokens\":1024", "\"maxTokens\":2147483648")>]
+    [<InlineData("\"compat\":{}", "\"contextWindow\":8192,\"compat\":{}")>]
+    [<InlineData("\"compat\":{}", "\"maxTokens\":1024,\"compat\":{}")>]
     [<InlineData("\"reasoning\":true", "\"reasoning\":1")>]
     [<InlineData("\"input\":[\"text\"]", "\"input\":[\"text\",\"text\"]")>]
     [<InlineData("\"compat\":{}", "\"compat\":{\"apiKey\":\"secret\"}")>]
@@ -48,7 +48,7 @@ module OmpMetadataTests =
     [<Fact>]
     let ``Metadata rejects unknown duplicate or oversized fields`` () =
         let valid = Encoding.UTF8.GetString(metadata recipe)
-        for text in [ valid.Replace("\"version\":1", "\"version\":2")
+        for text in [ valid.Replace("\"version\":2", "\"version\":1")
                       valid.Replace("\"attempt\":1", "\"attempt\":0")
                       valid.Replace("\"decoder\":", "\"account\":\"secret\",\"decoder\":")
                       valid.Replace("\"attempt\":1", "\"attempt\":1,\"attempt\":1")

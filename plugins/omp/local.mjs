@@ -74,7 +74,7 @@ export async function readDecodeRequest(request) {
       throw new Error("Invalid decoder request length or version.");
     }
     if (envelope.path !== "/v1/chat/completions" && envelope.path !== "/v1/completions") throw new Error("Invalid decoder route.");
-    if (envelope.metadata?.decoder !== "omp-response" || envelope.metadata?.version !== 1 || typeof envelope.metadata.recipe !== "string") throw new Error("Invalid decoder metadata.");
+    if (envelope.metadata?.decoder !== "omp-response" || envelope.metadata?.version !== 2 || typeof envelope.metadata.recipe !== "string") throw new Error("Invalid decoder metadata.");
     if (!Number.isInteger(envelope.status) || envelope.status < 200 || envelope.status >= 300) throw new Error("Invalid upstream status.");
     if (!Array.isArray(envelope.headers) || envelope.headers.length > 32 || envelope.headers.some(pair => !Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== "string" || /[\r\n\0]/u.test(value)))) throw new Error("Invalid upstream headers.");
     const original = JSON.parse(utf8.decode(await input.take(envelope.requestBytes)));
@@ -104,7 +104,7 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
   };
   const handle = async request => {
     const path = new URL(request.url).pathname;
-    if (request.method === "GET" && path === "/health") return jsonResponse({ ok: true, decoder: "omp-response", version: 1 });
+    if (request.method === "GET" && path === "/health") return jsonResponse({ ok: true, decoder: "omp-response", version: 2 });
     if (request.method === "POST" && path === "/shutdown") {
       setTimeout(() => { void stop(false); }, 10).unref();
       return jsonResponse({ ok: true });

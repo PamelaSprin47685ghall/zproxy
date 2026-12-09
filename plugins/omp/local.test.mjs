@@ -10,7 +10,7 @@ import { readDecodeRequest, startLocal } from "./local.mjs";
 const encoder = new TextEncoder();
 const chatRequest = { model: "requested-alias", messages: [{ role: "user", content: "Hello" }] };
 const sse = events => events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`).join("");
-const recipe = (api, compat = {}) => serializeRecipe({ api, provider: "fixture", id: "fixture-model", reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 4096, compat });
+const recipe = (api, compat = {}) => serializeRecipe({ api, provider: "fixture", id: "fixture-model", reasoning: true, input: ["text"], compat });
 const raw = (api, wire, request = chatRequest, extra = {}) => decodeUpstream({
   path: "/v1/chat/completions", request, recipe: recipe(api, api === "openai-completions" ? { streamMarkupHealingPattern: null } : {}),
   body: new Response(wire).body, headers: [["content-type", "text/event-stream"]], ...extra,
@@ -450,7 +450,7 @@ test("private HTTP IPC sends response bytes before request EOF", async () => {
   try { server = await startLocal(socketPath); }
   catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   const original = encoder.encode(JSON.stringify({ ...chatRequest, stream: true }));
-  const envelope = encoder.encode(JSON.stringify({ version: 1, path: "/v1/chat/completions", requestBytes: original.length, metadata: { decoder: "omp-response", version: 1, recipe: recipe("openai-completions", { streamMarkupHealingPattern: null }) }, status: 200, headers: [["content-type", "text/event-stream"]] }));
+  const envelope = encoder.encode(JSON.stringify({ version: 1, path: "/v1/chat/completions", requestBytes: original.length, metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-completions", { streamMarkupHealingPattern: null }) }, status: 200, headers: [["content-type", "text/event-stream"]] }));
   const length = Buffer.alloc(4);
   length.writeUInt32BE(envelope.length);
   const socket = createConnection({ path: socketPath });
@@ -494,7 +494,7 @@ test("local /decode streams a fifth Muse response without waiting for the first 
   const original = encoder.encode(JSON.stringify(request));
   const envelope = encoder.encode(JSON.stringify({
     version: 1, path: "/v1/chat/completions", requestBytes: original.length,
-    metadata: { decoder: "omp-response", version: 1, recipe: recipe("openai-responses") },
+    metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-responses") },
     status: 200, headers: [["content-type", "text/event-stream"]],
   }));
   const length = Buffer.alloc(4);
@@ -567,8 +567,6 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     id: "muse-ember-1.0",
     reasoning: true,
     input: ["text"],
-    contextWindow: 200000,
-    maxTokens: 524288,
     compat: { toolNamePrefix: "mcp__omp__" },
   });
   const museRequest = (stream = true) => ({

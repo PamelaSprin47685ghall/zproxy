@@ -497,7 +497,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       const { response, recipe, upstreamTrace } = outcome.raw;
       const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";
       const metadata = {
-        decoder: "omp-response", version: 1, modelAlias: publicAlias,
+        decoder: "omp-response", version: 2, modelAlias: publicAlias,
         requestId: trace?.requestId ?? randomUUID().replaceAll("-", ""), attempt: Math.min(attempts, 65535),
         isStreaming: turn.parsed.stream, recipe: serializeRecipe(recipe),
       };

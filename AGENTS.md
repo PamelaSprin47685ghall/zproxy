@@ -15,7 +15,7 @@ gateway or a remote adapter. Never copy account state into the local decoder.
 The local-to-remote transport uses one HTTP/1.1 connection, one long chunked
 POST to `/tunnel`, and one long chunked 200 response. Both bodies flow at once.
 Do not add HTTP Upgrade, WebSocket, a second transport connection, or the old
-client-selected origin routes. The current wire version is v4; do not keep a
+client-selected origin routes. The current wire version is v5, with exact release matching; do not keep a
 parallel legacy protocol or shared-password transport.
 
 The default gateway already returns OpenAI completions. The optional OMP
@@ -91,7 +91,7 @@ Do not add a framework for a single use case.
   normal HTTP/2 and HTTP/1.1 fallback.
 - Keep metadata fixed, bounded, and versioned. It may describe decoding but
   cannot contain account snapshots or credentials. Fail unknown decoders.
-- Keep the persistent UUID derivation domains at v3. The v4 transport has
+- Keep the persistent UUID derivation domains at v3. The v5 transport has
   separate session-key labels; upgrading must not invalidate existing users.
 - Keep local OMP fetch unable to make network calls. Remote retries and
   continuations must complete under the official server account owner.

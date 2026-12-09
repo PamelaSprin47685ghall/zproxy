@@ -22,7 +22,7 @@ const BOOLEAN_COMPAT = Object.freeze([
   "reasoningDeltasMayBeCumulative", "emptyLengthFinishIsContextError",
   "escapeBuiltinToolNames", "flashStreamLeakWorkaround",
 ]);
-const RECIPE_KEYS = new Set(["api", "provider", "id", "reasoning", "input", "contextWindow", "maxTokens", "compat"]);
+const RECIPE_KEYS = new Set(["api", "provider", "id", "reasoning", "input", "compat"]);
 const COMPAT_KEYS = new Set([...BOOLEAN_COMPAT, "streamMarkupHealingPattern", "toolNamePrefix"]);
 const MARKUP = new Set(["thinking", "kimi", "dsml", "qwen"]);
 const utf8 = new TextEncoder();
@@ -74,9 +74,6 @@ export function parseRecipe(text) {
   if (!Array.isArray(value.input) || value.input.length < 1 || value.input.length > 2 || new Set(value.input).size !== value.input.length || value.input.some(item => item !== "text" && item !== "image")) {
     throw new Error("Invalid model input types.");
   }
-  for (const key of ["contextWindow", "maxTokens"]) {
-    if (!Number.isInteger(value[key]) || value[key] <= 0 || value[key] > 2147483647) throw new Error(`Invalid ${key}.`);
-  }
   record(value.compat, "parser compatibility");
   for (const [key, item] of Object.entries(value.compat)) {
     if (!COMPAT_KEYS.has(key)) throw new Error("Unknown parser compatibility field.");
@@ -106,7 +103,7 @@ export function descriptorFor(model, options = {}, wireApi) {
   if (api === "openai-completions") compat.streamMarkupHealingPattern = model.compat?.streamMarkupHealingPattern ?? null;
   const recipe = {
     api, provider: model.provider, id: model.id, reasoning: model.reasoning === true,
-    input: model.input ?? ["text"], contextWindow: model.contextWindow, maxTokens: model.maxTokens, compat,
+    input: model.input ?? ["text"], compat,
   };
   return parseRecipe(JSON.stringify(recipe));
 }

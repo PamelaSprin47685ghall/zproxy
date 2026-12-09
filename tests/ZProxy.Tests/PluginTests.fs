@@ -123,8 +123,8 @@ module PluginTests =
                 Assert.Equal(Path.Combine(directory, "traces"), env.RootElement.GetProperty("traceDir").GetString())
                 Assert.Equal(JsonValueKind.Null, env.RootElement.GetProperty("secret").ValueKind)
                 let request = Encoding.UTF8.GetBytes("""{"model":"fixture","messages":[{"role":"user","content":"hello"}]}""")
-                let recipe = """{"api":"openai-completions","provider":"fixture","id":"fixture","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"compat":{}}"""
-                let envelope = JsonSerializer.SerializeToUtf8Bytes({| version = 1; path = "/v1/chat/completions"; requestBytes = request.Length; metadata = {| decoder = "omp-response"; version = 1; recipe = recipe |}; status = 200; headers = [| [| "content-type"; "text/event-stream" |] |] |})
+                let recipe = """{"api":"openai-completions","provider":"fixture","id":"fixture","reasoning":false,"input":["text"],"compat":{}}"""
+                let envelope = JsonSerializer.SerializeToUtf8Bytes({| version = 1; path = "/v1/chat/completions"; requestBytes = request.Length; metadata = {| decoder = "omp-response"; version = 2; recipe = recipe |}; status = 200; headers = [| [| "content-type"; "text/event-stream" |] |] |})
                 let prefix = Array.zeroCreate<byte> 4
                 System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(prefix, envelope.Length)
                 let wire = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")

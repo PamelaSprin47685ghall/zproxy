@@ -96,7 +96,7 @@ describe("official remote OMP gateway", () => {
     expect(response.headers.get("x-zproxy-decode")).toBe("1");
     const length = new DataView(bytes.buffer).getUint32(0);
     const metadata = JSON.parse(new TextDecoder().decode(bytes.subarray(4, length + 4)));
-    expect(metadata).toMatchObject({ decoder: "omp-response", version: 1, modelAlias: "friendly", isStreaming: true });
+    expect(metadata).toMatchObject({ decoder: "omp-response", version: 2, modelAlias: "friendly", isStreaming: true });
     expect(JSON.parse(metadata.recipe)).toMatchObject({ api: "openai-completions", provider: "fixture", id: "demo" });
     expect(new TextDecoder().decode(bytes.subarray(length + 4))).toBe(text);
     expect(JSON.stringify(metadata)).not.toMatch(/credential|127\.0\.0\.1|Authorization|baseUrl/);

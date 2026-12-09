@@ -11,8 +11,9 @@ module Crypto =
     [<Literal>]
     let MaxChunkBytes = 65536
 
-    let InfoKeyC2S = "zproxy-v4-key-c2s"B
-    let InfoKeyS2C = "zproxy-v4-key-s2c"B
+    let Release = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3)
+    let InfoKeyC2S = Encoding.ASCII.GetBytes("zproxy-v5-key-c2s/" + Release)
+    let InfoKeyS2C = Encoding.ASCII.GetBytes("zproxy-v5-key-s2c/" + Release)
     let DirC2S = [| 0x43uy; 0x32uy; 0x53uy; 0uy |]
     let DirS2C = [| 0x53uy; 0x32uy; 0x43uy; 0uy |]
 

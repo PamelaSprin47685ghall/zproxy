@@ -247,6 +247,19 @@ def run(binary, timeout):
             status, _, body = web("GET", "/admin/api/users", cookie=cookie)
             require(status == 200 and user_uuid.encode() not in body, "The admin list exposed the one-time UUID.")
 
+            release_version = subprocess.check_output([str(binary), "--version"], text=True).strip().split(" ", 1)[1]
+            for version_header in ({}, {"X-Zproxy-Version": "0.0.1"}):
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server_port, timeout=remaining())) as old_peer:
+                    old_peer.putrequest("POST", "/tunnel")
+                    old_peer.putheader("Transfer-Encoding", "chunked")
+                    for name, value in version_header.items():
+                        old_peer.putheader(name, value)
+                    old_peer.endheaders()
+                    rejection = old_peer.getresponse()
+                    require(rejection.status == 426, "A legacy or mismatched peer was not rejected before hello.")
+                    require(rejection.getheader("X-Zproxy-Version") == release_version, "The upgrade response omitted the required release.")
+                    require(b"Upgrade the client" in rejection.read(4096), "The mismatch did not explain how to upgrade.")
+
             client_environment = dict(environment, **{uuid_name: user_uuid})
             require(master_password not in client_environment.values() and gateway_token not in client_environment.values(),
                     "The client environment contains a server credential.")

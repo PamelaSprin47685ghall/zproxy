@@ -1,10 +1,10 @@
-# zproxy v4 传输协议
+# zproxy v5 传输协议
 
 本文描述当前实现的用户认证、HTTP 外层、加密记录、请求帧和下行元数据。源码入口为 [Crypto.fs](../src/ZProxy/Crypto.fs)、[Users.fs](../src/ZProxy/Users.fs)、[HttpWire.fs](../src/ZProxy/HttpWire.fs)、[Handshake.fs](../src/ZProxy/Handshake.fs)、[Frame.fs](../src/ZProxy/Frame.fs)、[Contracts.fs](../src/ZProxy/Contracts.fs)、[Tunnel.fs](../src/ZProxy/Tunnel.fs) 和 [Session.fs](../src/ZProxy/Session.fs)。
 
 ## 1. 版本与连接范围
 
-**v4 与旧传输不兼容，必须同时升级两端。** 本版更新 hello、会话 HKDF 标签和响应元数据，增加受限的 OMP 解码配方。UUID 的持久密钥派生保留 v3 的标签，因此已有 users.json、用户 UUID 和统计可以继续使用。远端隧道监听器只接受 `POST /tunnel HTTP/1.1`，没有旧协议回退或 Upgrade 协商。
+**v5 不兼容旧传输。** 全量升级两端，后续每个发布版本也必须完全一致。两侧 HTTP 头使用唯一的 `X-Zproxy-Version: 5.0.0`（示例为首版），服务端收到缺失、重复或不同值时，在读取凭据前发送 `426 Upgrade Required` 和升级提示，不建立隧道。成功应答也必须带相同版本头。版本同时绑定进加密会话密钥派生，修改 HTTP 头不能绕过校验。UUID 的持久密钥派生保留 v3 的标签，因此已有 users.json、用户 UUID 和统计可以继续使用。远端隧道监听器只接受 `POST /tunnel HTTP/1.1`，没有旧协议回退或 Upgrade 协商。
 
 本地入口只接受 `POST /v1/chat/completions` 和 `POST /v1/completions`，方法和原始路径必须精确匹配，不接受查询参数。请求不携带目标服务地址。server 使用自己的 `--gateway` 配置选择固定 HTTP/HTTPS authority，或通过 `--omp --omp-config` 启动远端 OMP 插件；上游凭据、账号状态、模型路由与共享健康决策由远端持有。
 
@@ -20,6 +20,7 @@ Host: relay.example:8080
 Content-Type: application/octet-stream
 Transfer-Encoding: chunked
 Connection: keep-alive
+X-Zproxy-Version: 5.0.0
 
 ```
 
@@ -31,6 +32,7 @@ Content-Type: application/octet-stream
 Transfer-Encoding: chunked
 Connection: keep-alive
 Cache-Control: no-store
+X-Zproxy-Version: 5.0.0
 
 ```
 
@@ -84,7 +86,7 @@ HTTP chunk 解码后的请求体起始布局为：
 | 0 | 24 | 随机盐 |
 | 24 | 8 | Unix 毫秒时间戳，带符号 64 位大端整数 |
 
-HKDF-SHA256 以 `userKey` 为 IKM、完整 32 字节前导为 salt。两个方向分别使用 ASCII `zproxy-v4-key-c2s` 和 `zproxy-v4-key-s2c` 作为 Expand 的 info，派生各自的 32 字节会话密钥。服务端响应体直接从自己的 31 字节 hello 记录开始，不重复 selector 或前导。
+HKDF-SHA256 以 `userKey` 为 IKM、完整 32 字节前导为 salt。两个方向分别使用 ASCII `zproxy-v5-key-c2s/<发布版本>` 和 `zproxy-v5-key-s2c/<发布版本>` 作为 Expand 的 info，派生各自的 32 字节会话密钥。服务端响应体直接从自己的 31 字节 hello 记录开始，不重复 selector 或前导。
 
 server 先验证 client hello 的 AEAD，再登记重放状态。默认接受距当前时间正负 300000 ms 内的前导；已接受的盐保留 600000 ms。重放表最多 65536 项，表满时拒绝新会话。该表只在内存中，重启会清空。两端需要有足够接近的时钟。
 
@@ -96,7 +98,7 @@ server 先验证 client hello 的 AEAD，再登记重放状态。默认接受距
 
 | 偏移 | 长度 | 内容 |
 | --- | --- | --- |
-| 0 | 4 | ASCII `ZPX4` |
+| 0 | 4 | ASCII `ZPX5` |
 | 4 | 1 | 上行 Zstd window log |
 | 5 | 1 | 下行 Zstd window log |
 | 6 | 2 | 最大同时流数，uint16 大端 |
@@ -234,7 +236,7 @@ handler 的调用者持有输入请求，并负责在最终响应使用完后释
 
 每个 F# 角色拥有一个 Bun 子进程和一个 0700 临时目录，IPC 使用其中的 Unix socket。子进程先输出 `READY`，F# 随后启动服务；子进程异常退出会取消服务。关停先发送 `/shutdown`，超时后结束进程树并清理临时文件。IPC 也是 HTTP/1.1 chunked，上传与下载由独立任务同时进行，不经过可能等待上传完成的 HttpClient。
 
-远端私有请求中，F# 生成内部用户 ID 和 base64url 编码的昵称。成功原始响应使用私有 `X-Zproxy-Decode: 1` 标记，正文为 `uint32(metadataBytes)`、最多 16 KiB 元数据 JSON、原始上游字节。F# 在计量正文前取走前缀；前缀不会计入上游 responseBytes。其余响应为 identity 模式。
+远端私有请求中，F# 生成内部用户 ID 和 base64url 编码的昵称。OMP 原始响应解码器为 `omp-response` v2；配方不传 `contextWindow` 或 `maxTokens`，上游请求仍由服务端按真实模型容量构造。成功原始响应使用私有 `X-Zproxy-Decode: 1` 标记，正文为 `uint32(metadataBytes)`、最多 16 KiB 元数据 JSON、原始上游字节。F# 在计量正文前取走前缀；前缀不会计入上游 responseBytes。其余响应为 identity 模式。
 
 本地 `/decode` 请求为 `uint32(envelopeBytes)`、最多 64 KiB envelope JSON、原应用请求正文、原始上游正文。envelope 明确给出 requestBytes、原入口路径、元数据、状态和安全响应头。原应用请求在上传时写入受限的 0600 临时文件，最大 64 MiB；F# 不再保留完整内存副本。文件随最终响应释放而删除。Bun 本地解析器需要构建受限的原请求上下文，并流式读取后续原始响应；不用等待原始响应 EOF 才返回 SSE。
 

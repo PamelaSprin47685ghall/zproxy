@@ -183,6 +183,7 @@ export function errorResponse(message, status = 502, detail) {
 function localModel(recipe) {
   const spec = {
     ...recipe, name: recipe.id,
+    contextWindow: null, maxTokens: null,
     baseUrl: "http://zproxy.invalid/v1", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const policy = resolveModelPolicy(spec);

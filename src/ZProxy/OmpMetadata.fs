@@ -38,15 +38,13 @@ module OmpMetadata =
         if isNull recipe || Encoding.UTF8.GetByteCount(recipe) > 8192 then fail ()
         use document = JsonDocument.Parse(recipe, JsonDocumentOptions(MaxDepth = 4))
         let value = document.RootElement
-        let keys = [ "api"; "provider"; "id"; "reasoning"; "input"; "contextWindow"; "maxTokens"; "compat" ]
+        let keys = [ "api"; "provider"; "id"; "reasoning"; "input"; "compat" ]
         fields keys keys value
         let api = text 64 (value.GetProperty("api"))
         if not (List.contains api [ "openai-completions"; "openai-responses"; "anthropic-messages";
                                    "google-generative-ai"; "google-gemini-cli" ]) then fail ()
         if text 128 (value.GetProperty("provider")) = "" || text 256 (value.GetProperty("id")) = "" then fail ()
         boolean (value.GetProperty("reasoning")) |> ignore
-        positive Int32.MaxValue (value.GetProperty("contextWindow")) |> ignore
-        positive Int32.MaxValue (value.GetProperty("maxTokens")) |> ignore
         let input = value.GetProperty("input")
         if input.ValueKind <> JsonValueKind.Array || input.GetArrayLength() < 1 || input.GetArrayLength() > 2 then fail ()
         let kinds = input.EnumerateArray() |> Seq.map (text 8) |> Seq.toArray
@@ -77,7 +75,7 @@ module OmpMetadata =
                   Attempt = positive 65535 (value.GetProperty("attempt"))
                   IsStreaming = boolean (value.GetProperty("isStreaming"))
                   Recipe = text 8192 (value.GetProperty("recipe")) }
-            if result.Decoder <> "omp-response" || result.Version <> 1 then fail ()
+            if result.Decoder <> "omp-response" || result.Version <> 2 then fail ()
             validateRecipe result.Recipe
             result
         with

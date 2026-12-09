@@ -8,9 +8,13 @@ open System.Threading
 open System.Threading.Tasks
 
 module Handshake =
+    [<Literal>]
+    let VersionHeader = "X-Zproxy-Version"
+
+    exception VersionMismatch of string
     let private encode (limits: Options.Limits) =
         let bytes = Array.zeroCreate<byte> 12
-        "ZPX4"B.CopyTo(bytes, 0)
+        "ZPX5"B.CopyTo(bytes, 0)
         bytes[4] <- byte limits.UploadWindowLog
         bytes[5] <- byte limits.DownloadWindowLog
         BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(6, 2), uint16 limits.MaxStreams)
@@ -18,7 +22,7 @@ module Handshake =
         bytes
 
     let private decode (bytes: byte[]) =
-        if bytes.Length <> 12 || not (bytes.AsSpan(0, 4).SequenceEqual("ZPX4"B)) then
+        if bytes.Length <> 12 || not (bytes.AsSpan(0, 4).SequenceEqual("ZPX5"B)) then
             raise (InvalidDataException("Unsupported tunnel handshake."))
         Options.validate
             { UploadWindowLog = int bytes[4]
@@ -51,6 +55,29 @@ module Handshake =
         |> List.choose (fun (key, value) ->
             if key.Equals(name, StringComparison.OrdinalIgnoreCase) then Some value else None)
 
+    let private sameRelease head =
+        headerValues VersionHeader head = [ Crypto.Release ]
+
+    let private upgradeMessage subject head =
+        let release =
+            match headerValues VersionHeader head with
+            | [ value ] when value.Length <= 32 ->
+                match Version.TryParse(value) with
+                | true, version when version.Build >= 0 && version.Revision < 0 && version.ToString(3) = value -> value
+                | _ -> "unknown"
+            | _ -> "unknown"
+        $"zproxy version mismatch: local {Crypto.Release}, peer {release}. Upgrade {subject}; the client and server must use the exact same release."
+
+    let private rejectRelease (wire: HttpWire.Connection) request ct = task {
+        do! wire.WriteHeadAsync(
+            { StartLine = "HTTP/1.1 426 Upgrade Required"
+              Headers = [ VersionHeader, Crypto.Release; "Content-Type", "text/plain; charset=utf-8"
+                          "Transfer-Encoding", "chunked"; "Connection", "close"; "Cache-Control", "no-store" ] }, ct)
+        let bytes = System.Text.Encoding.UTF8.GetBytes(upgradeMessage "the client" request)
+        do! wire.Body.WriteAsync(bytes.AsMemory(), ct)
+        do! wire.CompleteWritesAsync(ct)
+    }
+
     let private requireChunked head =
         match headerValues "transfer-encoding" head with
         | [ value ] when value.Equals("chunked", StringComparison.OrdinalIgnoreCase) -> ()
@@ -73,12 +100,16 @@ module Handshake =
             do! wire.WriteHeadAsync(
                 { StartLine = "POST /tunnel HTTP/1.1"
                   Headers = [ "Host", server.Authority; "Content-Type", "application/octet-stream"
-                              "Transfer-Encoding", "chunked"; "Connection", "keep-alive" ] }, ct)
+                              "Transfer-Encoding", "chunked"; "Connection", "keep-alive"; VersionHeader, Crypto.Release ] }, ct)
             do! wire.Body.WriteAsync(credential.Selector.AsMemory(), ct)
             do! wire.Body.WriteAsync(preamble.AsMemory(), ct)
             do! writeHello wire.Body keys.KeyC2S Crypto.DirC2S preamble limits ct
             let! response = wire.ReadHeadAsync(ct)
-            if not (response.StartLine.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)) then
+            let accepted = response.StartLine.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)
+            if response.StartLine.StartsWith("HTTP/1.1 426 ", StringComparison.Ordinal)
+               || (accepted && not (sameRelease response)) then
+                raise (VersionMismatch(upgradeMessage "the out-of-date peer" response))
+            if not accepted then
                 raise (IOException("The tunnel server rejected the connection."))
             requireChunked response
             let! agreed = readHello wire.Body keys.KeyS2C Crypto.DirS2C preamble ct
@@ -95,6 +126,9 @@ module Handshake =
         let! request = wire.ReadHeadAsync(ct)
         if request.StartLine <> "POST /tunnel HTTP/1.1" then
             raise (InvalidDataException("Unknown tunnel route."))
+        if not (sameRelease request) then
+            do! rejectRelease wire request ct
+            raise (VersionMismatch(upgradeMessage "the client" request))
         requireChunked request
         match headerValues "host" request with
         | [ host ] when not (String.IsNullOrWhiteSpace(host)) -> ()
@@ -129,7 +163,7 @@ module Handshake =
                     { StartLine = "HTTP/1.1 200 OK"
                       Headers = [ "Content-Type", "application/octet-stream"
                                   "Transfer-Encoding", "chunked"; "Connection", "keep-alive"
-                                  "Cache-Control", "no-store" ] }, active.Token)
+                                  "Cache-Control", "no-store"; VersionHeader, Crypto.Release ] }, active.Token)
                 do! writeHello wire.Body keys.KeyS2C Crypto.DirS2C preamble agreed active.Token
                 active.Token.ThrowIfCancellationRequested()
                 return entry, keys, preamble, agreed

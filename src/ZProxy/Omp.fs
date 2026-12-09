@@ -217,7 +217,7 @@ module Omp =
     let private decoder (worker: OmpWorker.Worker) =
         { new IResponseDecoder with
             member _.Id = "omp-response"
-            member _.Version = 1
+            member _.Version = 2
             member _.Decode(request, metadata, raw, ct) = task {
                 let capture =
                     match request.Options.TryGetValue(captureKey) with

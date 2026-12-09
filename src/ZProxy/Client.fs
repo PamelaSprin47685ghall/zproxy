@@ -143,6 +143,14 @@ module Client =
                         do! context.Response.Body.FlushAsync(token)
         with
         | :? OperationCanceledException when token.IsCancellationRequested -> context.Abort()
+        | Handshake.VersionMismatch message ->
+            eprintfn "zproxy: %s" message
+            if context.Response.HasStarted then context.Abort()
+            else
+                context.Response.Clear()
+                context.Response.StatusCode <- StatusCodes.Status426UpgradeRequired
+                context.Response.Headers[Handshake.VersionHeader] <- Microsoft.Extensions.Primitives.StringValues(Crypto.Release)
+                do! context.Response.WriteAsync(message, token)
         | error ->
             logFailure error
             if context.Response.HasStarted then context.Abort()

@@ -195,7 +195,7 @@ export async function unpackRoutingResponse(response) {
     if (!length || length > 16384) throw new Error("The raw metadata prefix exceeds its limit.");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await take(length));
     const metadata = JSON.parse(text);
-    if (metadata.decoder !== "omp-response" || metadata.version !== 1) throw new Error("Unknown raw decoder.");
+    if (metadata.decoder !== "omp-response" || metadata.version !== 2) throw new Error("Unknown raw decoder.");
     const headers = new Headers(response.headers);
     headers.set(PRIVATE_METADATA, Buffer.from(text, "utf8").toString("base64url"));
     return new Response(new ReadableStream({

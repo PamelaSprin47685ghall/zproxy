@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { descriptorFor, parseRecipe, serializeRecipe, supportsRawApi } from "./contract.mjs";
 
-const base = { provider: "fixture", id: "fixture-model", reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 4096 };
+const base = { provider: "fixture", id: "fixture-model", reasoning: true, input: ["text"] };
 const recipe = (api, compat = {}, extra = {}) => JSON.stringify({ api, ...base, compat, ...extra });
 const LEGAL_APIS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "google-gemini-cli"];
 const FAMILIES = ["google", "anthropic", "openai"];
@@ -84,7 +84,9 @@ describe("no raw seam exists for the ACP transport", () => {
 
   test("descriptorFor still emits recipes for raw-seam providers", () => {
     const model = { api: "openai-completions", provider: "fixture", id: "fixture-model", reasoning: true, input: ["text"], contextWindow: 8192, maxTokens: 4096, compat: {} };
-    const recipeValue = descriptorFor(model);
+    const recipeValue = descriptorFor({ ...model, contextWindow: null, maxTokens: null });
+    expect(recipeValue).not.toHaveProperty("contextWindow");
+    expect(recipeValue).not.toHaveProperty("maxTokens");
     expect(recipeValue).toBeDefined();
     expect(recipeValue.api).toBe("openai-completions");
   });
@@ -104,10 +106,8 @@ describe("ordinary validation does not regress", () => {
     rejection("duplicate input kind", () => recipe("openai-completions", {}, { input: ["text", "text"] })),
     rejection("unknown input kind", () => recipe("openai-completions", {}, { input: ["audio"] })),
     rejection("three input kinds", () => recipe("openai-completions", {}, { input: ["text", "image", "text"] })),
-    rejection("zero contextWindow", () => recipe("openai-completions", {}, { contextWindow: 0 })),
-    rejection("negative maxTokens", () => recipe("openai-completions", {}, { maxTokens: -1 })),
-    rejection("fractional contextWindow", () => recipe("openai-completions", {}, { contextWindow: 8192.5 })),
-    rejection("overflowing maxTokens", () => recipe("openai-completions", {}, { maxTokens: 2147483648 })),
+    rejection("legacy contextWindow", () => recipe("openai-completions", {}, { contextWindow: 8192 })),
+    rejection("legacy maxTokens", () => recipe("openai-completions", {}, { maxTokens: 1024 })),
     rejection("non-boolean reasoning", () => recipe("openai-completions", {}, { reasoning: 1 })),
     rejection("non-boolean boolean compat", () => recipe("openai-completions", { mistralReasoningContentParts: "yes" })),
     rejection("unknown markup parser", () => recipe("openai-completions", { streamMarkupHealingPattern: "code" })),

@@ -17,6 +17,7 @@ module Program =
 
     type Command =
         | Help
+        | ShowVersion
         | StartClient of PendingOptions<Options.ClientOptions>
         | StartServer of PendingOptions<Options.ServerOptions>
 
@@ -239,10 +240,14 @@ The web listener exposes public /reports and password-protected /admin."""
 
     [<EntryPoint>]
     let main args =
-        match parse args with
+        let command = if args = [| "--version" |] then Ok ShowVersion else parse args
+        match command with
         | Error message ->
             eprintfn "zproxy: %s" message
             2
+        | Ok ShowVersion ->
+            printfn "zproxy %s" Crypto.Release
+            0
         | Ok Help ->
             printfn "%s" help
             0
@@ -263,7 +268,7 @@ The web listener exposes public /reports and password-protected /admin."""
                         match command with
                         | StartClient options -> Omp.runClient (resolve options) stop.Token
                         | StartServer options -> Omp.runServer (resolve options) stop.Token
-                        | Help -> Task.CompletedTask
+                        | Help | ShowVersion -> Task.CompletedTask
                     work.GetAwaiter().GetResult()
                     0
                 with
