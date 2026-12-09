@@ -6,7 +6,7 @@
 // hasPendingTurn} cleanly with full fail-open behavior.
 
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -304,6 +304,7 @@ function isFallbackableReplayError(error) {
 		/conversation replay is \d+ bytes/i.test(message) ||
 		/Official ACP session\/fork failed/i.test(message) ||
 		/Tier 1A restore silently degraded/i.test(message) ||
+		/Refused to send unexpanded agy-fix sentinel prompt/i.test(message) ||
 		/Antigravity CLI checkpoint/i.test(message)
 	);
 }
@@ -358,10 +359,12 @@ function findValidNativeRestore(
 	return null;
 }
 
-function makeSentinelMessage() {
+function makeSentinelMessage(controller = null) {
+	const token = `[agy-fix-prefix:${randomUUID()}]`;
+	controller?.registerSentinel?.(token);
 	return {
 		role: "user",
-		content: [{ type: "text", text: "[agy-fix-prefix]" }],
+		content: [{ type: "text", text: token }],
 		timestamp: Date.now(),
 	};
 }
@@ -792,11 +795,20 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 						stableStringifyJson,
 					})
 				) {
+					// When `state.anchor !== null`, `mappedMessages` carries a synthetic
+					// sentinel or post-fork suffix instead of the full transcript. Guard
+					// `newSession` so any silent downgrade from `resume` -> `fresh`
+					// (e.g. parkedTurnMoves or loadSession failure) aborts with
+					// RestoreFallbackError and falls through cleanly to the 3-tier ladder.
+					const guardedResume = state.anchor !== null;
+					if (guardedResume) state.controller.armRestore();
 					try {
 						return await runInner(mappedMessages);
 					} catch (error) {
 						if (!isFallbackableReplayError(error) || writer?.done) throw error;
 						log?.(`live resume degraded (${error.message}); falling through to 3-tier ladder`);
+					} finally {
+						if (guardedResume) state.controller.consumeRestoreGuard();
 					}
 				}
 			}
@@ -849,7 +861,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 							const sanitized = stripStaleCheckpointsAfter(fullMessages, nativeRestore.anchorIndex);
 							return await runInner(sanitized);
 						}
-						const sentinel = makeSentinelMessage();
+						const sentinel = makeSentinelMessage(state.controller);
 						const prefixToAnchor = fullMessages.slice(0, nativeRestore.anchorIndex + 1);
 						const leading = [...prefixToAnchor, sentinel];
 						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
@@ -902,7 +914,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 						if (!tailPlan.chunked) {
 							return await runInner([...prefixBase, ...stripStaleCheckpointsAfter(tail, -1)]);
 						}
-						const sentinel = makeSentinelMessage();
+						const sentinel = makeSentinelMessage(state.controller);
 						const leading = [...prefixBase, sentinel];
 						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
 						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
@@ -954,7 +966,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 						);
 						return await runInner(tail);
 					}
-					const sentinel = makeSentinelMessage();
+					const sentinel = makeSentinelMessage(state.controller);
 					state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson);
 					state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 					return await runInner([sentinel]);
@@ -989,12 +1001,13 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			if (!fullPlan.chunked) {
 				return await runInner(stripStaleCheckpointsAfter(fullMessages, -1));
 			}
-			const sentinel = makeSentinelMessage();
+			const sentinel = makeSentinelMessage(state.controller);
 			state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson);
 			state.controller.armChunks(fullPlan.prefixChunks, fullPlan.finalBlocks);
 			return await runInner([sentinel]);
 		} finally {
 			state.controller.setStepSignal(null);
+			state.controller.clearArmed?.();
 			if (ephemeral) {
 				// On success, close() terminates the child process immediately while
 				// keeping the on-disk conversation intact for stateless Tier 1A/1B

@@ -123,6 +123,7 @@ export async function sendIngestChunk(
 		retryMs = CANCEL_RETRY_MS,
 		timeoutMs = INGEST_CHUNK_TIMEOUT_MS,
 		signal = null,
+		transportId = null,
 	} = {},
 ) {
 	if (signal?.aborted) {
@@ -140,7 +141,7 @@ export async function sendIngestChunk(
 		void cancelOnce();
 	};
 
-	controller.beginIngest(cancelNow);
+	controller.beginIngest(cancelNow, transportId);
 	let timer = null;
 	let onAbort = null;
 	try {
@@ -204,24 +205,36 @@ export async function sendIngestChunk(
 		settled = true;
 		clearTimeout(timer);
 		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-		controller.endIngest();
+		controller.endIngest(transportId);
 	}
 }
 
+const MAX_KNOWN_SENTINELS = 64;
+
 export function createTransportController({ demoter = null, tipRegistry = null, log = null } = {}) {
+	// Step-level armed intent: survives old subprocess shutdown (`#stopProcess`)
+	// while `innerHost.step` restarts a fresh agy process for the current step.
 	let forkSourceId = null;
 	let expectRestore = false;
 	let chunkedSend = null;
+	let activeStepSignal = null;
+	const knownSentinels = new Set();
+
+	// Per-transport runtime state: scoped to the active subprocess so closing
+	// a retiring process never wipes armed step intent or a newer process.
 	let ingesting = false;
 	let sawOutputDuringIngest = false;
 	let ingestCancel = null;
-	let activeStepSignal = null;
+	let activeIngestTransport = null;
 	let inFlightPrompts = 0;
+	let activePromptTransport = null;
 	let sawVisibleOutput = false;
 	let disabledAccountNotice = null;
 
+	const activeDemoter = demoter ?? createDemoter({ enabled: isDemoterEnabled() });
+
 	return {
-		demoter: demoter ?? createDemoter({ enabled: isDemoterEnabled() }),
+		demoter: activeDemoter,
 		tipRegistry,
 		log,
 
@@ -231,6 +244,26 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 
 		getStepSignal() {
 			return activeStepSignal;
+		},
+
+		registerSentinel(token) {
+			if (typeof token !== "string" || !token) return;
+			knownSentinels.add(token);
+			if (knownSentinels.size > MAX_KNOWN_SENTINELS) {
+				const oldest = knownSentinels.values().next().value;
+				if (oldest !== undefined) knownSentinels.delete(oldest);
+			}
+		},
+
+		containsKnownSentinel(blocks) {
+			if (knownSentinels.size === 0 || !Array.isArray(blocks)) return false;
+			for (const block of blocks) {
+				if (block?.type !== "text" || typeof block.text !== "string") continue;
+				for (const token of knownSentinels) {
+					if (block.text.includes(token)) return true;
+				}
+			}
+			return false;
 		},
 
 		armFork(conversationId) {
@@ -263,15 +296,24 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			return pending;
 		},
 
-		beginIngest(cancelFn) {
+		clearArmed() {
+			forkSourceId = null;
+			expectRestore = false;
+			chunkedSend = null;
+		},
+
+		beginIngest(cancelFn, transportId = null) {
 			ingesting = true;
 			sawOutputDuringIngest = false;
 			ingestCancel = cancelFn;
+			activeIngestTransport = transportId;
 		},
 
-		endIngest() {
+		endIngest(transportId = null) {
+			if (transportId !== null && activeIngestTransport !== null && activeIngestTransport !== transportId) return;
 			ingesting = false;
 			ingestCancel = null;
+			activeIngestTransport = null;
 		},
 
 		isIngesting() {
@@ -335,18 +377,49 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			return notice;
 		},
 
-		beginPrompt() {
+		beginPrompt(transportId = null) {
 			inFlightPrompts += 1;
+			activePromptTransport = transportId;
 			sawVisibleOutput = false;
 			disabledAccountNotice = null;
 		},
 
-		endPrompt() {
+		endPrompt(transportId = null) {
+			if (transportId !== null && activePromptTransport !== null && activePromptTransport !== transportId) return;
 			inFlightPrompts = Math.max(0, inFlightPrompts - 1);
+			if (inFlightPrompts === 0) activePromptTransport = null;
 		},
 
 		hasInFlightPrompt() {
 			return inFlightPrompts > 0;
+		},
+
+		/**
+		 * Clean up per-transport state when a retiring agy subprocess closes.
+		 * Preserves step-level armed intent (`chunkedSend`, `forkSourceId`,
+		 * `expectRestore`, `activeStepSignal`) so `innerHost.#stopProcess()`
+		 * during `#abandonTurn()` / `#startProcess()` / `#loadConversation()`
+		 * never wipes the current step's armed plan before the replacement
+		 * subprocess consumes it.
+		 */
+		onTransportClose(transportId = null, ownedSessionIds = null) {
+			if (ownedSessionIds) {
+				for (const sessionId of ownedSessionIds) {
+					activeDemoter.onCloseSession(sessionId);
+				}
+			}
+			if (transportId === null || activeIngestTransport === transportId) {
+				ingesting = false;
+				sawOutputDuringIngest = false;
+				ingestCancel = null;
+				activeIngestTransport = null;
+			}
+			if (transportId === null || activePromptTransport === transportId) {
+				inFlightPrompts = 0;
+				activePromptTransport = null;
+				sawVisibleOutput = false;
+				disabledAccountNotice = null;
+			}
 		},
 
 		reset() {
@@ -356,6 +429,9 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			ingesting = false;
 			sawOutputDuringIngest = false;
 			ingestCancel = null;
+			activeIngestTransport = null;
+			inFlightPrompts = 0;
+			activePromptTransport = null;
 			sawVisibleOutput = false;
 			disabledAccountNotice = null;
 		},
@@ -395,6 +471,8 @@ export function wrapAcpConnection(
 	} = {},
 ) {
 	const { demoter, tipRegistry } = controller;
+	const transportId = Symbol("agy-fix.transport");
+	const ownedSessionIds = new Set();
 	const lastConfigBySession = new Map();
 
 	async function drainAfterIngest(sessionId) {
@@ -414,7 +492,7 @@ export function wrapAcpConnection(
 	}
 
 	async function runFinalPrompt(params, promptBlocks) {
-		controller.beginPrompt();
+		controller.beginPrompt(transportId);
 		try {
 			const response = await rawConnection.prompt({ ...params, prompt: promptBlocks });
 			const disabled = controller.consumeDisabledAccountNotice();
@@ -423,13 +501,19 @@ export function wrapAcpConnection(
 			}
 			return response;
 		} finally {
-			controller.endPrompt();
+			controller.endPrompt(transportId);
 		}
 	}
 
 	return {
 		get signal() {
 			return rawConnection.signal;
+		},
+
+		onTransportClosed() {
+			lastConfigBySession.clear();
+			controller.onTransportClose?.(transportId, ownedSessionIds);
+			ownedSessionIds.clear();
 		},
 
 		initialize(params) {
@@ -452,6 +536,9 @@ export function wrapAcpConnection(
 						mcpServers: cleaned.mcpServers ?? [],
 						...(cleaned._meta ? { _meta: cleaned._meta } : {}),
 					});
+					if (typeof forked?.sessionId === "string" && forked.sessionId) {
+						ownedSessionIds.add(forked.sessionId);
+					}
 					return forked;
 				} catch (error) {
 					throw new ForkFallbackError(
@@ -463,6 +550,9 @@ export function wrapAcpConnection(
 
 			const { params: cleaned, system } = demoter.beforeNewSession(params);
 			const created = await rawConnection.newSession(cleaned);
+			if (typeof created?.sessionId === "string" && created.sessionId) {
+				ownedSessionIds.add(created.sessionId);
+			}
 			demoter.afterNewSession(created?.sessionId, system);
 			return created;
 		},
@@ -487,6 +577,7 @@ export function wrapAcpConnection(
 		closeSession(params) {
 			if (typeof params?.sessionId === "string") {
 				lastConfigBySession.delete(params.sessionId);
+				ownedSessionIds.delete(params.sessionId);
 			}
 			demoter.onCloseSession(params?.sessionId);
 			return rawConnection.closeSession(params);
@@ -517,6 +608,7 @@ export function wrapAcpConnection(
 						initialDelayMs,
 						retryMs,
 						signal: stepSignal,
+						transportId,
 					});
 				}
 				await drainAfterIngest(sessionId);
@@ -524,6 +616,14 @@ export function wrapAcpConnection(
 			}
 
 			const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
+			// Poka-yoke invariant: never allow an internal unexpanded sentinel
+			// placeholder to reach the model as a literal user turn.
+			if (controller.containsKnownSentinel?.(promptBlocks)) {
+				throw new RestoreFallbackError(
+					"Refused to send unexpanded agy-fix sentinel prompt to Antigravity CLI",
+				);
+			}
+
 			const combined = systemText ? injectSystemPrompt(promptBlocks, systemText) : promptBlocks;
 
 			// Safety net: if a fresh/idle prompt (including demoted system prompt)
@@ -536,6 +636,7 @@ export function wrapAcpConnection(
 							initialDelayMs,
 							retryMs,
 							signal: stepSignal,
+							transportId,
 						});
 					}
 					await drainAfterIngest(sessionId);
@@ -612,11 +713,11 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 					env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 				},
 			);
+			let connection = null;
 			const close = () => {
 				if (closed) return;
 				closed = true;
-				controller.demoter.clear();
-				controller.reset();
+				connection?.onTransportClosed?.();
 				bridge.close();
 				child.kill("SIGKILL");
 			};
@@ -645,7 +746,7 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 					ndJsonStream(input, child.stdout),
 				);
 
-				const connection = wrapAcpConnection(rawConnection, controller, { ProviderHttpError });
+				connection = wrapAcpConnection(rawConnection, controller, { ProviderHttpError });
 				return { connection, exited: child.exited, close };
 			} catch (error) {
 				close();

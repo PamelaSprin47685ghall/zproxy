@@ -7,6 +7,7 @@ import { hasNativeCheckpoint, installAgyFixPatch } from "../src/patch.mjs";
 import { SYSTEM_OPEN } from "../src/demoter.mjs";
 import {
 	ChunkIngestError,
+	RestoreFallbackError,
 	createTransportController,
 	resolveRealAgyBinary,
 	sendIngestChunk,
@@ -75,7 +76,7 @@ const TEST_MODEL = {
  * unstable_forkSession, closeSession, setSessionConfigOption, prompt, cancel,
  * and MCP tool calls for deterministic end-to-end AgyHost tests.
  */
-function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPromptTurn = null } = {}) {
+function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPromptTurn = null, onCancel = null } = {}) {
 	let nextSessionSeq = 1;
 	const calls = {
 		newSession: [],
@@ -84,11 +85,14 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 		configOptions: [],
 		prompts: [],
 		cancels: [],
+		transportStarts: 0,
+		transportCloses: 0,
 	};
 	const sessions = new Map();
 	const activePrompts = new Map();
 
 	const startTransportFactory = (controller) => async (options) => {
+		calls.transportStarts += 1;
 		const abortController = new AbortController();
 		let closed = false;
 		const exited = Promise.withResolvers();
@@ -149,6 +153,9 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 			},
 			async cancel({ sessionId }) {
 				calls.cancels.push(sessionId);
+				if (typeof onCancel === "function") {
+					await onCancel({ sessionId, activePrompts });
+				}
 				const pending = activePrompts.get(sessionId);
 				if (pending) {
 					activePrompts.delete(sessionId);
@@ -197,6 +204,8 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 			close() {
 				if (closed) return;
 				closed = true;
+				calls.transportCloses += 1;
+				connection.onTransportClosed();
 				abortController.abort();
 				exited.resolve(0);
 			},
@@ -1115,6 +1124,325 @@ describe("agy-fix runtime patch integration", () => {
 		expect(w2.output.content.find((b) => b.type === "text")?.text).toBe("TURN2_LIVE_RESUME_OK");
 		expect(harness.calls.loadSession).toHaveLength(1);
 		expect(harness.calls.newSession).toHaveLength(0);
+
+		await host.dispose();
+	});
+
+	test("post-compaction chunked replay survives #stopProcess() restart (tools change / failed #abandonTurn) without leaking sentinel", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-compact-restart-"));
+		let promptCalls = 0;
+		const receivedPrompts = [];
+
+		const harness = createFakeAcpHarness({
+			onCancel: async ({ sessionId }) => {
+				// Simulate retiring parked agy process failing #abandonTurn cancel so innerHost calls #stopProcess().
+				if (sessionId.endsWith("000000000001")) {
+					throw new Error("Simulated stale parked cancel failure");
+				}
+			},
+			onPromptTurn: async ({ sessionId, params, emitUpdate, onCall }) => {
+				promptCalls += 1;
+				receivedPrompts.push({ sessionId, text: params.prompt.map((b) => b.text ?? "").join("") });
+				if (promptCalls === 1) {
+					// Turn 1 parks on a tool call, exactly like omp before soft-compaction fires.
+					emitUpdate({ sessionUpdate: "tool_call", title: "mcp_ide-tools_read" });
+					const toolPromise = onCall("read", { path: "foo.ts" }, sessionId);
+					void toolPromise.catch(() => undefined);
+					return new Promise(() => {});
+				}
+				emitUpdate({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: promptCalls === 2 ? "COMPACTED_RESUME_OK" : "POST_COMPACT_FOLLOWUP_OK" },
+				});
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const toolsBefore = [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }];
+		const toolsAfter = [
+			...toolsBefore,
+			{ name: "edit", description: "edit", parameters: { type: "object", properties: {} } },
+		];
+
+		// Turn 1: live session parks on toolUse.
+		const preCompact = [{ role: "user", content: [{ type: "text", text: "Initial task before compaction" }], timestamp: 1 }];
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS_PROMPT"], messages: preCompact, tools: toolsBefore }, {}, w1);
+		expect(w1.output.stopReason).toBe("toolUse");
+		expect(harness.calls.transportStarts).toBe(1);
+
+		// Compaction rewrites history into summary + >150KB kept recent messages,
+		// and tools/process restart triggers innerHost.#stopProcess() -> oldTransport.close().
+		const compactedMessages = [
+			{
+				role: "user",
+				content: [{ type: "text", text: `COMPACTION_SUMMARY_MARKER\n${"S".repeat(25_000)}` }],
+				timestamp: 2,
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: `KEPT_ASSISTANT_MARKER\n${"A".repeat(175_000)}` }],
+				timestamp: 3,
+			},
+			{
+				role: "developer",
+				content: [{ type: "text", text: "RESUME_LATEST_INTENT_MARKER" }],
+				timestamp: 4,
+			},
+		];
+
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS_PROMPT"], messages: compactedMessages, tools: toolsAfter }, {}, w2);
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((b) => b.type === "text")?.text).toBe("COMPACTED_RESUME_OK");
+
+		// Confirm old transport actually closed and a fresh transport started.
+		expect(harness.calls.transportCloses).toBeGreaterThanOrEqual(1);
+		expect(harness.calls.transportStarts).toBe(2);
+
+		// Every prompt sent to the replacement session must contain real compacted content — NEVER the sentinel.
+		const newSessionId = harness.calls.newSession[1] ? harness.calls.prompts.at(-1).sessionId : null;
+		expect(newSessionId).toBeTruthy();
+		const newSessionPrompts = harness.calls.prompts.filter((p) => p.sessionId === newSessionId);
+		expect(newSessionPrompts.length).toBeGreaterThanOrEqual(2);
+		const allNewText = newSessionPrompts
+			.map((p) => p.prompt.map((b) => b.text ?? "").join(""))
+			.join("\n");
+		expect(allNewText).not.toContain("[agy-fix-prefix");
+		expect(allNewText).toContain(SYSTEM_OPEN);
+		expect(allNewText).toContain("COMPACTION_SUMMARY_MARKER");
+		expect(allNewText).toContain("KEPT_ASSISTANT_MARKER");
+		expect(allNewText).toContain("RESUME_LATEST_INTENT_MARKER");
+
+		// Turn 3: follow-up after compaction should hit live resume without re-sending chunks.
+		const followUp = { role: "user", content: [{ type: "text", text: "Continue work" }], timestamp: 5 };
+		const w3 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(
+			TEST_MODEL,
+			{ systemPrompt: ["SYS_PROMPT"], messages: [...compactedMessages, w2.output, followUp], tools: toolsAfter },
+			{},
+			w3,
+		);
+		expect(w3.output.content.find((b) => b.type === "text")?.text).toBe("POST_COMPACT_FOLLOWUP_OK");
+		expect(harness.calls.newSession).toHaveLength(2);
+
+		await host.dispose();
+	});
+
+	test("anchored live resume guards against silent downgrade to fresh newSession on parkedTurnMoves", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-anchored-guard-"));
+		let promptTurns = 0;
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate, onCall, activePrompts }) => {
+				promptTurns += 1;
+				if (promptTurns === 1) {
+					emitUpdate({ sessionUpdate: "tool_call", title: "mcp_ide-tools_read" });
+					const toolPromise = onCall("read", { path: "a.ts" }, sessionId);
+					void toolPromise.catch(() => undefined);
+					const deferred = Promise.withResolvers();
+					activePrompts.set(sessionId, deferred);
+					return deferred.promise;
+				}
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RECOVERED_FULL_CONTEXT" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const tools1 = [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }];
+		const tools2 = [...tools1, { name: "bash", description: "bash", parameters: { type: "object", properties: {} } }];
+
+		// Turn 1: >140KB triggers Tier 2 chunking (state.anchor !== null) and parks on toolUse.
+		const m1 = [
+			{ role: "user", content: [{ type: "text", text: `ANCHOR_PREFIX_MARKER\n${"P".repeat(170_000)}` }], timestamp: 1 },
+		];
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: m1, tools: tools1 }, {}, w1);
+		expect(w1.output.stopReason).toBe("toolUse");
+		const callBlock = w1.output.content.find((b) => b.type === "toolCall");
+
+		// Turn 2: tools change while parked -> innerHost downgrades resume -> fresh.
+		// Guarded live resume must reject newSession with RestoreFallbackError and
+		// re-enter 3-tier ladder (recovering via Tier 1B session/fork or Tier 2,
+		// NEVER sending `[agy-fix-prefix:...]` to a blank new session).
+		const tr1 = {
+			role: "toolResult",
+			toolCallId: callBlock.id,
+			toolName: callBlock.name,
+			content: [{ type: "text", text: "TOOL_RESULT_PAYLOAD" }],
+			isError: false,
+			timestamp: 2,
+		};
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [...m1, w1.output, tr1], tools: tools2 }, {}, w2);
+		expect(w2.output.stopReason).toBe("stop");
+		expect(w2.output.content.find((b) => b.type === "text")?.text).toBe("RECOVERED_FULL_CONTEXT");
+
+		// Inspect every prompt ever sent to rawConn: zero leaked sentinel tokens!
+		for (const sent of harness.calls.prompts) {
+			const text = sent.prompt.map((b) => b.text ?? "").join("");
+			expect(text).not.toContain("[agy-fix-prefix");
+		}
+		// Final recovered session (forked via Tier 1B from Turn 1's tip) holds both full prefix and tool result.
+		expect(harness.calls.forkSession).toHaveLength(1);
+		const lastSessionId = harness.calls.prompts.at(-1).sessionId;
+		const recoveredSession = harness.sessions.get(lastSessionId);
+		const recoveredText = recoveredSession.prompts
+			.map((blocks) => blocks.map((b) => b.text ?? "").join(""))
+			.join("\n");
+		expect(recoveredText).toContain("ANCHOR_PREFIX_MARKER");
+		expect(recoveredText).toContain("TOOL_RESULT_PAYLOAD");
+
+		await host.dispose();
+	});
+
+	test("wrapAcpConnection.prompt refuses unexpanded registered sentinel while allowing normal user discussion of '[agy-fix-prefix]'", async () => {
+		const controller = createTransportController();
+		const sentinelToken = "[agy-fix-prefix:12345678-1234-4123-8123-123456789abc]";
+		controller.registerSentinel(sentinelToken);
+
+		const sent = [];
+		const rawConn = {
+			signal: new AbortController().signal,
+			async initialize() {
+				return {};
+			},
+			async newSession() {
+				return { sessionId: "s-guard", configOptions: [] };
+			},
+			async loadSession() {
+				return { configOptions: [] };
+			},
+			async resumeSession() {
+				return {};
+			},
+			async unstable_forkSession() {
+				return { sessionId: "s-fork", configOptions: [] };
+			},
+			async closeSession() {
+				return {};
+			},
+			async setSessionConfigOption() {
+				return {};
+			},
+			async cancel() {},
+			async prompt(params) {
+				sent.push(params.prompt);
+				return { stopReason: "end_turn" };
+			},
+		};
+
+		const conn = wrapAcpConnection(rawConn, controller, { initialDelayMs: 1, retryMs: 2, drainMs: 0 });
+		await conn.newSession({ cwd: "/tmp", mcpServers: [] });
+
+		// Unexpanded registered sentinel must throw RestoreFallbackError and NEVER reach rawConn.prompt.
+		await expect(
+			conn.prompt({ sessionId: "s-guard", prompt: [{ type: "text", text: sentinelToken }] }),
+		).rejects.toBeInstanceOf(RestoreFallbackError);
+		expect(sent).toHaveLength(0);
+
+		// Normal user message discussing the literal string "[agy-fix-prefix]" passes through untouched.
+		await conn.prompt({
+			sessionId: "s-guard",
+			prompt: [{ type: "text", text: "Why did agy reply Received [agy-fix-prefix]?" }],
+		});
+		expect(sent).toHaveLength(1);
+		expect(sent[0][0].text).toContain("Received [agy-fix-prefix]?");
+	});
+
+	test("Tier 1A chunked-tail loadSession failure still trips RestoreFallbackError after #stopProcess() and falls back to Tier 2", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-t1a-loadfail-"));
+		const sourceConvId = "00000000-0000-4000-8000-000000000077";
+		createFakeAgyConversationDb(tmpDir, sourceConvId);
+
+		const u1 = { role: "user", content: [{ type: "text", text: "EARLIER_TURN_MARKER" }], timestamp: 1 };
+		const a1 = { role: "assistant", content: [{ type: "text", text: "EARLIER_REPLY_MARKER" }], timestamp: 2 };
+		const d1 = transcriptDigest([u1, a1]);
+		const ckpt = readConversationCheckpoint(tmpDir, sourceConvId, d1);
+		a1.providerPayload = {
+			type: "antigravityCli",
+			conversationId: sourceConvId,
+			digest: d1,
+			checkpoint: ckpt,
+		};
+		const u2 = { role: "user", content: [{ type: "text", text: `TAIL_MARKER\n${"Q".repeat(165_000)}` }], timestamp: 3 };
+
+		const harness = createFakeAcpHarness({
+			onLoadSession: async () => {
+				throw new Error("Simulated incompatible store loadSession failure");
+			},
+			onPromptTurn: async ({ emitUpdate }) => {
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TIER2_RECOVERED" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		const host = new AgyHost(tmpDir);
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, a1, u2], tools: [] }, {}, w1);
+		expect(w1.output.stopReason).toBe("stop");
+		expect(w1.output.content.find((b) => b.type === "text")?.text).toBe("TIER2_RECOVERED");
+
+		// Confirm zero sentinel leaks and full transcript (both earlier turn and tail) delivered via Tier 2!
+		for (const sent of harness.calls.prompts) {
+			const text = sent.prompt.map((b) => b.text ?? "").join("");
+			expect(text).not.toContain("[agy-fix-prefix");
+		}
+		const allText = harness.calls.prompts
+			.map((p) => p.prompt.map((b) => b.text ?? "").join(""))
+			.join("\n");
+		expect(allText).toContain("EARLIER_TURN_MARKER");
+		expect(allText).toContain("TAIL_MARKER");
 
 		await host.dispose();
 	});
