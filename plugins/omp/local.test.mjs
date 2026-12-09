@@ -628,6 +628,36 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     ...extra,
   });
 
+
+  test("distinguishes unreported Responses cache usage from an explicit zero", async () => {
+    const terminal = responseEvents.at(-1);
+    const totals = { input_tokens: 512, output_tokens: 3, total_tokens: 515 };
+    for (const [usage, cached] of [
+      [undefined, undefined],
+      [totals, undefined],
+      [{ ...totals, input_tokens_details: { cached_tokens: null } }, undefined],
+      [{ ...totals, input_tokens_details: { cached_tokens: 0 } }, 0],
+      [{ ...totals, input_tokens_details: { cached_tokens: 128 } }, 128],
+      [{ ...totals, prompt_cache_hit_tokens: 128 }, 128],
+    ]) {
+      for (const stream of [false, true]) {
+        const request = { ...museRequest(stream), stream_options: { include_usage: true } };
+        const events = [...responseEvents.slice(0, -1), { ...terminal, response: { ...terminal.response, usage } }];
+        const response = await decodeMuse(events, stream, { request });
+        const reported = stream
+          ? (await response.text()).split("\n").filter(line => line.startsWith("data: {"))
+              .map(line => JSON.parse(line.slice(6))).find(event => event.usage)?.usage
+          : (await response.json()).usage;
+        if (usage === undefined) expect(reported).toBeUndefined();
+        else {
+          expect(reported.prompt_tokens).toBe(512);
+          expect(reported.completion_tokens).toBe(3);
+          if (cached === undefined) expect(reported).not.toHaveProperty("prompt_tokens_details");
+          else expect(reported.prompt_tokens_details.cached_tokens).toBe(cached);
+        }
+      }
+    }
+  });
   test("recovers terminal Responses calls without duplicating streamed calls", async () => {
     const first = { type: "function_call", id: "fc_a", call_id: "call_a", name: "mcp__omp__goal", arguments: '{"op":"get"}' };
     const second = { type: "function_call", id: "fc_b", call_id: "call_b", name: "mcp__omp__read", arguments: '{"path":"file"}' };

@@ -15,7 +15,7 @@ const RESPONSE_CALL_TYPES = new Set(["function_call", "custom_tool_call", "compu
 
 // The bundled Responses decoder does not inspect terminal response.output.
 // Complete only calls that did not already receive output_item.done.
-function recoverResponsesCalls(stream, trace) {
+function recoverResponsesCalls(stream, trace, onTerminalUsage) {
   const decoder = new TextDecoder();
   const byId = new Map(), byCall = new Map(), byIndex = new Map();
   let pending = "", anonymous;
@@ -59,7 +59,9 @@ function recoverResponsesCalls(stream, trace) {
       trace?.write("normalized_sse_event", { event: synthetic });
       return `data: ${JSON.stringify(synthetic)}`;
     }
-    if (!["response.completed", "response.incomplete", "response.done"].includes(event.type) || !Array.isArray(event.response?.output)) return block;
+    if (!["response.completed", "response.incomplete", "response.done"].includes(event.type)) return block;
+    onTerminalUsage(event.response?.usage);
+    if (!Array.isArray(event.response?.output)) return block;
     let before = "";
     for (const [index, call] of event.response.output.entries()) {
       if (!RESPONSE_CALL_TYPES.has(call?.type)) continue;
@@ -472,6 +474,37 @@ async function* guardIrEvents(events, trace, onUsage) {
   }
 }
 
+// OMP initializes numeric usage counters before reading the wire. Restore
+// missing-field semantics at the API boundary, not in the parser's accounting.
+function preserveUsagePresence(output, upstreamUsage) {
+  if (!upstreamUsage || typeof upstreamUsage !== "object") {
+    delete output.usage;
+    return;
+  }
+  const cached = upstreamUsage.input_tokens_details?.cached_tokens ?? upstreamUsage.prompt_cache_hit_tokens;
+  if (!Number.isSafeInteger(cached) || cached < 0) delete output.usage.prompt_tokens_details;
+}
+
+function preserveStreamingUsagePresence(stream, readUsage) {
+  const decoder = new TextDecoder();
+  // The official encoder emits exactly one complete frame per chunk. Only
+  // its terminal usage frame has empty choices and a non-null usage object.
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, output) {
+      const frame = decoder.decode(chunk);
+      if (frame.startsWith("data: {") && frame.includes('"usage":{')) {
+        const payload = JSON.parse(frame.slice(6));
+        if (payload.choices?.length === 0 && payload.usage) {
+          preserveUsagePresence(payload, readUsage());
+          if (payload.usage) output.enqueue(utf8.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          return;
+        }
+      }
+      output.enqueue(chunk);
+    },
+  }));
+}
+
 /** Bound total source bytes and cancel the source when the client leaves. */
 function responseBody(source, controller, limit) {
   if (!source) throw new Error("The upstream response has no body.");
@@ -751,8 +784,11 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
     trace?.state.file?.write("local_request", { requestId: metadata?.requestId, path, body: request, recipe: recipeText, upstreamStatus: status, headers: traceHeaders(headers) });
     const boundedBody = traceStream(responseBody(body, controller, maxResponseBytes), trace?.state.file, "upstream_raw_chunk");
     let upstream = trace ? tapSse(boundedBody, trace.onUpstreamData) : boundedBody;
-    if (recipe.api === "openai-responses" && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "")) {
-      upstream = recoverResponsesCalls(upstream, trace?.state.file);
+    let upstreamUsage;
+    const responsesSse = recipe.api === "openai-responses"
+      && /text\/event-stream/i.test(new Headers(headers).get("content-type") ?? "");
+    if (responsesSse) {
+      upstream = recoverResponsesCalls(upstream, trace?.state.file, usage => { upstreamUsage = usage; });
     }
     const source = new Response(upstream, { status, headers });
     let used = false;
@@ -798,6 +834,7 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
         return response;
       }
       const encoded = encodeResponse(message, parsed.modelId);
+      if (responsesSse) preserveUsagePresence(encoded, upstreamUsage);
       trace?.onDownstreamJson(encoded);
       const output = path === "/v1/completions" ? legacyResponse(encoded) : encoded;
       trace?.state.file?.write("downstream_chunk", { chunk: JSON.stringify(output) });
@@ -810,6 +847,9 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       // the output. Only output cancellation stops the encoder itself.
       onCancel: reason => controller.abort(reason),
     });
+    if (responsesSse && parsed.options?.extra?.includeStreamingUsage === true) {
+      encoded = preserveStreamingUsagePresence(encoded, () => upstreamUsage);
+    }
     if (trace) encoded = tapSse(encoded, trace.onDownstreamData);
     if (path === "/v1/completions") encoded = legacyStream(encoded);
     encoded = traceStream(encoded, trace?.state.file, "downstream_chunk");

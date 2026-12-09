@@ -198,7 +198,15 @@ def run(binary, omp_dir, timeout):
                         self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": commentary}))
                     item = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "mcp__omp__respond" if "forge-synthetic" in scenario else "respond", "arguments": '{"message":"hello"}' if "forge-synthetic" in scenario else '{}'}
                 self.chunk(frame({"type": "response.output_item.done", "output_index": 0, "item": item}))
-                self.chunk(frame({"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item], "usage": forge_usage}}))
+                usage = dict(forge_usage)
+                if "cache-unreported" in scenario:
+                    usage.pop("input_tokens_details")
+                elif "cache-zero" in scenario:
+                    usage["input_tokens_details"] = {"cached_tokens": 0}
+                responses_terminal = {"id": "resp_fixture", "status": "completed", "output": [item]}
+                if "usage-unreported" not in scenario:
+                    responses_terminal["usage"] = usage
+                self.chunk(frame({"type": "response.completed", "response": responses_terminal}))
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
                 return
@@ -531,6 +539,29 @@ def run(binary, omp_dir, timeout):
                                 require(choice["finish_reason"] == "stop" and message.get("content") == "hello" and not message.get("tool_calls"), "Synthetic respond was not stripped.")
                             else:
                                 require(message["tool_calls"][0]["function"]["name"] == name, f"{scenario} lost the tool call.")
+                phase = "checking missing and zero cache usage through Forge"
+                for variant in ("cache-unreported", "cache-zero", "usage-unreported"):
+                    for streaming in (False, True):
+                        body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-synthetic " + variant}],
+                                           "stream": streaming, "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]}).encode()
+                        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(30))) as connection:
+                            connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                            response = connection.getresponse()
+                            output = response.read(65537)
+                            require(response.status == 200 and b'"hello"' in output, f"{variant} failed: {response.status} {output[:500]!r}")
+                            if streaming:
+                                events = [json.loads(line[6:]) for line in output.decode().splitlines() if line.startswith("data: {")]
+                                usage = next((event["usage"] for event in events if event.get("usage") is not None), None)
+                            else:
+                                usage = json.loads(output).get("usage")
+                            expected = dict(expected_forge_usage)
+                            if variant == "cache-unreported":
+                                expected.pop("prompt_tokens_details")
+                            elif variant == "cache-zero":
+                                expected["prompt_tokens_details"] = {"cached_tokens": 0}
+                            else:
+                                expected = None
+                            require(usage == expected, f"{variant}: expected {expected!r}, got {usage!r}")
                 phase = "checking Forge session traces"
                 while True:
                     records = []
