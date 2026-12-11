@@ -288,19 +288,19 @@ describe("agy-fix runtime patch integration", () => {
 			timestamp: 1,
 		};
 
-		// Turn 1: parks on tool call (#park).
+		// Turn 1: parks on tool call (#park). Pass a third-party/non-omp system prompt
+		// to verify _meta is stripped AND third-party system prompts are NOT injected.
 		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
 		await host.step(TEST_MODEL, { systemPrompt: ["TOP SECRET SYSTEM RULES"], messages: [u1], tools }, {}, w1);
 		expect(w1.output.stopReason).toBe("toolUse");
 
-		// Verify zproxy agy-shim replacement: _meta stripped from newSession,
-		// <developer> merged into first text block (preserving block count = 1)!
+		// Verify _meta stripped from newSession and non-omp system prompt is dropped completely.
 		expect(harness.calls.newSession).toHaveLength(1);
 		expect(harness.calls.newSession[0]._meta).toBeUndefined();
 		expect(harness.calls.prompts[0].prompt).toHaveLength(1);
-		expect(harness.calls.prompts[0].prompt[0].text).toContain(
-			"<developer>\nTOP SECRET SYSTEM RULES\n</developer>\u0000\uFEFF<goal_context>\nfirst prompt\n</goal_context>",
-		);
+		expect(harness.calls.prompts[0].prompt[0].text).toBe("<goal_context>\nfirst prompt\n</goal_context>");
+		expect(harness.calls.prompts[0].prompt[0].text).not.toContain(SYSTEM_OPEN);
+		expect(harness.calls.prompts[0].prompt[0].text).not.toContain("TOP SECRET SYSTEM RULES");
 
 		// Simulate Esc abort killing the live host (wiping #ledger)!
 		host.close();
@@ -409,16 +409,23 @@ describe("agy-fix runtime patch integration", () => {
 		const host = new AgyHost(tmpDir);
 		const tools = [{ name: "echo", description: "echo", parameters: { type: "object", properties: { msg: { type: "string" } } } }];
 
+		const ompPluginSys = [
+			"<!-- herdchestra:system-prompt v1 -->\nPLUGIN_RULES\n<!-- /herdchestra:system-prompt -->",
+			"You are omp's trusted coding assistant.\n<critical>\nend\n</critical>",
+		];
+
 		// Turn 1: Tier 2 ingests prefix chunks via prompt + retry-cancel, then streams final chunk -> toolUse!
 		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: history, tools }, {}, w1);
+		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: history, tools }, {}, w1);
 		expect(w1.output.stopReason).toBe("toolUse");
 		expect(harness.calls.cancels.length).toBeGreaterThanOrEqual(2); // >= 2 intermediate chunks cancelled!
 		expect(harness.calls.prompts.length).toBeGreaterThanOrEqual(3); // >= 2 pre-chunks + 1 final chunk
 		// FIFO RPC barrier: setSessionConfigOption called both on initial configure and after prefix ingestion!
 		expect(harness.calls.configOptions.length).toBeGreaterThanOrEqual(2);
-		// Demoted system prompt was prepended ONLY to Chunk 0!
+		// Demoted omp plugin prompt was prepended ONLY to Chunk 0 (with omp base stripped)!
 		expect(harness.calls.prompts[0].prompt[0].text).toContain(SYSTEM_OPEN);
+		expect(harness.calls.prompts[0].prompt[0].text).toContain("PLUGIN_RULES");
+		expect(harness.calls.prompts[0].prompt[0].text).not.toContain("You are omp");
 		expect(w1.output.providerPayload.digest).toBe(transcriptDigest([...history, w1.output]));
 
 		const promptCountBeforeTurn2 = harness.calls.prompts.length;
@@ -435,7 +442,7 @@ describe("agy-fix runtime patch integration", () => {
 			timestamp: 1000,
 		};
 		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [...history, w1.output, tr], tools }, {}, w2);
+		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: [...history, w1.output, tr], tools }, {}, w2);
 
 		expect(w2.output.stopReason).toBe("stop");
 		expect(w2.output.content.find((c) => c.type === "text")?.text).toBe("FINAL:PONG_42");
@@ -1181,10 +1188,15 @@ describe("agy-fix runtime patch integration", () => {
 			{ name: "edit", description: "edit", parameters: { type: "object", properties: {} } },
 		];
 
+		const ompPluginSys = [
+			"<!-- herdchestra:system-prompt v1 -->\nCOMPACT_PLUGIN_RULES\n<!-- /herdchestra:system-prompt -->",
+			"You are omp's trusted coding assistant.\n<critical>\nend\n</critical>",
+		];
+
 		// Turn 1: live session parks on toolUse.
 		const preCompact = [{ role: "user", content: [{ type: "text", text: "Initial task before compaction" }], timestamp: 1 }];
 		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ["SYS_PROMPT"], messages: preCompact, tools: toolsBefore }, {}, w1);
+		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: preCompact, tools: toolsBefore }, {}, w1);
 		expect(w1.output.stopReason).toBe("toolUse");
 		expect(harness.calls.transportStarts).toBe(1);
 
@@ -1209,7 +1221,7 @@ describe("agy-fix runtime patch integration", () => {
 		];
 
 		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ["SYS_PROMPT"], messages: compactedMessages, tools: toolsAfter }, {}, w2);
+		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: compactedMessages, tools: toolsAfter }, {}, w2);
 		expect(w2.output.stopReason).toBe("stop");
 		expect(w2.output.content.find((b) => b.type === "text")?.text).toBe("COMPACTED_RESUME_OK");
 
@@ -1227,6 +1239,8 @@ describe("agy-fix runtime patch integration", () => {
 			.join("\n");
 		expect(allNewText).not.toContain("[agy-fix-prefix");
 		expect(allNewText).toContain(SYSTEM_OPEN);
+		expect(allNewText).toContain("COMPACT_PLUGIN_RULES");
+		expect(allNewText).not.toContain("You are omp");
 		expect(allNewText).toContain("COMPACTION_SUMMARY_MARKER");
 		expect(allNewText).toContain("KEPT_ASSISTANT_MARKER");
 		expect(allNewText).toContain("RESUME_LATEST_INTENT_MARKER");
@@ -1236,7 +1250,7 @@ describe("agy-fix runtime patch integration", () => {
 		const w3 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
 		await host.step(
 			TEST_MODEL,
-			{ systemPrompt: ["SYS_PROMPT"], messages: [...compactedMessages, w2.output, followUp], tools: toolsAfter },
+			{ systemPrompt: ompPluginSys, messages: [...compactedMessages, w2.output, followUp], tools: toolsAfter },
 			{},
 			w3,
 		);
@@ -1445,5 +1459,169 @@ describe("agy-fix runtime patch integration", () => {
 		expect(allText).toContain("TAIL_MARKER");
 
 		await host.dispose();
+	});
+
+	test("drops omp built-in system prompt completely and demotes ONLY plugin modifications (both ExtensionRunner host and stateless zproxy)", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-omp-strip-"));
+
+		class FakeExtensionRunner {
+			constructor(modifier = null) {
+				this.modifier = modifier;
+			}
+			async emitBeforeAgentStart(_prompt, _images, systemPrompt) {
+				if (!this.modifier) return undefined;
+				const next = this.modifier(systemPrompt);
+				return next ? { systemPrompt: next } : undefined;
+			}
+		}
+		const origEmit = FakeExtensionRunner.prototype.emitBeforeAgentStart;
+
+		const ompBlocks = [
+			"You are omp's trusted coding assistant.\n\n# Engineering\n- Rule A\n- Rule B\n\n<critical>\nNEVER yield\n</critical>",
+			"# Browser user sessions\n\n- Relay actions.",
+			"<project-context>\n<workstation>\n- OS: linux\n</workstation>\n</project-context>\n\n<critical>\nMust verify.\n</critical>",
+		];
+		const herdBlock =
+			"<!-- herdchestra:system-prompt v1 -->\nHerdchestra stance only.\n<!-- /herdchestra:system-prompt -->";
+
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ emitUpdate }) => {
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				ExtensionRunner: FakeExtensionRunner,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory },
+		);
+
+		expect(FakeExtensionRunner.prototype.emitBeforeAgentStart).not.toBe(origEmit);
+
+		// Case 1: Pure omp session (no plugin modified systemPrompt) -> NO <developer>, NO omp text!
+		const runnerPlain = new FakeExtensionRunner(null);
+		await runnerPlain.emitBeforeAgentStart("hi", undefined, ompBlocks);
+		const host1 = new AgyHost(tmpDir);
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host1.step(
+			TEST_MODEL,
+			{ systemPrompt: ompBlocks, messages: [{ role: "user", content: [{ type: "text", text: "PLAIN_USER_PROMPT" }], timestamp: 1 }], tools: [] },
+			{},
+			w1,
+		);
+		expect(harness.calls.newSession[0]._meta).toBeUndefined();
+		expect(harness.calls.prompts[0].prompt).toEqual([{ type: "text", text: "PLAIN_USER_PROMPT" }]);
+
+		// Case 2: omp + plugin (Herdchestra prepend + custom inline rule) -> ONLY plugin delta inside <developer>!
+		const runnerWithPlugins = new FakeExtensionRunner((base) => [
+			herdBlock,
+			base[0].replace("- Rule B", "- Rule B\n- PLUGIN_INLINE_ADDITION"),
+			...base.slice(1),
+		]);
+		const modRes = await runnerWithPlugins.emitBeforeAgentStart("work", undefined, ompBlocks);
+		const modifiedPrompt = modRes.systemPrompt;
+
+		const host2 = new AgyHost(tmpDir);
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host2.step(
+			TEST_MODEL,
+			{ systemPrompt: modifiedPrompt, messages: [{ role: "user", content: [{ type: "text", text: "PLUGIN_USER_PROMPT" }], timestamp: 2 }], tools: [] },
+			{},
+			w2,
+		);
+		const prompt2 = harness.calls.prompts[1].prompt[0].text;
+		expect(prompt2).toContain("<developer>\n");
+		expect(prompt2).toContain("Herdchestra stance only.");
+		expect(prompt2).toContain("- PLUGIN_INLINE_ADDITION");
+		expect(prompt2).toContain("\u0000\uFEFFPLUGIN_USER_PROMPT");
+		expect(prompt2).not.toContain("You are omp");
+		expect(prompt2).not.toContain("Browser user sessions");
+		expect(prompt2).not.toContain("<project-context>");
+
+		// Case 3: Async child sub-session clones parent's `modifiedPrompt` as its base and makes no further changes ->
+		// registry traces back to original omp base and STILL keeps only the plugin delta!
+		const childRunner = new FakeExtensionRunner(null);
+		await childRunner.emitBeforeAgentStart("qa task", undefined, modifiedPrompt);
+		const host3 = new AgyHost(tmpDir);
+		const w3 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host3.step(
+			TEST_MODEL,
+			{ systemPrompt: modifiedPrompt, messages: [{ role: "user", content: [{ type: "text", text: "CHILD_QA_PROMPT" }], timestamp: 3 }], tools: [] },
+			{},
+			w3,
+		);
+		const prompt3 = harness.calls.prompts[2].prompt[0].text;
+		expect(prompt3).toContain("Herdchestra stance only.");
+		expect(prompt3).toContain("- PLUGIN_INLINE_ADDITION");
+		expect(prompt3).not.toContain("You are omp");
+
+		// Case 4: Remote zproxy mode (unseen single flattened system string, no ExtensionRunner trace):
+		// 4a. Pure omp flattened string -> completely omitted (no <developer>).
+		const zproxyPure = [ompBlocks.join("\n\n") + "\n"];
+		const host4 = new AgyHost(tmpDir);
+		const w4 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host4.step(
+			TEST_MODEL,
+			{ systemPrompt: zproxyPure, messages: [{ role: "user", content: [{ type: "text", text: "ZPROXY_PURE_USER" }], timestamp: 4 }], tools: [] },
+			{},
+			w4,
+		);
+		expect(harness.calls.prompts[3].prompt).toEqual([{ type: "text", text: "ZPROXY_PURE_USER" }]);
+
+		// 4b. Flattened omp string with Herdchestra prefix + trailing extension -> ONLY plugin parts demoted!
+		const zproxyWithPlugin = [`${herdBlock}\n\n${ompBlocks.join("\n\n")}\n\nEXTRA_TRAILING_EXTENSION_RULE`];
+		const host5 = new AgyHost(tmpDir);
+		const w5 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host5.step(
+			TEST_MODEL,
+			{ systemPrompt: zproxyWithPlugin, messages: [{ role: "user", content: [{ type: "text", text: "ZPROXY_PLUGIN_USER" }], timestamp: 5 }], tools: [] },
+			{},
+			w5,
+		);
+		const prompt5 = harness.calls.prompts[4].prompt[0].text;
+		expect(prompt5).toBe(
+			`<developer>\n${herdBlock}\n\nEXTRA_TRAILING_EXTENSION_RULE\n</developer>\u0000\uFEFFZPROXY_PLUGIN_USER`,
+		);
+		expect(prompt5).not.toContain("You are omp");
+
+		// 4c. Third-party harnesses (opencode / claude-code / any non-omp harness) on zproxy ->
+		// system prompt is ALWAYS dropped completely (no _meta, no <developer>).
+		const opencodePrompt = ["You are OpenCode, an interactive CLI agent for software engineering.\n# Instructions\nBe concise."];
+		const host6 = new AgyHost(tmpDir);
+		const w6 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host6.step(
+			TEST_MODEL,
+			{ systemPrompt: opencodePrompt, messages: [{ role: "user", content: [{ type: "text", text: "OPENCODE_USER_MSG" }], timestamp: 6 }], tools: [] },
+			{},
+			w6,
+		);
+		expect(harness.calls.newSession[5]._meta).toBeUndefined();
+		expect(harness.calls.prompts[5].prompt).toEqual([{ type: "text", text: "OPENCODE_USER_MSG" }]);
+
+		await Promise.all([
+			host1.dispose(),
+			host2.dispose(),
+			host3.dispose(),
+			host4.dispose(),
+			host5.dispose(),
+			host6.dispose(),
+		]);
+
+		// uninstall() cleanly restores ExtensionRunner.prototype.emitBeforeAgentStart
+		patchHandle.uninstall();
+		patchHandle = null;
+		expect(FakeExtensionRunner.prototype.emitBeforeAgentStart).toBe(origEmit);
 	});
 });

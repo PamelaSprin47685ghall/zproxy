@@ -15,7 +15,13 @@ import {
 	buildReplayChunks,
 	isInputMessage,
 } from "./chunker.mjs";
-import { createDemoter, isDemoterEnabled, systemBlockBytes } from "./demoter.mjs";
+import {
+	createDemoter,
+	createSystemPromptRegistry,
+	isDemoterEnabled,
+	shouldFilterToOmpPluginOnly,
+	systemBlockBytes,
+} from "./demoter.mjs";
 import {
 	computeNoThinkingDigest,
 	createTipRegistry,
@@ -531,6 +537,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 	const {
 		AgyHost,
 		StepWriter,
+		ExtensionRunner,
 		planTurn,
 		transcriptDigest,
 		readConversationCheckpoint,
@@ -558,15 +565,48 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 	const origConvIdDesc = Object.getOwnPropertyDescriptor(AgyHost.prototype, "conversationId");
 	const origPendingDesc = Object.getOwnPropertyDescriptor(AgyHost.prototype, "hasPendingTurn");
 	const origFinish = StepWriter.prototype.finish;
+	const origEmitBeforeAgentStart =
+		typeof ExtensionRunner === "function" &&
+		typeof ExtensionRunner.prototype?.emitBeforeAgentStart === "function"
+			? ExtensionRunner.prototype.emitBeforeAgentStart
+			: null;
 
 	const demoterEnabled = isDemoterEnabled(env);
+	const onlyOmpPlugin = shouldFilterToOmpPluginOnly(env);
+	const systemPromptRegistry = createSystemPromptRegistry();
+	const filterSystem = (text) => systemPromptRegistry.resolve(text, { onlyOmpPlugin });
 	const tipRegistry = createTipRegistry();
 	const resolveGeminiDir = deps.resolveGeminiDir ?? createGeminiDirResolver({ agyGeminiDir, conversationStorePath });
 	const outerStates = new WeakMap();
 	const writerMeta = new WeakMap();
 
+	// Track exact plugin modifications relative to omp's raw base systemPrompt
+	// whenever running inside an omp ExtensionRunner host.
+	if (origEmitBeforeAgentStart) {
+		ExtensionRunner.prototype.emitBeforeAgentStart = async function patchedEmitBeforeAgentStart(
+			prompt,
+			images,
+			systemPrompt,
+			reason,
+		) {
+			const baseSnapshot = Array.isArray(systemPrompt)
+				? systemPrompt.slice()
+				: typeof systemPrompt === "string"
+					? [systemPrompt]
+					: [];
+			const result = await origEmitBeforeAgentStart.call(this, prompt, images, systemPrompt, reason);
+			const finalPrompt = result?.systemPrompt !== undefined ? result.systemPrompt : baseSnapshot;
+			try {
+				systemPromptRegistry.record(baseSnapshot, finalPrompt);
+			} catch {
+				// Best-effort tracking; never interrupt agent startup.
+			}
+			return result;
+		};
+	}
+
 	function makeInnerHost(geminiDir) {
-		const demoter = createDemoter({ enabled: demoterEnabled, onLog: log });
+		const demoter = createDemoter({ enabled: demoterEnabled, filterSystem, onLog: log });
 		const controller = createTransportController({ demoter, tipRegistry, log });
 		const startTransport =
 			typeof startTransportFactory === "function"
@@ -831,7 +871,8 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			state.lastPendingToolCallId = undefined;
 			state.controller.reset();
 
-			const leadingSystemBytes = demoterEnabled ? systemBlockBytes(systemText) : 0;
+			const effectiveSystemText = demoterEnabled ? filterSystem(systemText) : "";
+			const leadingSystemBytes = effectiveSystemText ? systemBlockBytes(effectiveSystemText) : 0;
 
 			// Resolve both Tier 1A (verified immutable disk checkpoint) and Tier 1B
 			// (in-RAM tip for official ACP session/fork), then pick whichever anchors
@@ -1088,6 +1129,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 
 	const handle = {
 		tipRegistry,
+		systemPromptRegistry,
 		uninstall() {
 			if (AgyHost.prototype[PATCH_SLOT] !== handle) return;
 			AgyHost.prototype.step = origStep;
@@ -1097,6 +1139,9 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			if (origConvIdDesc) Object.defineProperty(AgyHost.prototype, "conversationId", origConvIdDesc);
 			if (origPendingDesc) Object.defineProperty(AgyHost.prototype, "hasPendingTurn", origPendingDesc);
 			StepWriter.prototype.finish = origFinish;
+			if (origEmitBeforeAgentStart) {
+				ExtensionRunner.prototype.emitBeforeAgentStart = origEmitBeforeAgentStart;
+			}
 			delete AgyHost.prototype[PATCH_SLOT];
 		},
 	};

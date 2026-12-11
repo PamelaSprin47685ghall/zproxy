@@ -54,6 +54,7 @@ export default async function activate(pi) {
 			utilsMod,
 			shakeMod,
 			errorClassesMod,
+			extensionRunnerMod,
 		] = await Promise.all([
 			import("@oh-my-pi/pi-ai/providers/antigravity-cli/host"),
 			import("@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer"),
@@ -66,12 +67,14 @@ export default async function activate(pi) {
 			import("@oh-my-pi/pi-utils"),
 			import("@oh-my-pi/pi-utils/shake-text"),
 			import("@oh-my-pi/pi-ai/error/classes").catch(() => ({})),
+			import("@oh-my-pi/pi-coding-agent/extensibility/extensions/runner").catch(() => ({})),
 		]);
 
 		const handle = installAgyFixPatch(
 			{
 				AgyHost: hostMod.AgyHost,
 				StepWriter: stepWriterMod.StepWriter,
+				ExtensionRunner: extensionRunnerMod.ExtensionRunner,
 				readConversationCheckpoint: storeMod.readConversationCheckpoint,
 				conversationStorePath: storeMod.conversationStorePath,
 				planTurn: reconcileMod.planTurn,
