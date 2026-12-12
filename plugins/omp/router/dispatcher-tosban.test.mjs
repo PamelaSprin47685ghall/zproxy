@@ -261,3 +261,130 @@ test("X2: reasoning-only output carrying ban text in reasoning channel does not 
   ]);
   expect(outcome.verdict.ok).toBe(true);
 });
+
+// ——— Verification Required & leading-whitespace / warning-prefix splits ———
+
+const VERIFY_TEXT = "\n⚠ Verification Required\n";
+
+test("V1: exact observed agy Verification Required stream (leading newline delta then notice) abandons with 403", async () => {
+  const outcome = await runChat([chatRole, chatContent("\n"), chatContent("⚠ Verification Required\n"), chatStop]);
+  expect(outcome.verdict.ok).toBe(false);
+  expect(outcome.verdict.status).toBe(403);
+  expect(outcome.verdict.source).toBe("stream");
+  expect(outcome.response).toBeUndefined();
+  expect(classifyFailure({ verdict: outcome.verdict, upstreamContacted: outcome.upstreamContacted })).toBe("credential");
+});
+
+test("V2: single-delta Verification Required abandons across Chat, Responses, and Messages formats", async () => {
+  const chatOutcome = await runChat([chatRole, chatContent(VERIFY_TEXT), chatStop]);
+  expect(chatOutcome.verdict.ok).toBe(false);
+  expect(chatOutcome.verdict.status).toBe(403);
+
+  const respOutcome = await runWith(
+    () =>
+      sseStream([
+        'data: {"type":"response.created","response":{"id":"resp_v"}}\n\n',
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "\n" })}\n\n`,
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "⚠ Verification Required\n" })}\n\n`,
+      ]),
+    { format: responsesFormat },
+  );
+  expect(respOutcome.verdict.ok).toBe(false);
+  expect(respOutcome.verdict.status).toBe(403);
+
+  const msgOutcome = await runWith(
+    () =>
+      sseStream([
+        'data: {"type":"message_start","message":{"id":"msg_v"}}\n\n',
+        `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "\n" } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "⚠ Verification Required\n" } })}\n\n`,
+      ]),
+    { format: messagesFormat },
+  );
+  expect(msgOutcome.verdict.ok).toBe(false);
+  expect(msgOutcome.verdict.status).toBe(403);
+});
+
+test("V3: split warning glyph across deltas (with or without finish frame) still abandons", async () => {
+  const withStop = await runChat([
+    chatRole,
+    chatContent("\n"),
+    chatContent("⚠"),
+    chatContent(" Verification Required"),
+    chatStop,
+  ]);
+  expect(withStop.verdict.ok).toBe(false);
+  expect(withStop.verdict.status).toBe(403);
+
+  const eofOnly = await runChat([chatRole, chatContent("\n"), chatContent("⚠"), chatContent(" Verification Required")]);
+  expect(eofOnly.verdict.ok).toBe(false);
+  expect(eofOnly.verdict.status).toBe(403);
+});
+
+test("V4: leading newline followed by TOS ban or reasoning followed by newline + Verification Required abandons", async () => {
+  const leadingNewlineBan = await runChat([chatRole, chatContent("\n"), chatContent(BAN_TEXT.trimStart()), chatStop]);
+  expect(leadingNewlineBan.verdict.ok).toBe(false);
+  expect(leadingNewlineBan.verdict.status).toBe(403);
+
+  const afterReasoning = await runChat([
+    chatRole,
+    chatFrame({ reasoning_content: "thinking" }),
+    chatContent("\n"),
+    chatContent("⚠ Verification Required\n"),
+    chatStop,
+  ]);
+  expect(afterReasoning.verdict.ok).toBe(false);
+  expect(afterReasoning.verdict.status).toBe(403);
+});
+
+test("V5: negative controls — leading newline + normal text, normal warning glyph, plain Verification Required, and later quotes pass", async () => {
+  const leadingNewlineOk = await runChat([chatRole, chatContent("\n"), chatContent("hello"), chatStop]);
+  expect(leadingNewlineOk.verdict.ok).toBe(true);
+  const body1 = await leadingNewlineOk.response.text();
+  expect(body1).toContain('"content":"\\n"');
+  expect(body1).toContain('"content":"hello"');
+
+  const normalWarning = await runChat([chatRole, chatContent("⚠"), chatContent(" Watch out!\n"), chatContent("Details"), chatStop]);
+  expect(normalWarning.verdict.ok).toBe(true);
+  expect(await normalWarning.response.text()).toContain("Watch out!");
+
+  const shortWarning = await runChat([chatRole, chatContent("⚠ Watch out"), chatStop]);
+  expect(shortWarning.verdict.ok).toBe(true);
+  expect(await shortWarning.response.text()).toContain("⚠ Watch out");
+
+  const plainPhrase = await runChat([chatRole, chatContent("Verification Required: please confirm your email."), chatStop]);
+  expect(plainPhrase.verdict.ok).toBe(true);
+
+  const laterQuote = await runChat([chatRole, chatContent("The error was:"), chatContent(VERIFY_TEXT), chatStop]);
+  expect(laterQuote.verdict.ok).toBe(true);
+
+  const reasoningOnly = await runChat([
+    chatRole,
+    chatFrame({ reasoning_content: VERIFY_TEXT }),
+    chatContent("normal answer"),
+    chatStop,
+  ]);
+  expect(reasoningOnly.verdict.ok).toBe(true);
+});
+
+test("V6: non-streaming JSON 200 (recovery probes) carrying Verification Required or TOS ban abandons as credential", async () => {
+  const jsonResp = (content) =>
+    new Response(
+      JSON.stringify({ id: "chatcmpl-p", choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  const verifyProbe = await runWith(() => jsonResp(VERIFY_TEXT), { format: chatFormat });
+  expect(verifyProbe.verdict.ok).toBe(false);
+  expect(verifyProbe.verdict.status).toBe(403);
+  expect(classifyFailure({ verdict: verifyProbe.verdict, upstreamContacted: verifyProbe.upstreamContacted })).toBe("credential");
+
+  const banProbe = await runWith(() => jsonResp(BAN_TEXT), { format: chatFormat });
+  expect(banProbe.verdict.ok).toBe(false);
+  expect(banProbe.verdict.status).toBe(403);
+  expect(classifyFailure({ verdict: banProbe.verdict, upstreamContacted: banProbe.upstreamContacted })).toBe("credential");
+
+  const okProbe = await runWith(() => jsonResp("OK"), { format: chatFormat });
+  expect(okProbe.verdict.ok).toBe(true);
+  expect(okProbe.response).toBeDefined();
+});

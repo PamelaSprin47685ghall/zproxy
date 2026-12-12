@@ -28,17 +28,48 @@ function streamErrorStatus(data, quota) {
 }
 
 /**
- * Infrastructure wording an upstream emits when the account itself is banned.
- * It is delivered as ordinary model output, so without this check the router
- * would accept it as a successful answer and never fail over. The phrase is
- * account plumbing, not creative text, so a real completion cannot carry it.
+ * Infrastructure wording an upstream emits when the account itself is banned or
+ * blocked pending verification. It is delivered as ordinary model output, so
+ * without this check the router would accept it as a successful answer and
+ * never fail over. Each phrase is account plumbing, not creative text, so a
+ * real completion cannot open with it.
  */
 const ACCOUNT_BAN_WORDING = /disabled in this account for violation of Terms of Service/i;
+const ACCOUNT_VERIFICATION_WORDING = /^\s*⚠\s*Verification Required(?:\b|$)/i;
+/** Bound how much text is buffered when a visible reply opens with a warning glyph. */
+const WARNING_PREFIX_CAP = 256;
+
+function accountRefusalMessage(text) {
+  if (!text) return undefined;
+  if (ACCOUNT_BAN_WORDING.test(text)) return "upstream account disabled";
+  if (ACCOUNT_VERIFICATION_WORDING.test(text)) return "upstream account verification required";
+  return undefined;
+}
+
+/** Visible assistant text of a non-streaming JSON completion response. */
+function nonStreamOutputText(parsed) {
+  if (!parsed || typeof parsed !== "object") return "";
+  let text = "";
+  for (const choice of parsed.choices ?? []) {
+    if (typeof choice?.message?.content === "string") text += choice.message.content;
+    else if (typeof choice?.text === "string") text += choice.text;
+  }
+  for (const block of parsed.content ?? []) {
+    if (typeof block?.text === "string") text += block.text;
+  }
+  if (typeof parsed.output_text === "string") text += parsed.output_text;
+  for (const item of parsed.output ?? []) {
+    for (const part of item?.content ?? []) {
+      if (typeof part?.text === "string") text += part.text;
+    }
+  }
+  return text;
+}
 
 /**
- * Candidate ban text of one SSE output event across the three served formats.
- * Only the visible-text carrier matters: the ban notice leads the stream as
- * ordinary content, never as reasoning or tool-call arguments.
+ * Candidate account-refusal text of one SSE output event across the three
+ * served formats. Only the visible-text carrier matters: the notice leads the
+ * stream as ordinary content, never as reasoning or tool-call arguments.
  */
 function outputText(event) {
   const data = event?.data;
@@ -55,29 +86,19 @@ function outputText(event) {
 }
 
 /**
- * Whether one SSE output event carries the visible answer — user-facing
- * content, a tool call, or a finish — as opposed to reasoning alone. The
- * verdict holds the stream until this point: reasoning proves the upstream is
- * working, but the ban notice rides the visible channel, so the gate cannot
- * open on reasoning alone without letting the notice through unchecked.
+ * Whether one SSE event commits the visible stream without waiting for more
+ * text — a tool call or a terminal finish frame.
  */
-function hasVisibleAnswer(event) {
+function hasNonTextVisibleAnswer(event) {
   const data = event?.data;
   if (!data) return false;
   for (const choice of data.choices ?? []) {
-    if (typeof choice.delta?.content === "string" && choice.delta.content !== "") return true;
     if (choice.delta?.tool_calls?.length) return true;
     if (choice.finish_reason) return true;
   }
   const type = data.type ?? event?.name ?? "";
-  if (type === "response.output_text.delta" && typeof data.delta === "string" && data.delta !== "") return true;
   if (type === "response.completed" || type === "response.output_item.done") return true;
-  if (type === "content_block_delta" && typeof data.delta?.text === "string" && data.delta.text !== "") return true;
-  if (type === "content_block_start") {
-    const block = data.content_block;
-    if (typeof block?.text === "string" && block.text !== "") return true;
-    if (block?.type === "tool_use") return true;
-  }
+  if (type === "content_block_start" && data.content_block?.type === "tool_use") return true;
   if (type === "message_delta" || type === "message_stop") return true;
   return false;
 }
@@ -354,6 +375,19 @@ export class GatewayDispatcher {
               });
             }
           }
+          const refusalText = nonStreamOutputText(parsed);
+          const refusalMessage = accountRefusalMessage(refusalText.slice(0, WARNING_PREFIX_CAP));
+          if (refusalMessage) {
+            response.body?.cancel().catch(() => {});
+            return this.#abandon(attempt, controller, pending, {
+              ok: false,
+              status: 403,
+              source: VERDICT_SOURCE.UPSTREAM,
+              message: refusalMessage,
+              category: "credential",
+              detail: extractErrorText(refusalText, 1000),
+            });
+          }
         }
       }
       const verdict = attempt.result ?? { ok: true, status: 200, source: VERDICT_SOURCE.GATEWAY };
@@ -371,6 +405,21 @@ export class GatewayDispatcher {
     let gate = waiting.deadline ? { verdict: waiting.verdict, deadline: waiting.deadline } : null;
     let answered = false;
     let sawOutput = false;
+    let leadingText = "";
+
+    const abandonAccountRefusal = (text) => {
+      const message = accountRefusalMessage(text);
+      if (!message) return undefined;
+      reader.cancel().catch(() => {});
+      return this.#abandon(attempt, controller, pending, {
+        ok: false,
+        status: 403,
+        source: VERDICT_SOURCE.STREAM,
+        message,
+        category: "credential",
+        detail: extractErrorText(text, 1000),
+      });
+    };
 
     const inspectBlocks = (blocks) => {
       for (const block of blocks) {
@@ -416,27 +465,29 @@ export class GatewayDispatcher {
             waiting.onOutput?.();
           }
           // Reasoning counts as output evidence above, but the gate cannot open
-          // on reasoning alone: the ban notice rides the visible channel behind
-          // it. Hold until the first visible answer, inspect it for the ban,
-          // and only then release the held prefix. An account answering with
-          // its notice is abandoned before the client sees a byte. The check
-          // runs once: the gate opens at the same event, so a stream that
-          // merely quotes the phrase later is never killed.
-          if (!answered && hasVisibleAnswer(event)) {
+          // on reasoning alone or on a leading newline delta: account notices
+          // ride the visible channel behind them (often as "\n" followed by
+          // "⚠ ..."). Hold until the first non-whitespace visible answer (and
+          // the first warning line when it begins with "⚠"), inspect it, and
+          // only then release the held prefix. Once the gate opens, later
+          // deltas quoting the notice are never killed.
+          if (!answered) {
             const text = outputText(event);
-            if (text && ACCOUNT_BAN_WORDING.test(text)) {
-              reader.cancel().catch(() => {});
-              return this.#abandon(attempt, controller, pending, {
-                ok: false,
-                status: 403,
-                source: VERDICT_SOURCE.STREAM,
-                message: "upstream account disabled",
-                category: "credential",
-                detail: extractErrorText(text, 1000),
-              });
+            if (text) leadingText += text;
+            const nonText = hasNonTextVisibleAnswer(event);
+            const trimmed = leadingText.trimStart();
+            if (trimmed || nonText) {
+              const refusal = abandonAccountRefusal(leadingText);
+              if (refusal) return refusal;
+              const pendingWarning =
+                !nonText && trimmed.startsWith("⚠") && !trimmed.includes("\n") && trimmed.length < WARNING_PREFIX_CAP;
+              if (!pendingWarning) answered = true;
             }
-            answered = true;
           }
+        } else if (!answered && leadingText && hasNonTextVisibleAnswer(event)) {
+          const refusal = abandonAccountRefusal(leadingText);
+          if (refusal) return refusal;
+          answered = true;
         }
       }
       return undefined;
@@ -499,6 +550,10 @@ export class GatewayDispatcher {
         }
         const failure = inspectBlocks(tail);
         if (failure) return failure;
+        if (!answered && leadingText) {
+          const refusal = abandonAccountRefusal(leadingText);
+          if (refusal) return refusal;
+        }
         break;
       }
 
