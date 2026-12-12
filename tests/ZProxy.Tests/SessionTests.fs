@@ -240,10 +240,14 @@ module SessionTests =
     }
 
     [<Fact>]
-    let ``Server rejects absent different and repeated release before looking up credentials`` () = task {
-        let otherRelease = "0.0.0-other"
-        Assert.False(String.Equals(otherRelease, Crypto.Release, StringComparison.Ordinal))
-        for versions in [ []; [ otherRelease ]; [ Crypto.Release; Crypto.Release ] ] do
+    let ``Server rejects absent different invalid and repeated release before looking up credentials`` () = task {
+        let otherRelease = if Crypto.Release = "0.0.0" then "0.0.1" else "0.0.0"
+        let invalidRelease = "0.0.0-other"
+        for versions, reported in
+            [ [], "unknown"
+              [ otherRelease ], otherRelease
+              [ invalidRelease ], "unknown"
+              [ Crypto.Release; Crypto.Release ], "unknown" ] do
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
             let first, second = DuplexStream.Pair()
             use client = new HttpWire.Connection(first)
@@ -261,28 +265,37 @@ module SessionTests =
             let! message = reader.ReadToEndAsync(timeout.Token)
             Assert.Contains("Upgrade the client", message)
             Assert.Contains(Crypto.Release, message)
+            Assert.Contains($"peer {reported}.", message)
+            Assert.DoesNotContain(invalidRelease, message)
             let! _ = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> accepting :> Task)
             ()
     }
 
     [<Fact>]
     let ``Client checks the release on a successful HTTP response before reading hello`` () = task {
-        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
-        let first, second = DuplexStream.Pair()
-        use client = new HttpWire.Connection(first)
-        use server = new HttpWire.Connection(second)
-        let connecting = Handshake.connect client (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
-        let! head = server.ReadHeadAsync(timeout.Token)
-        Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
-        let hello = Array.zeroCreate<byte> 95
-        do! server.Body.ReadExactlyAsync(hello.AsMemory(), timeout.Token)
-        let otherRelease = "0.0.0-other"
-        Assert.False(String.Equals(otherRelease, Crypto.Release, StringComparison.Ordinal))
-        do! server.WriteHeadAsync(
-            { StartLine = "HTTP/1.1 200 OK"
-              Headers = [ "Transfer-Encoding", "chunked"; Handshake.VersionHeader, otherRelease ] }, timeout.Token)
-        let! error = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> connecting :> Task)
-        Assert.Contains(otherRelease, error.Message)
+        let otherRelease = if Crypto.Release = "0.0.0" then "0.0.1" else "0.0.0"
+        let invalidRelease = "0.0.0-other"
+        for versions, reported in
+            [ [], "unknown"
+              [ otherRelease ], otherRelease
+              [ invalidRelease ], "unknown"
+              [ Crypto.Release; Crypto.Release ], "unknown" ] do
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
+            let first, second = DuplexStream.Pair()
+            use client = new HttpWire.Connection(first)
+            use server = new HttpWire.Connection(second)
+            let connecting = Handshake.connect client (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
+            let! head = server.ReadHeadAsync(timeout.Token)
+            Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
+            let hello = Array.zeroCreate<byte> 95
+            do! server.Body.ReadExactlyAsync(hello.AsMemory(), timeout.Token)
+            do! server.WriteHeadAsync(
+                { StartLine = "HTTP/1.1 200 OK"
+                  Headers = [ "Transfer-Encoding", "chunked"
+                              for version in versions do Handshake.VersionHeader, version ] }, timeout.Token)
+            let! error = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> connecting :> Task)
+            Assert.Contains($"peer {reported}.", error.Message)
+            Assert.DoesNotContain(invalidRelease, error.Message)
     }
 
     [<Fact>]
