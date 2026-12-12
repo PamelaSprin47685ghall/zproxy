@@ -27,7 +27,7 @@ const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
 const HEADER_NAMES = ["content-type", "cache-control", "retry-after", "x-zproxy-decode"];
 const CONFIG_KEYS = new Set(["version", "authDatabase", "modelsFile", "modelCache", "aliases", "providerOrder",
   "disabledProviders", "discovery", "refreshMs", "headerTimeoutMs", "idleTimeoutMs", "maxRequestBytes",
-  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders"]);
+  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders", "textDialectProviders"]);
 const utf8 = new TextEncoder();
 
 function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
@@ -94,7 +94,7 @@ export function validateConfig(value, base = process.cwd()) {
   config.aliases ??= {};
   if (!config.aliases || typeof config.aliases !== "object" || Array.isArray(config.aliases) || Object.keys(config.aliases).length > 4096) throw new Error("Invalid model aliases.");
   for (const [alias, model] of Object.entries(config.aliases)) { plain(alias, 128, "model alias"); plain(model, 512, "model target"); }
-  for (const key of ["providerOrder", "disabledProviders", "passthroughProviders"]) {
+  for (const key of ["providerOrder", "disabledProviders", "passthroughProviders", "textDialectProviders"]) {
     config[key] ??= [];
     if (!Array.isArray(config[key]) || config[key].length > 512) throw new Error(`Invalid ${key}.`);
     for (const provider of config[key]) plain(provider, 128, key);

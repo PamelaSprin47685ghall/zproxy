@@ -11,32 +11,67 @@ import { admit, rejectedResponse, timeoutRead } from "./remote-handoff.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { createUsageTap } from "./router/router.mjs";
 import { traceContext, traceHeaders, traceStream } from "./trace.mjs";
+import { rebuildResponse, transformSseStream } from "./shim/sse.mjs";
+import { checkTextDialectFrame, prepareTextDialectRequest } from "./text-dialect.mjs";
 
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
+
+function dialectFailure(status, message) {
+  return Response.json({ error: { type: status < 500 ? "invalid_request_error" : "upstream_error", message } }, { status });
+}
+
+function guardDialectStream(response) {
+  return rebuildResponse(response, transformSseStream(response.body, {
+    onFrame(frame, emit) {
+      checkTextDialectFrame(frame);
+      emit(frame.raw + "\n\n");
+    },
+  }));
+}
 
 export function createPassthrough({ config, storage, registry, resolveModel, fetch: baseFetch = fetch,
   observeTurn = () => ({}), usesCustomTransport = () => false }) {
   const providers = new Set(config.passthroughProviders ?? []);
+  const dialects = new Set(config.textDialectProviders ?? []);
   return async (request, scope) => {
-    if (!providers.size || scope.completionPath === "/v1/completions") return undefined;
+    if ((!providers.size && !dialects.size) || (!dialects.size && scope.completionPath === "/v1/completions")) return undefined;
     const body = await request.clone().json();
     const model = resolveModel(body.model);
-    if (!model || !providers.has(model.provider) || model.api !== "openai-completions" || getProviderDefinition(model.provider)
-      || usesCustomTransport(model) || storage.credentials.hasOAuth(model.provider) || !scope.allows(model)) return undefined;
+    if (!model) return undefined;
+    const dialect = dialects.has(model.provider);
+    if (!dialect && !providers.has(model.provider)) return undefined;
+    if (scope.completionPath === "/v1/completions") return dialect
+      ? dialectFailure(400, "Text dialect providers require chat completions.") : undefined;
+    if (!scope.allows(model)) return dialect ? dialectFailure(403, "The model is not allowed.") : undefined;
+    if (model.api !== "openai-completions" || getProviderDefinition(model.provider)
+      || usesCustomTransport(model) || storage.credentials.hasOAuth(model.provider)
+      || (dialect && storage.credentials.list(model.provider).length !== 0)) return dialect
+      ? dialectFailure(502, "Text dialect providers require a custom endpoint with a server-owned key, not an account pool or custom transport.") : undefined;
+    let outgoing;
+    if (dialect) {
+      try { outgoing = prepareTextDialectRequest(body, model, scope.name); }
+      catch (error) { return dialectFailure(400, error.message); }
+    }
     const url = new URL(model.baseUrl);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return undefined;
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+      || (dialect && url.protocol === "http:" && !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))) return dialect
+      ? dialectFailure(502, "Text dialect endpoints require HTTPS or direct loopback.") : undefined;
     url.pathname = `${url.pathname.replace(/\/$/, "")}/chat/completions`;
     const key = createHash("sha256").update(JSON.stringify([model.id, body.prompt_cache_key ?? body.messages?.[0]])).digest("hex");
     const session = scope.credentialSessionId(model.provider, key);
     const initial = await registry.getApiKeyWithCredentialForProvider(model.provider, session, {
       modelId: model.id, baseUrl: model.baseUrl, signal: request.signal,
     });
-    if (!initial || initial.oauthAccess) return undefined;
-    const resolveKey = registry.resolver(model, session);
-    const resolver = seedApiKeyResolver(initial, async context => {
-      const resolved = await resolveKey(context);
-      return typeof resolved === "object" && resolved?.oauthAccess ? undefined : resolved;
-    });
+    if (!initial || initial.oauthAccess || (dialect && initial.credentialId != null)) return dialect
+      ? dialectFailure(401, "A configured endpoint credential is required.") : undefined;
+    let resolver;
+    if (!dialect) {
+      const resolveKey = registry.resolver(model, session);
+      resolver = seedApiKeyResolver(initial, async context => {
+        const resolved = await resolveKey(context);
+        return typeof resolved === "object" && resolved?.oauthAccess ? undefined : resolved;
+      });
+    }
     const controller = new AbortController();
     const onAbort = () => controller.abort(request.signal.reason);
     if (request.signal.aborted) onAbort();
@@ -51,16 +86,18 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
       release();
     };
     const observer = observeTurn(model);
-    const outgoing = { ...body, model: model.id };
-    for (const name of ["omp", "headers", "apiKey", "baseUrl", "transport", "billing"]) delete outgoing[name];
-    if (scope.toolIds) mapRequestToolIds(outgoing, id => scope.toolIds.get(id) ?? id);
+    if (!dialect) {
+      outgoing = { ...body, model: model.id };
+      for (const name of ["omp", "headers", "apiKey", "baseUrl", "transport", "billing"]) delete outgoing[name];
+      if (scope.toolIds) mapRequestToolIds(outgoing, id => scope.toolIds.get(id) ?? id);
+    }
     const trace = traceContext.getStore();
     trace?.write("resolved_route", { model: body.model, provider: model.provider, api: model.api, upstreamModel: model.id, rawHandoffEligible: false });
     const json = JSON.stringify(outgoing);
     let failure;
     try {
-      const fetch = transportFetch(model, baseFetch);
-      const response = await withAuth(resolver, async apiKey => {
+      const fetch = dialect ? baseFetch : transportFetch(model, baseFetch);
+      const send = async apiKey => {
         const configuredHeaders = await registry.resolveModelHeaders(model, controller.signal);
         const headers = new Headers(configuredHeaders);
         for (const name of ["host", "connection", "content-length", "content-encoding", "transfer-encoding"]) headers.delete(name);
@@ -72,13 +109,15 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
         try {
           observer.onContact?.(url);
           trace?.write("upstream_request", { url: url.href, method: "POST", headers: traceHeaders(headers), body: json });
-          let response = await fetch(url, { method: "POST", headers, body: json, signal: controller.signal, timeout: false });
+          let response = await fetch(url, { method: "POST", headers, body: json, signal: controller.signal, timeout: false,
+            ...(dialect ? { redirect: "error" } : {}) });
           if (trace) {
             trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers) });
             if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
           }
           let quotaResponse = false;
           if (response.ok && /text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+            if (dialect && response.body) response = guardDialectStream(response);
             const checked = await admit(response, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
             if (checked.error) {
               response = checked.error;
@@ -106,14 +145,23 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
               }
             }
           }
-          if (response.ok) return response;
+          if (response.ok) {
+            if (dialect && !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+              await response.body?.cancel();
+              throw new Error("The text dialect provider did not return an event stream.");
+            }
+            return response;
+          }
           const rejected = await rejectedResponse(response, controller.signal, config.headerTimeoutMs);
           const type = quotaResponse || observer.classifyError?.(rejected.text) === "quota" ? "insufficient_quota" : "upstream_error";
           const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
           failure = { status: response.status, type, retryAfter: response.headers.get("retry-after"), ...(detail ? { detail } : {}) };
           throw Object.assign(new Error(rejected.text), { status: response.status, headers: response.headers });
         } finally { clearTimeout(deadline); }
-      }, { signal: controller.signal, isAuthError: error => [401, 402, 403, 429].includes(error?.status) });
+      };
+      // A dialect endpoint has one configured identity. Never retry a refusal.
+      const response = dialect ? await send(initial.apiKey) : await withAuth(resolver, send,
+        { signal: controller.signal, isAuthError: error => [401, 402, 403, 429].includes(error?.status) });
       const observed = createUsageTap(response, { onUsage(value) {
         const usage = { input: value.uncachedInput ?? 0, output: value.output ?? 0, cacheRead: value.cachedInput ?? 0,
           cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };

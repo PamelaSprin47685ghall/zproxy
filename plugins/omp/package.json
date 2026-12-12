@@ -98,6 +98,7 @@
     "remote-google.mjs",
     "remote-handoff.mjs",
     "remote-passthrough.mjs",
+    "text-dialect.mjs",
     "remote-routing.mjs",
     "remote.mjs",
     "trace.mjs",

@@ -224,6 +224,27 @@ zproxy 保留其核心职责：本地到服务器的压缩隧道与 HTTP/1.1 式
 
 此路径保留上游响应中的 `model`，不会将它改成公开别名或虚拟路由名。`/v1/completions`、OAuth 及特殊 transport 仍走原 gateway 适配路径。这是服务器管理员对已确认兼容提供方的显式选择，不会根据模型名称自动猜测兼容性。
 
+### OMP 客户端文本工具协议
+
+若已经拥有一个获授权的 OpenAI 兼容文本流服务，可以把它设为只接收 OMP 客户端编码后的工具历史的提供方。以 gemini-web2api-go 公布的无 `tools` chat SSE 接口为参考，此处只使用普通文本接口，不移植浏览器私有协议、登录凭据或账号轮换。服务必须独立部署并授权；zproxy 不启动、登录或管理该服务。
+
+远端仍在 `models.yml` 中声明自定义 `openai-completions` provider、固定 URL、服务自己的 API key 及实际模型。例如 provider 名为 `text-backend`，则在 `remote.json` 中加入：
+
+```json
+"textDialectProviders": ["text-backend"]
+```
+
+这项配置独立于 `passthroughProviders`。仅支持直接选择自定义 provider，不支持 OAuth/数据库账户池、特殊 transport 或 `lazy/*` 路由。上游必须使用 HTTPS 或 loopback HTTP；禁止重定向和在上游拒绝后自动重试。文本请求在远端检查，原生工具请求和结果一律报错，空工具列表及 `tool_choice: none` 等中性字段不转发。工具历史的 XML/文本原样通过，不新增工具解析器。响应按有界 SSE 事件检查；若上游返回结构化工具调用则中止，客户端始终拥有工具执行权。会话标识按已认证用户和模型隔离。首次实现仅支持流式 chat 和文本内容（不含图片、非流式或旧 completions）。
+
+调用端 OMP 使用自己的 [XML dialect](https://github.com/can1357/oh-my-pi/blob/main/docs/toolconv/xml.md)。在本地 OMP 的会话配置或项目 overlay 中明确选择：
+
+```yaml
+tools:
+  format: xml
+```
+
+`PI_DIALECT=xml` 是配置未选择 owned dialect 时的后备设置，而不是总能覆盖已有格式。不要依赖 `supportsTools: false` 自动选到 XML；该标志还可能按模型家族选用其他 dialect。远端 zproxy 不需要设置 `PI_DIALECT`。OMP 自己渲染工具目录、历史调用和结果，自行解析文字中的调用，再按本地工具审批和执行规则处理。对服务端账号和实际模型的可用性不作保证。
+
 ### 下行范围和限制
 
 当前本地解析覆盖 OpenAI chat、Responses（含适配到该线格式的 Codex/Azure）、Anthropic、Google（含 Vertex）与 Gemini CLI 的受支持 SSE 路径。远端先检查有界的首段事件以保留前置错误和重试机会，再交接原字节；随后只保留有界的用量、健康、时序及必要的流续接处理。它不会在成功交接后重新组装整段 OMP 消息再序列化。

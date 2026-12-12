@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkedResponse, createRemoteGateway } from "./remote.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
+import { createInbandScanner } from "@oh-my-pi/pi-ai/dialect";
 
 let folder;
 let server;
@@ -12,6 +13,12 @@ let seen;
 let refreshKey;
 let refreshHeader;
 const refreshed = [];
+const dialectRequests = [];
+const dialectDeltas = ["<inv", 'oke name="read"><parameter name="path">', "中文.txt", "</parameter></invoke>"];
+const dialectEvent = dialectDeltas.map(content => "data: " + JSON.stringify({
+  id: "chatcmpl-dialect", object: "chat.completion.chunk", model: "dialect",
+  choices: [{ index: 0, delta: { content }, finish_reason: null }],
+}) + "\n\n").join("") + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
 const headers = { "content-type": "application/json", "x-zproxy-user-id": "a".repeat(32),
   "x-zproxy-user-nickname": Buffer.from("Fast path user").toString("base64url") };
 const event = 'data: {"id":"chatcmpl-fast","object":"chat.completion.chunk","model":"demo","choices":[{"index":0,"delta":{"content":"fast"},"finish_reason":null}]}\n\n'
@@ -30,6 +37,26 @@ beforeAll(async () => {
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     seen = { body: await request.json(), auth: request.headers.get("authorization"),
       serverToken: request.headers.get("x-server-token"), url: request.url };
+    if (["dialect", "dialect-denial", "dialect-native"].includes(seen.body.model)) {
+      dialectRequests.push(seen);
+      if (seen.body.model === "dialect-denial") {
+        return Response.json({ error: { message: "Fixture refusal." } }, {
+          status: Number(seen.body.messages.at(-1).content), headers: { "retry-after": "5" },
+        });
+      }
+      if (seen.body.model === "dialect-native") {
+        return new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      const bytes = new TextEncoder().encode(dialectEvent);
+      return new Response(new ReadableStream({
+        start(target) {
+          for (let offset = 0; offset < bytes.length; offset += 7) target.enqueue(bytes.subarray(offset, offset + 7));
+          target.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }
     if (seen.body.model === "refresh") {
       refreshed.push(seen);
       if (refreshed.length === 1) {
@@ -48,12 +75,15 @@ beforeAll(async () => {
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   await writeFile(modelsFile, JSON.stringify({ providers: {
     fixture: { ...provider, apiKey: "server-fast-key" },
+    "fixture-dialect": { ...provider, apiKey: "server-dialect-key", models: ["dialect", "dialect-denial", "dialect-native"]
+      .map(id => ({ ...model, id, supportsTools: false })) },
     "fixture-keyless": { ...provider, auth: "none" },
     "fixture-refresh": { ...provider, apiKey: `!cat ${quote(refreshKey)}`,
       headers: { "x-server-token": `!cat ${quote(refreshHeader)}` }, models: [{ ...model, id: "refresh" }] },
   } }));
   gateway = await createRemoteGateway({ version: 1, authDatabase: join(folder, "auth.db"), modelsFile, discovery: "offline",
-    aliases: { friendly: "fixture/demo" }, passthroughProviders: ["fixture", "fixture-keyless", "fixture-refresh"] }, { fetch });
+    aliases: { friendly: "fixture/demo" }, passthroughProviders: ["fixture", "fixture-keyless", "fixture-refresh"],
+    textDialectProviders: ["fixture-dialect"] }, { fetch });
 }, 30000);
 afterAll(async () => { await gateway?.close(); server?.stop(true); if (folder) await rm(folder, { recursive: true, force: true }); });
 
@@ -231,4 +261,65 @@ test("passthrough failures and 200 JSON quota errors return redacted real bodies
   expect(body2.error.message).toContain("Purchase more credits.");
   expect(body2.error.detail).toContain("Purchase more credits.");
   expect(JSON.stringify(body2)).not.toContain("alice@fixture.invalid");
+});
+
+
+test("text dialect history and split XML deltas reach the actual OMP scanner", async () => {
+  const messages = [
+    { role: "system", content: "<tools>fixture catalog</tools>" },
+    { role: "assistant", content: '<invoke name="read"><parameter name="path">old.txt</parameter></invoke>' },
+    { role: "user", content: "<tool_response>中文 & < >\n</tool_response>" },
+  ];
+  const response = await invoke({ model: "fixture-dialect/dialect", stream: true, messages, tools: [],
+    tool_choice: "none", prompt_cache_key: "same-session", user: "caller-selected-user" });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("x-zproxy-passthrough")).toBe("1");
+  const wire = await response.text();
+  expect(wire).toBe(dialectEvent);
+  expect(seen.auth).toBe("Bearer server-dialect-key");
+  expect(seen.body.messages).toEqual(messages);
+  expect(seen.body).not.toHaveProperty("tools");
+  expect(seen.body).not.toHaveProperty("tool_choice");
+  expect(seen.body.user).not.toBe("caller-selected-user");
+  const scanner = createInbandScanner("xml", { stringArgs: () => true });
+  const events = [];
+  for (const block of wire.split("\n\n")) {
+    if (!block.startsWith("data: {")) continue;
+    const content = JSON.parse(block.slice(6)).choices?.[0]?.delta?.content;
+    if (content) events.push(...scanner.feed(content));
+  }
+  events.push(...scanner.flush());
+  const calls = events.filter(event => event.type === "toolEnd");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ name: "read", arguments: { path: "中文.txt" } });
+});
+
+test("text dialect requests cannot activate native tools or fall back to another adapter", async () => {
+  const count = dialectRequests.length;
+  for (const patch of [
+    { tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }] },
+    { messages: [{ role: "tool", content: "result", tool_call_id: "call_fixture" }] },
+    { stream: false },
+  ]) {
+    const response = await invoke({ model: "fixture-dialect/dialect", stream: true,
+      messages: [{ role: "user", content: "fixture" }], ...patch });
+    expect(response.status).toBe(400);
+    await response.arrayBuffer();
+  }
+  expect(dialectRequests).toHaveLength(count);
+});
+
+test("text dialect refusals are returned once and structured upstream calls fail closed", async () => {
+  for (const status of [401, 402, 403, 429]) {
+    const count = dialectRequests.length;
+    const response = await invoke({ model: "fixture-dialect/dialect-denial", stream: true,
+      messages: [{ role: "user", content: String(status) }] });
+    expect(response.status).toBe(status);
+    await response.arrayBuffer();
+    expect(dialectRequests).toHaveLength(count + 1);
+  }
+  const response = await invoke({ model: "fixture-dialect/dialect-native", stream: true,
+    messages: [{ role: "user", content: "fixture" }] });
+  expect(response.status).toBe(502);
+  expect(await response.text()).not.toContain("call_fixture");
 });

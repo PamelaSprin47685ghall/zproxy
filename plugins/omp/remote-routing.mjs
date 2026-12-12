@@ -281,6 +281,10 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
   }
   const base = dirname(config.shimsConfig);
   const loaded = loadPlanData(settings.routesFile ? resolve(base, settings.routesFile) : undefined);
+  const textDialectProviders = new Set(config.textDialectProviders ?? []);
+  if ([...planProvidersOfRoutes(loaded)].some(provider => textDialectProviders.has(provider))) {
+    throw new Error("Text dialect providers must be selected directly, not through a lazy route.");
+  }
   const directModels = new Set();
   let planData;
   let policy;
@@ -458,7 +462,7 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
             // account-status reply before it can carry a provider status, URL,
             // or billing text.
             response = await dispatcher.forward(request);
-            if (response.status === 402 && format !== undefined) {
+            if (response.status === 402 && format !== undefined && !textDialectProviders.has(resolved?.provider)) {
               // A provider may answer 402 when concurrent budget reservations
               // collide, while the account still has credit. Clear the block
               // written for that one answer and ask once more.
