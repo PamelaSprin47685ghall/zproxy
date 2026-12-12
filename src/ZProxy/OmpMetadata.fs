@@ -53,10 +53,12 @@ module OmpMetadata =
         let compat = value.GetProperty("compat")
         let flags = [ "mistralReasoningContentParts"; "stripDeepseekSpecialTokens"; "reasoningDeltasMayBeCumulative";
                       "emptyLengthFinishIsContextError"; "escapeBuiltinToolNames"; "flashStreamLeakWorkaround" ]
-        fields [] (flags @ [ "streamMarkupHealingPattern"; "toolNamePrefix" ]) compat
+        fields [] (flags @ [ "streamMarkupHealingPattern"; "toolNamePrefix"; "inbandToolDialect" ]) compat
         for property in compat.EnumerateObject() do
             if List.contains property.Name flags then boolean property.Value |> ignore
             elif property.Name = "toolNamePrefix" then text 64 property.Value |> ignore
+            elif property.Name = "inbandToolDialect" then
+                if property.Value.ValueKind <> JsonValueKind.Null && text 16 property.Value <> "xml" then fail ()
             elif property.Value.ValueKind <> JsonValueKind.Null then
                 if not (List.contains (text 16 property.Value) [ "thinking"; "kimi"; "dsml"; "qwen" ]) then fail ()
 

@@ -23,6 +23,8 @@ module OmpMetadataTests =
         let result = OmpMetadata.read (metadata recipe)
         Assert.Equal("omp-response", result.Decoder)
         Assert.Equal(recipe, result.Recipe)
+        let xmlRecipe = recipe.Replace("\"compat\":{}", "\"compat\":{\"inbandToolDialect\":\"xml\"}")
+        Assert.Equal(xmlRecipe, (OmpMetadata.read (metadata xmlRecipe)).Recipe)
         for field in [ "apiKey"; "baseUrl"; "headers"; "authorization"; "credentials"; "account"; "routing" ] do
             let unsafeRecipe = recipe.Substring(0, recipe.Length - 1) + ",\"" + field + "\":\"secret\"}"
             Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata unsafeRecipe) |> ignore) |> ignore
@@ -41,6 +43,7 @@ module OmpMetadataTests =
     [<InlineData("\"compat\":{}", "\"compat\":{\"apiKey\":\"secret\"}")>]
     [<InlineData("\"compat\":{}", "\"compat\":{\"toolNamePrefix\":\"prefix\\nheader\"}")>]
     [<InlineData("\"compat\":{}", "\"compat\":{\"streamMarkupHealingPattern\":\"code\"}")>]
+    [<InlineData("\"compat\":{}", "\"compat\":{\"inbandToolDialect\":\"shell\"}")>]
     [<InlineData("\"compat\":{}", "\"compat\":{\"flashStreamLeakWorkaround\":true,\"flashStreamLeakWorkaround\":false}")>]
     let ``Invalid parser recipes fail at the remote boundary`` (before: string) after =
         Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata (recipe.Replace(before, after))) |> ignore) |> ignore

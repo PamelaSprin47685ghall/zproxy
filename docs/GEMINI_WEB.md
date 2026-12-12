@@ -1,6 +1,8 @@
 # Gemini Web 接入指南
 
-zproxy 通过**薄静态 Go worker** 把 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 作为协议库使用，直接提供 `gemini-web/<model>` 补全接口。账号存储、多账号选号、轮换、动态模型发现与使用统计都走 OMP 原生 `agent.db`（`AuthStorage` / `ModelRegistry`），**与 OpenAI、Anthropic、Google、Perplexity 等其他厂商一致**；工具调用仍由调用端 OMP 的 XML dialect 独占，不启用上游库的工具调用桥。
+zproxy 通过**薄静态 Go worker** 把 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 作为协议库使用，直接提供 `gemini-web/<model>` 补全接口。账号存储、多账号选号、轮换、动态模型发现与使用统计都走 OMP 原生 `agent.db`（`AuthStorage` / `ModelRegistry`），**与 OpenAI、Anthropic、Google、Perplexity 等其他厂商一致**。
+
+工具调用由 **zproxy 内置的 OMP XML dialect** 透明完成（远端 OMP 将标准 OpenAI `tools`/`tool_calls`/`role: "tool"` 编为 XML 发给 `zproxy-gemini-web`，本地 OMP 解码器把 XML `<invoke>` 还原为标准 OpenAI `tool_calls` 与 `finish_reason: "tool_calls"`）；**用户侧 OMP 走正常原生工具调用，无需配置 `PI_DIALECT` 或 `tools.format: xml`**，同时完全不启用上游 Go 库的工具调用桥。
 
 ## 为什么采用精简库包装而非完整上游二进制
 
@@ -15,7 +17,7 @@ python3 scripts/prepare-omp.py
 python3 scripts/prepare-gemini-web.py
 ```
 
-脚本自动下载最新稳定版 Go（支持 `--go PATH` 复用本机 Go）与最新 `Mag1cFall/Gemini-Web2API` 快照（支持 `--source PATH` 复用本地检出），检查裁剪依赖门禁、运行 Go 单元测试、编译静态二进制 `plugins/omp/bin/zproxy-gemini-web`、校验 `go.sum` 并采集实际链接模块的许可证到 `plugins/omp/bin/zproxy-gemini-web-licenses/`。
+脚本自动下载最新稳定版 Go（支持 `--go PATH` 复用本机 Go）与最新 `Mag1cFall/Gemini-Web2API` 快照（支持 `--source PATH` 复用本地检出），检查裁剪依赖门禁、运行 Go 单元测试、编译静态二进制 `plugins/omp/bin/zproxy-gemini-web`（支持 `--target linux-arm64 --output-dir ...` 交叉编译 arm64）、校验 `go.sum` 并采集实际链接模块的许可证到 `plugins/omp/bin/zproxy-gemini-web-licenses/`。
 
 ## 2. 浏览器登录（与其他模型厂商一样存入 `agent.db`）
 
@@ -90,44 +92,39 @@ python3 scripts/prepare-gemini-web.py
 - 不需要在 `models.yml` 中猜测或手写模型名：远端按每个已登录账号从 Gemini Web 实时发现真实可用的对话模型（如 `gemini-web/gemini-4-hydrogen`、`gemini-web/gemini-4-neon`、`gemini-web/gemini-4-carbon`、`gemini-web/gemini-auto`）并按账号订阅层级维护 `accountAccess`。
 - 需要禁用时设为 `"geminiWeb": false`。
 - 多账号：重复运行 `gemini-web-login.mjs` 登录多个 Google 账号即可；`AuthStorage` 按邮箱去重，401 自动调用上游 `CookieRotator` 刷新并回写 `agent.db`，429 按 OMP 标准轮转到同模型的其他健康账号。
-- 不要把 `gemini-web` 放进非 XML 的 `lazy/*` 混合路由计划（启动校验会直接拒绝）。
 
 ### 调用端 OMP 配置
 
-调用端 `models.yml` 指向 zproxy client 的本地监听口，使用实际发现到的模型 ID（带 `gemini-web/` 前缀）：
+调用端 `models.yml` 指向 zproxy client 的本地监听口，像普通 OpenAI 模型一样配置即可，**无需设置 `PI_DIALECT` 或 `tools.format: xml`**：
 
 ```yaml
 providers:
-  zproxy-gemini-web:
+  kw92:
     api: openai-completions
     baseUrl: http://127.0.0.1:18080/v1
-    apiKey: local-placeholder
+    auth: none
     models:
-      - id: gemini-web/gemini-4-neon
-        name: Gemini 4 Neon via zproxy
+      - id: gemini-web/gemini-4-carbon
+        name: Gemini 4 Carbon (Web) via ZProxy
         input: [text, image]
         reasoning: true
+        thinking:
+          mode: effort
+          efforts: [low, medium, high]
         contextWindow: 1048576
         maxTokens: 65536
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 ```
 
-在调用端项目配置或会话 overlay 中启用 OMP-owned XML dialect：
-
-```yaml
-tools:
-  format: xml
-```
-
-工具目录、历史调用、参数校验与审批执行完全归调用端 OMP 所有。
+用户侧 OMP 正常发送原生 OpenAI `tools` / `tool_calls` / `role: "tool"`；zproxy 内置 OMP 自动在远端将工具定义与多轮历史编成 XML，并在本地解码器（`x-zproxy-decode: 1`，`inbandToolDialect: "xml"`）中还原为原生 OpenAI `tool_calls` 返回。
 
 ## 4. 边界与安全不变量
 
-- 仅支持单 choice 的 `/v1/chat/completions`（流式透传 `x-zproxy-passthrough: 1`，非流式经现有本地 decoder `x-zproxy-decode: 1` 转换，不启用本地原生工具标记修复）。不支持 `/v1/completions`。
-- 拒绝原生 `tools`、`functions`、`tool_choice`（`"none"` 除外）、`role: "tool"`、`tool_calls` 与外部图片 URL；支持模型声明 `image` 输入时的有界内联 `data:image/(png|jpeg|webp|gif);base64,...`（单张 ≤ 4 MiB）。
+- 仅支持单 choice 的 `/v1/chat/completions`（带 `tools` 时流式与非流式统一走本地解码 `x-zproxy-decode: 1` + `inbandToolDialect: "xml"`；无 `tools` 时流式走透传 `x-zproxy-passthrough: 1`，非流式走本地解码）。不支持 `/v1/completions` 与旧版 `functions`。
+- 拒绝外部图片 URL（防 SSRF）；支持有界内联 `data:image/(png|jpeg|webp|gif);base64,...`（单张 ≤ 4 MiB）。
 - 仅暴露普通对话模型；自动过滤上游网页专属工具模型（生图/生视频/音乐/Canvas/Deep Research/Task/预置 Gem）。
 - Cookie 凭据仅存在于远端 `agent.db`（`0600`）和私有的 `zproxy-gemini-web` 内存中，永不进入隧道、decode metadata、日志、trace、响应头、公开报告或客户端进程。
-- 流中途发生上游错误或截断时不会伪造 `finish_reason` 或 `[DONE]`，`createTextDialectGuard` 失败关闭。
+- 流中途发生上游错误或截断时不会伪造 `finish_reason` 或 `[DONE]`，`createTextDialectGuard` 失败关闭；模型伪造 `<tool_response>` 时本地解码器立即截断并中止上游剩余读取。
 
 ## 5. 验证清单
 
@@ -143,6 +140,6 @@ python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugi
 
 自动化测试不接触真实 Google 账号。部署前请用本人账号执行：
 
-1. 运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json`，确认浏览器弹出后正常登录并打印真实邮箱与可用模型列表。
-2. 启动 zproxy `server --omp` 与 `client --omp`，确认流式文本、思考增量（`reasoning_content`）、OMP XML 只读工具调用回环和取消（Ctrl-C）正常。
+1. 运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json`（或 `--via root@your-server`），确认浏览器弹出后正常登录并打印真实邮箱与可用模型列表。
+2. 启动 zproxy `server --omp` 与 `client --omp`，确认流式文本、思考增量（`reasoning_content`）、原生 OpenAI `tools` → `tool_calls` 多轮回环和取消（Ctrl-C）正常。
 3. 遇到 `401` 表示浏览器会话失效，重新运行 `gemini-web-login.mjs` 刷新登录；遇到 `429` 表示账号配额或模型降级保护触发，等待重置或使用其他已授权账号；如 Google 网页协议变更导致 `502`，重跑 `python3 scripts/prepare-gemini-web.py` 更新上游库并重启远端即可。

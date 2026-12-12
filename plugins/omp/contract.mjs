@@ -23,8 +23,9 @@ const BOOLEAN_COMPAT = Object.freeze([
   "escapeBuiltinToolNames", "flashStreamLeakWorkaround",
 ]);
 const RECIPE_KEYS = new Set(["api", "provider", "id", "reasoning", "input", "compat"]);
-const COMPAT_KEYS = new Set([...BOOLEAN_COMPAT, "streamMarkupHealingPattern", "toolNamePrefix"]);
+const COMPAT_KEYS = new Set([...BOOLEAN_COMPAT, "streamMarkupHealingPattern", "toolNamePrefix", "inbandToolDialect"]);
 const MARKUP = new Set(["thinking", "kimi", "dsml", "qwen"]);
+const INBAND_DIALECTS = new Set(["xml"]);
 const utf8 = new TextEncoder();
 
 function record(value, name) {
@@ -79,6 +80,7 @@ export function parseRecipe(text) {
     if (!COMPAT_KEYS.has(key)) throw new Error("Unknown parser compatibility field.");
     if (BOOLEAN_COMPAT.includes(key) && typeof item !== "boolean") throw new Error(`Invalid ${key}.`);
     if (key === "streamMarkupHealingPattern" && item !== null && !MARKUP.has(item)) throw new Error("Invalid markup parser.");
+    if (key === "inbandToolDialect" && item !== null && !INBAND_DIALECTS.has(item)) throw new Error("Invalid inband tool dialect.");
     if (key === "toolNamePrefix") plainName(item, 64, "tool name prefix", true);
   }
   return value;
@@ -101,6 +103,7 @@ export function descriptorFor(model, options = {}, wireApi) {
   if (api === "anthropic-messages" && options.isOAuth === true) compat.escapeBuiltinToolNames = true;
   if (typeof model.compat?.toolNamePrefix === "string") compat.toolNamePrefix = model.compat.toolNamePrefix;
   if (api === "openai-completions") compat.streamMarkupHealingPattern = model.compat?.streamMarkupHealingPattern ?? null;
+  if (typeof model.compat?.inbandToolDialect === "string") compat.inbandToolDialect = model.compat.inbandToolDialect;
   const rawInput = Array.isArray(model.input)
     ? [...new Set(model.input.filter(item => item === "text" || item === "image"))]
     : ["text"];

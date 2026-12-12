@@ -798,6 +798,46 @@ finally:
                         require(choice["finish_reason"] == "stop", "Buffered Gemini Web stop reason changed.")
                         text = choice["message"]["content"]
                     require(text == "".join(gemini_parts), "Gemini Web XML or Unicode changed across the tunnel.")
+            phase = "checking Gemini Web native OpenAI tools via zproxy-owned XML dialect"
+            native_tools = [{"type": "function", "function": {"name": "read", "description": "Read a file",
+                                                               "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+            for stream in (True, False):
+                body = json.dumps({"model": "gemini-web/gemini-4-neon", "stream": stream,
+                                   "messages": [{"role": "user", "content": "read file"}],
+                                   "tools": native_tools}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    require(response.status == 200, f"Gemini Web native-tool completion returned {response.status}.")
+                    safe_headers(response)
+                    raw_reply = response.read(65537)
+                    require(gemini_psid.encode() not in raw_reply and gemini_psidts.encode() not in raw_reply,
+                            "A Gemini Web cookie leaked into the native-tool tunnel response.")
+                    if stream:
+                        require(b"data: [DONE]" in raw_reply, "Gemini Web native-tool SSE did not finish.")
+                        events = [json.loads(line[6:]) for line in raw_reply.splitlines()
+                                  if line.startswith(b"data: {")]
+                        calls = {}
+                        finish = None
+                        for event in events:
+                            for choice in event.get("choices", []):
+                                if choice.get("finish_reason"):
+                                    finish = choice["finish_reason"]
+                                for tc in choice.get("delta", {}).get("tool_calls", []):
+                                    entry = calls.setdefault(tc["index"], {"name": "", "arguments": ""})
+                                    fn = tc.get("function") or {}
+                                    entry["name"] += fn.get("name", "")
+                                    entry["arguments"] += fn.get("arguments", "")
+                        require(finish == "tool_calls", f"Expected streaming finish_reason=tool_calls, got {finish!r}.")
+                        require(len(calls) == 1 and calls[0]["name"] == "read" and json.loads(calls[0]["arguments"]) == {"path": "网页.txt"},
+                                f"Unexpected streaming native tool_calls: {calls!r}.")
+                    else:
+                        value = json.loads(raw_reply)
+                        choice = value["choices"][0]
+                        require(choice["finish_reason"] == "tool_calls", f"Expected buffered finish_reason=tool_calls, got {choice['finish_reason']!r}.")
+                        tcs = choice["message"].get("tool_calls") or []
+                        require(len(tcs) == 1 and tcs[0]["function"]["name"] == "read" and json.loads(tcs[0]["function"]["arguments"]) == {"path": "网页.txt"},
+                                f"Unexpected buffered native tool_calls: {tcs!r}.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)

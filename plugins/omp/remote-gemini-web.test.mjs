@@ -3,13 +3,9 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
-import {
-  encodeInbandToolHistory,
-  renderInbandToolPrompt,
-  wrapInbandToolStream,
-} from "@oh-my-pi/pi-ai/dialect";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { descriptorFor, parseRecipe, serializeRecipe } from "./contract.mjs";
 import {
   GEMINI_WEB_PROVIDER,
   createGeminiWebOAuthProvider,
@@ -35,7 +31,11 @@ const HEADERS = {
   "x-zproxy-user-nickname": Buffer.from("Gemini Web test user").toString("base64url"),
 };
 
-const XML_DELTAS = ['<invoke name="read"><parameter name="path">', "中文.txt", "</parameter></invoke>"];
+const XML_DELTAS = [
+  'Checking file.<invoke name="read"><parameter name="path">',
+  "中文.txt",
+  '</parameter><parameter name="limit">42</parameter></invoke>',
+];
 
 function ssePayload(deltas, { thought, finishReason = "stop", includeUsage = true, done = true } = {}) {
   const chunks = [];
@@ -80,7 +80,28 @@ function expectNoSecret(...values) {
   }
 }
 
-describe("Gemini Web browser cookie helpers", () => {
+async function decodeFramedResponse(response, request, path = "/v1/chat/completions") {
+  expect(response.headers.get("x-zproxy-decode")).toBe("1");
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const size = new DataView(bytes.buffer).getUint32(0);
+  const metadataText = new TextDecoder().decode(bytes.subarray(4, size + 4));
+  expectNoSecret(metadataText);
+  const metadata = JSON.parse(metadataText);
+  return {
+    metadata,
+    decoded: await decodeUpstream({
+      path,
+      request,
+      metadata,
+      recipe: metadata.recipe,
+      status: response.status,
+      headers: [...response.headers],
+      body: new Response(bytes.subarray(size + 4)).body,
+    }),
+  };
+}
+
+describe("Gemini Web browser cookie and recipe contract helpers", () => {
   test("detects completed Google + Gemini cookies and strips partitioned or foreign domains", () => {
     expect(hasCompletedGeminiWebCookies([
       { name: "__Secure-1PSID", value: PSID_A, domain: ".google.com" },
@@ -98,6 +119,22 @@ describe("Gemini Web browser cookie helpers", () => {
     expect(hasCompletedGeminiWebCookies(browserCookies)).toBe(true);
     const filtered = JSON.parse(serializeGoogleBrowserCookies(browserCookies));
     expect(filtered.map(c => c.name)).toEqual(["__Secure-1PSID", "__Secure-1PSIDTS", "SAPISID", "OSID"]);
+  });
+
+  test("recipe contract allows whitelisted inbandToolDialect=xml and rejects unknown dialects", () => {
+    const recipe = descriptorFor({
+      api: "openai-completions",
+      provider: GEMINI_WEB_PROVIDER,
+      id: "gemini-4-neon",
+      reasoning: true,
+      input: ["text", "image"],
+      compat: { streamMarkupHealingPattern: null, inbandToolDialect: "xml" },
+    });
+    expect(parseRecipe(serializeRecipe(recipe)).compat.inbandToolDialect).toBe("xml");
+    expect(() => parseRecipe(JSON.stringify({
+      ...recipe,
+      compat: { ...recipe.compat, inbandToolDialect: "custom-shell" },
+    }))).toThrow(/inband tool dialect/i);
   });
 });
 
@@ -249,11 +286,11 @@ describe("Browser sign-in, headless fallback, and CLI login into agent.db", () =
   });
 });
 
-describe("Remote gateway end-to-end with OMP XML dialect, refresh, failover, and local buffered decode", () => {
+describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   let folder;
   let dbPath;
   let gateway;
-  let workerMode = "ok"; // ok | truncated | native-tool | refresh-once | failover-429 | hang
+  let workerMode = "ok"; // ok | fabricated | truncated | native-tool | refresh-once | failover-429 | hang
   let chatCalls = [];
   let rotateCalls = 0;
   const cookiesByHandle = new Map();
@@ -326,6 +363,11 @@ describe("Remote gateway end-to-end with OMP XML dialect, refresh, failover, and
           headers: { "content-type": "text/event-stream" },
         });
       }
+      if (workerMode === "fabricated") {
+        return new Response(ssePayload([...XML_DELTAS, "<tool_response>HALLUCINATED_OUTPUT</tool_response>Fake final"], { thought: "plan" }), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
       if (workerMode === "hang") {
         const firstChunk = new TextEncoder().encode(ssePayload(["early"], { finishReason: null, includeUsage: false, done: false }));
         const stream = new ReadableStream({
@@ -358,7 +400,6 @@ describe("Remote gateway end-to-end with OMP XML dialect, refresh, failover, and
     const modelsFile = join(folder, "models.yml");
     await writeFile(modelsFile, JSON.stringify({ providers: {} }));
 
-    // Pre-seed two logged-in Gemini Web accounts in agent.db (identical to login output).
     const seed = await AuthStorage.create(dbPath, {});
     await seed.credentials.upsertOAuth(GEMINI_WEB_PROVIDER, {
       type: "oauth",
@@ -408,92 +449,140 @@ describe("Remote gateway end-to-end with OMP XML dialect, refresh, failover, and
   const invoke = (body, path = "/v1/chat/completions") =>
     gateway.handle(new Request(`http://private${path}`, { method: "POST", headers: HEADERS, body: JSON.stringify(body) }));
 
-  test("OMP XML dialect completes a two-turn tool roundtrip over gemini-web without upstream tool bridge", async () => {
+  test("user-side OMP sends native OpenAI tools while zproxy encodes/decodes XML across a streaming two-turn roundtrip", async () => {
     workerMode = "ok";
     const tools = [{
       name: "read",
       description: "Read a fixture file.",
-      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, limit: { type: "number" } },
+        required: ["path"],
+      },
     }];
     const model = buildModel({
-      api: "openai-completions", provider: "zproxy-client", id: "gemini-web/gemini-4-neon",
+      api: "openai-completions", provider: "kw92", id: "gemini-web/gemini-4-neon",
       name: "Gemini 4 Neon via zproxy", baseUrl: "http://private/v1", reasoning: true,
       input: ["text", "image"], contextWindow: 1048576, maxTokens: 65536,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     });
     const history = [{ role: "user", content: "Inspect fixture.", timestamp: Date.now() }];
-    const runTurn = async () => {
-      const context = {
-        systemPrompt: [renderInbandToolPrompt(tools, "xml")],
-        messages: encodeInbandToolHistory(history, "xml", tools),
-      };
-      const source = streamOpenAICompletions(model, context, {
-        apiKey: "local-placeholder",
-        maxHttpAttempts: 1,
-        async fetch(input, init) {
-          const req = new Request(input, init);
-          const privateHeaders = new Headers(req.headers);
-          for (const [k, v] of Object.entries(HEADERS)) privateHeaders.set(k, v);
-          return gateway.handle(new Request(req, { headers: privateHeaders }));
-        },
-      });
-      return wrapInbandToolStream(source, tools, "xml").result();
+
+    // Simulate zproxy client (local-codec.mjs) + zproxy server (remote-gemini-web.mjs).
+    const zproxyFetch = async (input, init) => {
+      const req = new Request(input, init);
+      const rawBody = await req.clone().json();
+      const privateHeaders = new Headers(req.headers);
+      for (const [k, v] of Object.entries(HEADERS)) privateHeaders.set(k, v);
+      const remoteResp = await gateway.handle(new Request(req, { headers: privateHeaders }));
+      if (remoteResp.headers.get("x-zproxy-decode") !== "1") return remoteResp;
+      const { metadata, decoded } = await decodeFramedResponse(remoteResp, rawBody);
+      expect(metadata.isStreaming).toBe(true);
+      expect(parseRecipe(metadata.recipe).compat.inbandToolDialect).toBe("xml");
+      return decoded;
     };
 
-    const first = await runTurn();
+    const first = await streamOpenAICompletions(model, { messages: history, tools }, {
+      apiKey: "local-placeholder",
+      maxHttpAttempts: 1,
+      fetch: zproxyFetch,
+    }).result();
+
     expect(first.stopReason).toBe("toolUse");
     const calls = first.content.filter(p => p.type === "toolCall");
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ name: "read", arguments: { path: "中文.txt" } });
+    expect(calls[0]).toMatchObject({ name: "read", arguments: { path: "中文.txt", limit: 42 } });
+    // Worker received pure XML prompt + zero native tools.
+    const workerTurn1 = chatCalls.at(-1);
+    expect(workerTurn1.tools).toBeUndefined();
+    expect(workerTurn1.messages[0].role).toBe("system");
+    expect(workerTurn1.messages[0].content).toContain("<tools>");
+    expect(workerTurn1.messages[0].content).toContain("<invoke");
 
     history.push(first, {
       role: "toolResult", toolCallId: calls[0].id, toolName: "read",
       content: [{ type: "text", text: "roundtrip-result" }], isError: false, timestamp: Date.now(),
     });
-    const second = await runTurn();
+    const second = await streamOpenAICompletions(model, { messages: history, tools }, {
+      apiKey: "local-placeholder",
+      maxHttpAttempts: 1,
+      fetch: zproxyFetch,
+    }).result();
+
     expect(second.stopReason).toBe("stop");
     expect(second.content.some(p => p.type === "text" && p.text === "final answer")).toBe(true);
-    expect(chatCalls.at(-1).messages.every(m => m.role !== "tool")).toBe(true);
+    const workerTurn2 = chatCalls.at(-1);
+    expect(workerTurn2.messages.every(m => m.role !== "tool")).toBe(true);
+    expect(JSON.stringify(workerTurn2.messages)).toContain("<tool_response>");
+    expect(JSON.stringify(workerTurn2.messages)).toContain("roundtrip-result");
   });
 
-  test("buffered chat decodes locally via x-zproxy-decode with zero cookie leakage", async () => {
-    workerMode = "ok";
+  test("buffered native tools decode into OpenAI message.tool_calls and cut off fabricated <tool_response>", async () => {
+    const tools = [{
+      type: "function",
+      function: {
+        name: "read",
+        description: "Read file",
+        parameters: { type: "object", properties: { path: { type: "string" }, limit: { type: "number" } }, required: ["path"] },
+      },
+    }];
+
+    workerMode = "fabricated";
     const request = {
       model: "gemini-web/gemini-4-neon",
       stream: false,
-      messages: [{ role: "user", content: "buffered check" }],
+      tools,
+      messages: [{ role: "user", content: "read it" }],
     };
     const response = await invoke(request);
     expect(response.status).toBe(200);
-    expect(response.headers.get("x-zproxy-decode")).toBe("1");
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    const size = new DataView(bytes.buffer).getUint32(0);
-    const metadataText = new TextDecoder().decode(bytes.subarray(4, size + 4));
-    expectNoSecret(metadataText);
-    const metadata = JSON.parse(metadataText);
+    const { metadata, decoded } = await decodeFramedResponse(response, request);
     expect(metadata).toMatchObject({ decoder: "omp-response", version: 2, isStreaming: false });
-
-    const decoded = await decodeUpstream({
-      path: "/v1/chat/completions", request, metadata, recipe: metadata.recipe,
-      status: response.status, headers: [...response.headers],
-      body: new Response(bytes.subarray(size + 4)).body,
-    });
+    expect(parseRecipe(metadata.recipe).compat.inbandToolDialect).toBe("xml");
     expect(decoded.status).toBe(200);
     const answer = await decoded.json();
-    expect(answer.choices[0].message.content).toBe(XML_DELTAS.join(""));
-    expect(answer.choices[0].message).not.toHaveProperty("tool_calls");
-    expect(answer.choices[0].finish_reason).toBe("stop");
+    expect(answer.choices[0].finish_reason).toBe("tool_calls");
+    expect(answer.choices[0].message.tool_calls).toHaveLength(1);
+    expect(answer.choices[0].message.tool_calls[0].function.name).toBe("read");
+    expect(JSON.parse(answer.choices[0].message.tool_calls[0].function.arguments)).toEqual({ path: "中文.txt", limit: 42 });
+    expect(answer.choices[0].message.content).not.toContain("HALLUCINATED_OUTPUT");
+    expect(answer.choices[0].message.content).not.toContain("<invoke");
+
+    // Plain request with tool_choice: "none" stays pure text without XML tool decoding.
+    workerMode = "ok";
+    const plainReq = {
+      model: "gemini-web/gemini-4-neon",
+      stream: false,
+      tools,
+      tool_choice: "none",
+      messages: [{ role: "user", content: "plain check" }],
+    };
+    const plainResp = await invoke(plainReq);
+    expect(plainResp.status).toBe(200);
+    const { metadata: plainMeta, decoded: plainDecoded } = await decodeFramedResponse(plainResp, plainReq);
+    expect(parseRecipe(plainMeta.recipe).compat.inbandToolDialect).toBeUndefined();
+    const plainJson = await plainDecoded.json();
+    expect(plainJson.choices[0].message.content).toBe(XML_DELTAS.join(""));
+    expect(plainJson.choices[0].message).not.toHaveProperty("tool_calls");
+    expect(plainJson.choices[0].finish_reason).toBe("stop");
   });
 
-  test("rejects native tools, legacy completions, unexpected native tool events, and truncated streams", async () => {
+  test("rejects remote images, legacy functions/completions, unexpected native worker tools, and truncated streams", async () => {
     const before = chatCalls.length;
-    const nativeReq = await invoke({
+    const remoteImg = await invoke({
+      model: "gemini-web/gemini-4-neon", stream: true,
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.invalid/pic.png" } }] }],
+    });
+    expect(remoteImg.status).toBe(400);
+    await remoteImg.arrayBuffer();
+
+    const legacyFn = await invoke({
       model: "gemini-web/gemini-4-neon", stream: true,
       messages: [{ role: "user", content: "hi" }],
-      tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }],
+      functions: [{ name: "read", parameters: { type: "object" } }],
     });
-    expect(nativeReq.status).toBe(400);
-    await nativeReq.arrayBuffer();
+    expect(legacyFn.status).toBe(400);
+    await legacyFn.arrayBuffer();
 
     const legacy = await invoke({ model: "gemini-web/gemini-4-neon", prompt: "hi", stream: false }, "/v1/completions");
     expect(legacy.status).toBe(400);
@@ -524,8 +613,6 @@ describe("Remote gateway end-to-end with OMP XML dialect, refresh, failover, and
     expect(wire).toContain("中文.txt");
     expectNoSecret(wire);
     const failoverAttempts = chatCalls.slice(before);
-    // At least one attempt reached a healthy sibling; if the first hit B (429),
-    // the second must have rotated to A (200).
     expect(failoverAttempts.some(call => call.account.cookies.some(c => c.value === PSID_A))).toBe(true);
 
     // Seed a fresh single-account gateway to force an exact 401 -> refreshToken -> rotate -> 200 proof.

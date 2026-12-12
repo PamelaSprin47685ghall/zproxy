@@ -247,7 +247,7 @@ tools:
 
 ### Gemini Web（上游协议库包装 + 浏览器登录）
 
-远端可通过薄静态 Go worker（`plugins/omp/bin/zproxy-gemini-web`，由 `python3 scripts/prepare-gemini-web.py` 基于未修改的 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 协议库编译，仅保留协议、Cookie 轮换与分词器，裁剪上游工具桥、桌面端与管理面板）接入 `gemini-web/<model>`。管理员运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json` 在真实浏览器完成 Google 登录（无头环境支持 `--cdp` / `--cookie-file` / `--paste`），凭据与其他厂商一样存入远端 `agent.db`，自动发现账号真实模型、轮换 `__Secure-1PSIDTS` 并支持多账号故障切换；工具调用仍由调用端 OMP 的 `tools.format: xml` 独占。完整构建、登录与配置见 [Gemini Web 接入指南](docs/GEMINI_WEB.md)。
+远端可通过薄静态 Go worker（`plugins/omp/bin/zproxy-gemini-web`，由 `python3 scripts/prepare-gemini-web.py` 基于未修改的 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 协议库编译，仅保留协议、Cookie 轮换与分词器，裁剪上游工具桥、桌面端与管理面板）接入 `gemini-web/<model>`。管理员运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json` 在真实浏览器完成 Google 登录（无头环境支持 `--cdp` / `--cookie-file` / `--paste`），凭据与其他厂商一样存入远端 `agent.db`，自动发现账号真实模型、轮换 `__Secure-1PSIDTS` 并支持多账号故障切换；工具调用由 zproxy 内置 OMP 的 XML dialect 透明编解码（远端编为 XML，本地还原为标准 OpenAI `tool_calls`），用户侧走正常原生工具即可，无需配置 `PI_DIALECT`。完整构建、登录与配置见 [Gemini Web 接入指南](docs/GEMINI_WEB.md)。
 
 ### 下行范围和限制
 

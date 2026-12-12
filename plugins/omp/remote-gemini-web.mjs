@@ -1,14 +1,17 @@
 // Remote Gemini Web provider: OMP owns accounts, refresh, model discovery,
-// routing, and usage; the slim static Go worker owns only the upstream
-// Mag1cFall/Gemini-Web2API protocol layer. OMP's client owns the XML tool
-// dialect (never the upstream tool-calling bridge).
+// routing, usage, and XML tool-dialect encoding (while the local OMP codec
+// decodes XML back into native OpenAI tool_calls so user-side callers use
+// standard native OpenAI tools without PI_DIALECT). The slim static Go worker
+// owns only the upstream Mag1cFall/Gemini-Web2API protocol layer.
 import { createHash, randomUUID } from "node:crypto";
 import { seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { recordGatewayUsage } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
+import { encodeInbandToolHistory, renderInbandToolPrompt } from "@oh-my-pi/pi-ai/dialect";
+import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { descriptorFor, serializeRecipe } from "./contract.mjs";
+import { descriptorFor, normalizeOpenAIRequest, serializeRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import {
   GEMINI_WEB_PROVIDER,
@@ -21,13 +24,152 @@ import { createGeminiWebWorker, defaultGeminiWebBinary, hasGeminiWebBinary } fro
 import { admit, framed, rejectedResponse, timeoutRead, usageTap } from "./remote-handoff.mjs";
 import { createUsageTap } from "./router/router.mjs";
 import { rebuildResponse, transformSseStream } from "./shim/sse.mjs";
-import { createTextDialectGuard, prepareTextDialectRequest } from "./text-dialect.mjs";
+import { createTextDialectGuard } from "./text-dialect.mjs";
 import { traceContext } from "./trace.mjs";
 
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 const SOURCE_ID = "zproxy-gemini-web";
 const DEFAULT_MAX_OUTPUT_TOKENS = 65536;
 const DEFAULT_CONTEXT_WINDOW = 32768;
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const INLINE_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
+const IMAGE_DETAILS = new Set(["auto", "low", "high"]);
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateInlineImages(messages, allowImages) {
+  for (const message of messages) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== "image_url") continue;
+      const allowRole = message.role === "user" || message.role === "tool";
+      const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+      const detail = isRecord(part.image_url) ? part.image_url.detail : undefined;
+      if (!allowImages || !allowRole || typeof url !== "string"
+        || url.length > Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 64) {
+        throw new Error("Gemini Web accepts only bounded inline data:image/* attachments in user or tool messages.");
+      }
+      const match = INLINE_IMAGE_RE.exec(url);
+      if (!match || match[1].length % 4 !== 0 || Buffer.byteLength(match[1], "base64") > MAX_INLINE_IMAGE_BYTES
+        || (detail != null && !IMAGE_DETAILS.has(detail))) {
+        throw new Error("Invalid inline image.");
+      }
+    }
+  }
+}
+
+function toWorkerUserContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (block?.type === "text" && typeof block.text === "string") {
+      parts.push({ type: "text", text: block.text });
+    } else if (block?.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+      parts.push({ type: "image_url", image_url: { url: `data:${block.mimeType};base64,${block.data}` } });
+    }
+  }
+  if (parts.length === 0) return "";
+  if (parts.every(p => p.type === "text")) return parts.map(p => p.text).join("\n");
+  return parts;
+}
+
+function toWorkerAssistantContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter(block => block?.type === "text" && typeof block.text === "string")
+    .map(block => block.text)
+    .join("\n");
+}
+
+/**
+ * Parse a standard OpenAI chat-completions request (including native `tools`,
+ * `tool_choice`, `assistant.tool_calls`, and `role: "tool"` turns) and encode
+ * tool definitions and history using OMP's official XML dialect.
+ *
+ * The Go worker receives only plain text and bounded inline images; zproxy's
+ * local OMP codec decodes XML `<invoke>` calls back into native OpenAI
+ * `tool_calls` before delivering them to the caller.
+ */
+export function prepareGeminiWebRequest(body, model) {
+  if (!isRecord(body) || (body.stream !== undefined && typeof body.stream !== "boolean")) {
+    throw new Error("Invalid completion stream option.");
+  }
+  if (body.n != null && body.n !== 1) throw new Error("Gemini Web supports one completion per request.");
+  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+    throw new Error("Messages are required.");
+  }
+  if (body.response_format != null && body.response_format.type !== "text") {
+    throw new Error("Gemini Web requires a text response format.");
+  }
+  if (Array.isArray(body.functions) && body.functions.length > 0) {
+    throw new Error("Legacy functions are not supported; pass standard OpenAI tools.");
+  }
+  if (body.function_call != null && body.function_call !== "none") {
+    throw new Error("Legacy function_call is not supported; pass standard OpenAI tool_choice.");
+  }
+
+  const allowImages = Array.isArray(model.input) && model.input.includes("image");
+  validateInlineImages(body.messages, allowImages);
+
+  const parsed = parseRequest(normalizeOpenAIRequest("/v1/chat/completions", body));
+  const allTools = parsed.context.tools ?? [];
+  const toolChoice = parsed.options.toolChoice;
+  const activeTools = toolChoice === "none" ? [] : allTools;
+
+  if (typeof toolChoice === "object" && toolChoice?.name) {
+    if (!activeTools.some(tool => tool.name === toolChoice.name)) {
+      throw new Error(`Requested tool_choice "${toolChoice.name}" is not listed in tools.`);
+    }
+  }
+
+  const systemParts = [...(parsed.context.systemPrompt ?? [])];
+  if (activeTools.length > 0) {
+    let toolPrompt = renderInbandToolPrompt(activeTools, "xml");
+    if (toolChoice === "required") {
+      toolPrompt += "\n\nYou MUST call at least one available tool in this turn using the <invoke> syntax above.";
+    } else if (typeof toolChoice === "object" && toolChoice?.name) {
+      toolPrompt += `\n\nYou MUST call the "${toolChoice.name}" tool in this turn using the <invoke> syntax above.`;
+    }
+    systemParts.push(toolPrompt);
+  }
+
+  const encodedMessages = encodeInbandToolHistory(parsed.context.messages, "xml", allTools);
+  const workerMessages = [];
+  for (const text of systemParts) {
+    if (typeof text === "string" && text.length > 0) {
+      workerMessages.push({ role: "system", content: text });
+    }
+  }
+  for (const msg of encodedMessages) {
+    if (msg.role === "developer") {
+      const content = toWorkerUserContent(msg.content);
+      if (typeof content === "string") workerMessages.push({ role: "developer", content });
+      else workerMessages.push({ role: "developer", content: content.filter(p => p.type === "text").map(p => p.text).join("\n") });
+    } else if (msg.role === "user") {
+      workerMessages.push({ role: "user", content: toWorkerUserContent(msg.content) });
+    } else if (msg.role === "assistant") {
+      workerMessages.push({ role: "assistant", content: toWorkerAssistantContent(msg.content) });
+    }
+  }
+  if (workerMessages.length === 0) {
+    throw new Error("Messages are required.");
+  }
+
+  const reasoningEffort = typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()
+    ? body.reasoning_effort.trim()
+    : undefined;
+
+  return {
+    messages: workerMessages,
+    reasoningEffort,
+    includeUsage: body.stream !== true || parsed.options.extra?.includeStreamingUsage === true,
+    useXmlDecode: activeTools.length > 0,
+  };
+}
 
 function failureResponse(status, message, { type, retryAfter } = {}) {
   const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
@@ -71,7 +213,7 @@ function toModelSpec(entry, accountAccess) {
     baseUrl: "https://gemini.google.com",
     reasoning: levels.length > 0,
     input: ["text", "image"],
-    supportsTools: false,
+    supportsTools: true,
     contextWindow,
     maxTokens: DEFAULT_MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -311,15 +453,21 @@ export function createRemoteGeminiWeb({
     }
     if (!scope.allows(model)) return failureResponse(403, "The model is not allowed.");
 
-    let outgoing;
-    try { outgoing = prepareTextDialectRequest(body, model, scope.name); }
+    let prepared;
+    try { prepared = prepareGeminiWebRequest(body, model); }
     catch (error) { return failureResponse(400, error.message); }
 
-    let bufferedRecipe;
-    if (body.stream !== true) {
+    const useLocalDecode = prepared.useXmlDecode || body.stream !== true;
+    let decodeRecipe;
+    if (useLocalDecode) {
       try {
-        // Client owns the XML tool dialect; disable native tool markup healing.
-        bufferedRecipe = serializeRecipe(descriptorFor({ ...model, compat: { streamMarkupHealingPattern: null } }));
+        decodeRecipe = serializeRecipe(descriptorFor({
+          ...model,
+          compat: {
+            streamMarkupHealingPattern: null,
+            ...(prepared.useXmlDecode ? { inbandToolDialect: "xml" } : {}),
+          },
+        }));
       } catch {
         return failureResponse(502, "The Gemini Web model cannot be decoded locally.");
       }
@@ -388,9 +536,9 @@ export function createRemoteGeminiWeb({
           let reply = await getWorker().chat({
             account: { handle: handleId, ...decoded, proxy: settings.proxy },
             model: model.id,
-            messages: outgoing.messages,
-            ...(outgoing.reasoning_effort ? { reasoning_effort: outgoing.reasoning_effort } : {}),
-            include_usage: outgoing.stream_options?.include_usage === true || body.stream !== true,
+            messages: prepared.messages,
+            ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
+            include_usage: prepared.includeUsage,
           }, { signal: controller.signal });
 
           if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
@@ -404,8 +552,6 @@ export function createRemoteGeminiWeb({
               await reply.body?.cancel();
               throw new Error("The Gemini Web worker did not return an event stream.");
             }
-            // Persist any initial ensureInit cookie rotation immediately on admission
-            // so restarts never lose a newly minted __Secure-1PSIDTS.
             if (row) void syncRotatedCookies(row, handleId);
             return reply;
           }
@@ -427,7 +573,7 @@ export function createRemoteGeminiWeb({
         recordGatewayUsage(storage, model, { installId: scope.name, app: "zproxy" }, usage);
       };
 
-      if (bufferedRecipe) {
+      if (decodeRecipe) {
         const headers = new Headers({ "x-zproxy-decode": "1" });
         for (const name of SAFE_HEADERS) if (response.headers.has(name)) headers.set(name, response.headers.get(name));
         const alias = typeof body.model === "string" && Buffer.byteLength(body.model) <= 128
@@ -435,7 +581,7 @@ export function createRemoteGeminiWeb({
         const metadata = {
           decoder: "omp-response", version: 2, modelAlias: alias,
           requestId: trace?.requestId ?? randomUUID().replaceAll("-", ""), attempt: 1,
-          isStreaming: false, recipe: bufferedRecipe,
+          isStreaming: body.stream === true, recipe: decodeRecipe,
         };
         try {
           const stream = framed(metadata, response.body, finish, controller.signal,

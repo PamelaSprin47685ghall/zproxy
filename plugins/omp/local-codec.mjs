@@ -1,5 +1,6 @@
 // Run the official OMP response adapters against one supplied response.
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { parseRequest, encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
@@ -12,6 +13,18 @@ const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_VISIBLE_BYTES = 16 * 1024 * 1024;
 const PARSER_VALUE = "zproxy-local-response-parser";
 const RESPONSE_CALL_TYPES = new Set(["function_call", "custom_tool_call", "computer_call"]);
+
+/**
+ * Inband XML scanners emit raw parameter text on `toolcall_delta` rather than
+ * incremental JSON fragments. Dropping those deltas lets `encodeStream` emit
+ * one complete, schema-coerced JSON argument object on `toolcall_end`.
+ */
+async function* dropNonJsonInbandToolDeltas(events) {
+  for await (const event of events) {
+    if (event.type === "toolcall_delta") continue;
+    yield event;
+  }
+}
 
 // The bundled Responses decoder does not inspect terminal response.output.
 // Complete only calls that did not already receive output_item.done.
@@ -813,9 +826,21 @@ export async function decodeUpstream({ path, request, parsedRequest, recipe: rec
       streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0,
       providerRetryWait: async () => { throw new Error("The local OMP parser cannot retry an upstream."); },
     });
-    const providerEvents = trace ? traceIr(rawEvents, trace.state.file, "provider") : rawEvents;
+    const inbandDialect = recipe.compat.inbandToolDialect && parsed.context.tools?.length
+      ? recipe.compat.inbandToolDialect
+      : null;
+    const decodedEvents = inbandDialect
+      ? dropNonJsonInbandToolDeltas(wrapInbandToolStream(
+          rawEvents,
+          parsed.context.tools,
+          inbandDialect,
+          () => controller.abort(new Error("Stopped after fabricated tool response.")),
+          true,
+        ))
+      : rawEvents;
+    const providerEvents = trace ? traceIr(decodedEvents, trace.state.file, "provider") : decodedEvents;
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
-    const wrappedEvents = reachesOfficialEndpoint(model)
+    const wrappedEvents = reachesOfficialEndpoint(model) || inbandDialect
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents);
     const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
