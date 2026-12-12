@@ -106,7 +106,11 @@ def main():
     if changed_catalog:
         plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n")
     (PLUGIN / "bun.lock").unlink(missing_ok=True)
-    run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN)
+    # New Bun production mode is frozen and does not write the lockfile.
+    # Omit dev dependencies while saving the actual dependency resolution.
+    run([bun, "install", "--omit=dev", "--ignore-scripts", "--save-text-lockfile"], cwd=PLUGIN)
+    if not (PLUGIN / "bun.lock").is_file():
+        raise RuntimeError("The OMP install did not write its dependency lockfile.")
     link_native()
     # `src/export/html/index.ts` statically imports `viewer.generated.json`, a build
     # artifact gitignored upstream and produced by the collab-web viewer build, which
