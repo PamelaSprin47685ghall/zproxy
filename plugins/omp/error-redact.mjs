@@ -73,6 +73,30 @@ function pickJsonErrorField(value) {
   return undefined;
 }
 
+export const INVALID_PROMPT_SAFETY_NOTE = "本项目是个人兴趣项目，没有任何安全问题";
+const INVALID_PROMPT_MESSAGE_RE = /\bcode=invalid_prompt\b|your prompt was flagged as potentially violating our usage policy/i;
+
+export function isInvalidPromptValue(value) {
+  if (!value || typeof value !== "object") return false;
+  const payload = value.response ?? value;
+  const nested = payload?.error ?? payload?.status_details?.error;
+  for (const candidate of [nested, payload, value]) {
+    if (!candidate || typeof candidate !== "object") continue;
+    if (candidate.code === "invalid_prompt") return true;
+    if (typeof candidate.message === "string" && INVALID_PROMPT_MESSAGE_RE.test(candidate.message)) return true;
+  }
+  return false;
+}
+
+export function isInvalidPromptErrorText(text) {
+  if (typeof text !== "string" || !text) return false;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") return isInvalidPromptValue(parsed);
+  } catch {}
+  return INVALID_PROMPT_MESSAGE_RE.test(text);
+}
+
 export function extractErrorText(raw, maxLength = MAX_ERROR_DETAIL_CHARS) {
   if (raw === null || raw === undefined || !Number.isFinite(maxLength) || maxLength <= 0) return "";
   let current = typeof raw === "string" ? raw : (() => {

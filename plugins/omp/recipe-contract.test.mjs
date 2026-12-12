@@ -90,6 +90,15 @@ describe("no raw seam exists for the ACP transport", () => {
     expect(recipeValue).toBeDefined();
     expect(recipeValue.api).toBe("openai-completions");
   });
+
+  test("descriptorFor reduces extended upstream input modalities such as audio to decoder-supported text/image", () => {
+    const model = { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6.3-astra", reasoning: true, input: ["text", "image", "audio", "audio"], contextWindow: 272000, maxTokens: 128000, compat: {} };
+    const recipeValue = descriptorFor(model);
+    expect(recipeValue.api).toBe("openai-responses");
+    expect(recipeValue.input).toEqual(["text", "image"]);
+    const audioOnly = descriptorFor({ ...model, input: ["audio"] });
+    expect(audioOnly.input).toEqual(["text"]);
+  });
 });
 
 describe("ordinary validation does not regress", () => {

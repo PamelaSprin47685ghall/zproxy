@@ -101,9 +101,12 @@ export function descriptorFor(model, options = {}, wireApi) {
   if (api === "anthropic-messages" && options.isOAuth === true) compat.escapeBuiltinToolNames = true;
   if (typeof model.compat?.toolNamePrefix === "string") compat.toolNamePrefix = model.compat.toolNamePrefix;
   if (api === "openai-completions") compat.streamMarkupHealingPattern = model.compat?.streamMarkupHealingPattern ?? null;
+  const rawInput = Array.isArray(model.input)
+    ? [...new Set(model.input.filter(item => item === "text" || item === "image"))]
+    : ["text"];
   const recipe = {
     api, provider: model.provider, id: model.id, reasoning: model.reasoning === true,
-    input: model.input ?? ["text"], compat,
+    input: rawInput.length ? rawInput : ["text"], compat,
   };
   return parseRecipe(JSON.stringify(recipe));
 }

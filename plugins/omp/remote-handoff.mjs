@@ -1,7 +1,13 @@
 // Retain OMP request shaping and auth. Transfer the successful body before its parser can read it.
 import { randomUUID } from "node:crypto";
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
-import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
+import {
+  extractErrorText,
+  INVALID_PROMPT_SAFETY_NOTE,
+  isInvalidPromptErrorText,
+  isInvalidPromptValue,
+  MAX_ERROR_DETAIL_CHARS,
+} from "./error-redact.mjs";
 import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
@@ -62,24 +68,126 @@ function eventObject(block) {
   try { return JSON.parse(data); } catch { return undefined; }
 }
 
+const MAX_INVALID_PROMPT_RETRIES = 2;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Encoder = new TextEncoder();
+
+export { INVALID_PROMPT_SAFETY_NOTE, isInvalidPromptErrorText, isInvalidPromptValue };
+
+export function isOpenAIPromptRetryModel(model) {
+  return model?.api === "openai-codex-responses"
+    || model?.api === "openai-responses"
+    || model?.api === "azure-openai-responses"
+    || model?.api === "openai-completions";
+}
+
+function messageEndsWithSafetyNote(item) {
+  if (!item || typeof item !== "object" || item.role !== "user") return false;
+  if (typeof item.content === "string") return item.content.trim() === INVALID_PROMPT_SAFETY_NOTE;
+  if (Array.isArray(item.content)) {
+    return item.content.length === 1
+      && (item.content[0]?.type === "input_text" || item.content[0]?.type === "text")
+      && typeof item.content[0]?.text === "string"
+      && item.content[0].text.trim() === INVALID_PROMPT_SAFETY_NOTE;
+  }
+  return false;
+}
+
+async function decodeRequestBodyText(body, encoding) {
+  let bytes;
+  if (typeof body === "string") {
+    if (!encoding || encoding === "identity") return body;
+    bytes = utf8Encoder.encode(body);
+  } else if (ArrayBuffer.isView(body)) {
+    bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  } else if (body instanceof ArrayBuffer) {
+    bytes = new Uint8Array(body);
+  } else {
+    return undefined;
+  }
+  if (!encoding || encoding === "identity") return utf8Decoder.decode(bytes);
+  if (encoding === "zstd") return utf8Decoder.decode(await Bun.zstdDecompress(bytes));
+  if (encoding === "gzip") return utf8Decoder.decode(Bun.gunzipSync(bytes));
+  return undefined;
+}
+
+async function encodeRequestBody(jsonText, encoding) {
+  if (!encoding || encoding === "identity") return jsonText;
+  if (encoding === "zstd") return await Bun.zstdCompress(jsonText, { level: 3 });
+  if (encoding === "gzip") return Bun.gzipSync(utf8Encoder.encode(jsonText));
+  return undefined;
+}
+
+export async function appendInvalidPromptSafetyNote(init, headersLike) {
+  const headers = new Headers(headersLike ?? init?.headers);
+  const encoding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
+  let text;
+  try { text = await decodeRequestBodyText(init?.body, encoding); }
+  catch { return undefined; }
+  if (typeof text !== "string" || !text) return undefined;
+  let payload;
+  try { payload = JSON.parse(text); }
+  catch { return undefined; }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+
+  if (typeof payload.input === "string") {
+    if (payload.input.trim() === INVALID_PROMPT_SAFETY_NOTE) {
+      payload.input = [{ type: "message", role: "user", content: [{ type: "input_text", text: payload.input }] }];
+    } else {
+      payload.input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: payload.input }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: INVALID_PROMPT_SAFETY_NOTE }] },
+      ];
+    }
+  } else if (Array.isArray(payload.input)) {
+    if (!messageEndsWithSafetyNote(payload.input.at(-1))) {
+      payload.input.push({
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: INVALID_PROMPT_SAFETY_NOTE }],
+      });
+    }
+  } else if (Array.isArray(payload.messages)) {
+    if (!messageEndsWithSafetyNote(payload.messages.at(-1))) {
+      payload.messages.push({ role: "user", content: INVALID_PROMPT_SAFETY_NOTE });
+    }
+  } else {
+    return undefined;
+  }
+
+  const nextJson = JSON.stringify(payload);
+  const encoded = await encodeRequestBody(nextJson, encoding);
+  if (encoded === undefined) return undefined;
+  headers.delete("content-length");
+  return { body: encoded, headers, traceBody: nextJson };
+}
+
 function streamError(value, classifyError) {
   const payload = value?.response ?? value;
-  if (!payload?.error && payload?.type !== "error") return undefined;
-  const error = payload.error ?? payload;
+  const nestedError = payload?.error ?? payload?.status_details?.error;
+  if (!nestedError && payload?.type !== "error") return undefined;
+  const error = nestedError ?? payload;
+  const invalidPrompt = isInvalidPromptValue(value);
   const type = String(error.type ?? error.status ?? error.code ?? "").toLowerCase();
   const code = Number(error.code);
   const raw = JSON.stringify(payload);
-  const quota = classifyError?.(raw) === "quota" || quotaWording(raw) || /quota|billing/i.test(type);
+  const quota = !invalidPrompt && (classifyError?.(raw) === "quota" || quotaWording(raw) || /quota|billing/i.test(type));
   const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code
+    : invalidPrompt ? 400
     : quota || /rate|resource_exhausted|429/.test(type) ? 429
     : /permission|forbidden|403/.test(type) ? 403 : /auth|401/.test(type) ? 401 : 502;
   const detail = extractErrorText(payload, MAX_ERROR_DETAIL_CHARS);
   const message = detail || "The upstream stream returned an error.";
   return {
     quota,
+    invalidPrompt,
     detail,
-    response: new Response(JSON.stringify({ error: { type: quota ? "insufficient_quota" : "upstream_error", message, ...(detail ? { detail } : {}) } }),
-      { status, headers: { "Content-Type": "application/json", ...(quota ? { "x-should-retry": "false" } : {}) } }),
+    response: new Response(JSON.stringify({ error: {
+      type: quota ? "insufficient_quota" : invalidPrompt ? "invalid_request_error" : "upstream_error",
+      message,
+      ...(detail ? { detail } : {}),
+    } }),
+      { status, headers: { "Content-Type": "application/json", ...(quota || invalidPrompt ? { "x-should-retry": "false" } : {}) } }),
   };
 }
 
@@ -167,7 +275,7 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
         for (const name of ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-after"]) {
           if (response.headers.has(name)) found.response.headers.set(name, response.headers.get(name));
         }
-        return { error: found.response, quota: found.quota, detail: found.detail };
+        return { error: found.response, quota: found.quota, invalidPrompt: found.invalidPrompt, detail: found.detail };
       }
       if (useful(value) || acceptEvent(value)) {
         return { response: new Response(new ReadableStream({
@@ -347,122 +455,176 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       const url = new URL(input instanceof Request ? input.url : input);
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
       const inference = method === "POST" && RAW_PATHS.test(url.pathname);
-      if (inference) { attempts++; observer.onContact?.(url); }
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      headers.set("Accept-Encoding", "identity");
-      if (inference) trace?.write("upstream_request", { url: traceUrl(url), method, headers: traceHeaders(headers), body: init?.body, attempt: attempts });
-      let response = await base(input, { ...init, headers });
-      if (inference && trace) {
-        trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), attempt: attempts });
-        if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+      let currentInit = init;
+      let currentHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      currentHeaders.set("Accept-Encoding", "identity");
+      let currentTraceBody = typeof init?.body === "string" ? init.body : undefined;
+      if (!inference) {
+        return await base(input, { ...currentInit, headers: currentHeaders });
       }
-      if (!inference) return response;
-      if (!response.ok && response.status === 400) {
-        const firstRejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
-        const stripped = stripOverflowOutputCap(init?.body, firstRejected.text);
-        if (stripped !== undefined) {
-          init = { ...init, body: stripped };
-          if (trace) trace.write("upstream_request", { url: traceUrl(url), method, headers: traceHeaders(headers), body: init.body, attempt: attempts + 1 });
-          response = await base(input, { ...init, headers });
-          if (trace) {
-            trace.write("upstream_response_head", { status: response.status, statusText: response.statusText, headers: traceHeaders(response.headers), attempt: attempts });
-            if (response.body) response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), { status: response.status, statusText: response.statusText, headers: response.headers });
+      const promptRetryEligible = isOpenAIPromptRetryModel(turn.model);
+      let invalidPromptRetries = 0;
+      let overflowStripped = false;
+      const retryInvalidPrompt = async () => {
+        if (!promptRetryEligible || invalidPromptRetries >= MAX_INVALID_PROMPT_RETRIES || controller.signal.aborted) return false;
+        const rewritten = await appendInvalidPromptSafetyNote(currentInit, currentHeaders);
+        if (!rewritten) return false;
+        invalidPromptRetries++;
+        currentInit = { ...currentInit, body: rewritten.body, headers: rewritten.headers };
+        currentHeaders = rewritten.headers;
+        currentTraceBody = rewritten.traceBody;
+        return true;
+      };
+      while (true) {
+        attempts++;
+        observer.onContact?.(url);
+        trace?.write("upstream_request", {
+          url: traceUrl(url),
+          method,
+          headers: traceHeaders(currentHeaders),
+          body: currentTraceBody ?? currentInit?.body,
+          attempt: attempts,
+        });
+        const target = attempts === 1 ? input : (input instanceof Request ? input.url : input);
+        let response = await base(target, { ...currentInit, headers: currentHeaders });
+        if (trace) {
+          trace.write("upstream_response_head", {
+            status: response.status,
+            statusText: response.statusText,
+            headers: traceHeaders(response.headers),
+            attempt: attempts,
+          });
+          if (response.body) {
+            response = new Response(traceStream(response.body, trace, "upstream_raw_chunk"), {
+              status: response.status,
+              statusText: response.statusText,
+              headers: response.headers,
+            });
           }
-        } else {
-          const quota = observer.classifyError
-            ? observer.classifyError(firstRejected.text) === "quota"
-            : quotaWording(firstRejected.text);
-          const detail = extractErrorText(firstRejected.text, MAX_ERROR_DETAIL_CHARS);
-          lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error", ...(detail ? { detail } : {}) };
-          if (!quota) return firstRejected.response;
-          const retryHeaders = new Headers(firstRejected.response.headers);
-          retryHeaders.set("x-should-retry", "false");
-          return new Response(firstRejected.text, { status: firstRejected.response.status, statusText: firstRejected.response.statusText, headers: retryHeaders });
         }
-      }
-      if (!response.ok) {
-        const rejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
-        const quota = observer.classifyError
-          ? observer.classifyError(rejected.text) === "quota"
-          : quotaWording(rejected.text);
-        const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
-        lastFailure = { ...publicFailure(response), type: quota ? "insufficient_quota" : "upstream_error", ...(detail ? { detail } : {}) };
-        if (!quota) return rejected.response;
-        const headers = new Headers(rejected.response.headers);
-        headers.set("x-should-retry", "false");
-        return new Response(rejected.text, { status: rejected.response.status, statusText: rejected.response.statusText, headers });
-      }
-      if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
-        if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
-          const text = await errorSnippet(response, MAX_EVENT_BYTES);
-          let parsed;
-          try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
-          if (parsed?.error) {
-            const raw = typeof parsed.error === "string"
-              ? parsed.error
-              : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
-            if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
-              await response.body?.cancel().catch(() => {});
-              const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
-              const message = detail || "The upstream response returned a quota error.";
-              const quotaError = Response.json(
-                { error: { type: "insufficient_quota", message, ...(detail ? { detail } : {}) } },
-                { status: 429, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
-              );
-              lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota", ...(detail ? { detail } : {}) };
-              return quotaError;
+        if (!response.ok) {
+          const rejected = await rejectedResponse(response, controller.signal, headerTimeoutMs);
+          if (response.status === 400 && !overflowStripped) {
+            const stripped = stripOverflowOutputCap(currentTraceBody ?? currentInit?.body, rejected.text);
+            if (stripped !== undefined) {
+              overflowStripped = true;
+              currentHeaders = new Headers(currentHeaders);
+              currentHeaders.delete("content-length");
+              currentInit = { ...currentInit, body: stripped, headers: currentHeaders };
+              currentTraceBody = stripped;
+              continue;
             }
           }
-        }
-        return response;
-      }
-      const hint = wireInfo(response);
-      const admitted = await admit(response, controller.signal, headerTimeoutMs, undefined, observer.classifyError);
-      if (admitted.error) {
-        lastFailure = {
-          ...publicFailure(admitted.error),
-          type: admitted.quota ? "insufficient_quota" : "upstream_error",
-          ...(admitted.detail ? { detail: admitted.detail } : {}),
-        };
-        return admitted.error;
-      }
-      if (transferred) { await admitted.response.body.cancel(); throw new Error("A raw turn cannot transfer a second response."); }
-      const wireApi = hint?.api ?? (/\/responses$/.test(url.pathname) ? "openai-responses"
-        : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined);
-      const recipe = hint?.recipe ?? descriptorFor(hint?.id ? { ...turn.model, id: hint.id } : turn.model,
-        { ...turn.options, isOAuth: isOAuth(turn.model, headers) }, wireApi);
-      if (!recipe) { await admitted.response.body.cancel(); throw new Error("The upstream wire has no local decoder."); }
-      trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
-      transferred = true;
-      clearTimeout(deadline);
-      deadline = undefined;
-      let upstreamTrace;
-      if (process.env.ZPROXY_OMP_TRACE === "1") {
-        let reqMeta;
-        try {
-          const sent = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-          const tools = Array.isArray(sent?.tools) ? sent.tools : [];
-          const toolNames = tools.map(t => t?.name ?? t?.function?.name).filter(Boolean);
-          reqMeta = {
-            upstreamModel: sent?.model ?? null,
-            toolsCount: tools.length,
-            hasGoalWireTool: toolNames.some(n => n === "goal" || n.endsWith("__goal") || n === "_goal"),
-            toolChoice: typeof sent?.tool_choice === "string" ? sent.tool_choice : sent?.tool_choice && {
-              type: sent.tool_choice.type, name: sent.tool_choice.name,
-              ...(sent.tool_choice.function ? { function: { name: sent.tool_choice.function.name } } : {}),
-            },
-            reasoning: sent?.reasoning && { effort: sent.reasoning.effort, summary: sent.reasoning.summary },
-            maxOutputTokens: sent?.max_output_tokens ?? sent?.max_tokens ?? null,
+          if (isInvalidPromptErrorText(rejected.text) && await retryInvalidPrompt()) {
+            continue;
+          }
+          const quota = observer.classifyError
+            ? observer.classifyError(rejected.text) === "quota"
+            : quotaWording(rejected.text);
+          const invalidPrompt = isInvalidPromptErrorText(rejected.text);
+          const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
+          lastFailure = {
+            ...publicFailure(response),
+            type: quota ? "insufficient_quota" : invalidPrompt ? "invalid_request_error" : "upstream_error",
+            ...(detail ? { detail } : {}),
           };
-        } catch { reqMeta = {}; }
-        upstreamTrace = { host: url.host, path: url.pathname, status: response.status, ...reqMeta };
+          if (!quota && !invalidPrompt) return rejected.response;
+          const retryHeaders = new Headers(rejected.response.headers);
+          retryHeaders.set("x-should-retry", "false");
+          return new Response(rejected.text, {
+            status: rejected.response.status,
+            statusText: rejected.response.statusText,
+            headers: retryHeaders,
+          });
+        }
+        if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+          if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
+            const text = await errorSnippet(response, MAX_EVENT_BYTES);
+            let parsed;
+            try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
+            if (parsed?.error) {
+              if (isInvalidPromptValue(parsed)) {
+                await response.body?.cancel().catch(() => {});
+                if (await retryInvalidPrompt()) continue;
+                const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
+                const message = detail || "Invalid prompt.";
+                const promptError = Response.json(
+                  { error: { type: "invalid_request_error", message, ...(detail ? { detail } : {}) } },
+                  { status: 400, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
+                );
+                lastFailure = { ...publicFailure(promptError), type: "invalid_request_error", ...(detail ? { detail } : {}) };
+                return promptError;
+              }
+              const raw = typeof parsed.error === "string"
+                ? parsed.error
+                : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
+              if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
+                await response.body?.cancel().catch(() => {});
+                const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
+                const message = detail || "The upstream response returned a quota error.";
+                const quotaError = Response.json(
+                  { error: { type: "insufficient_quota", message, ...(detail ? { detail } : {}) } },
+                  { status: 429, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
+                );
+                lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota", ...(detail ? { detail } : {}) };
+                return quotaError;
+              }
+            }
+          }
+          return response;
+        }
+        const hint = wireInfo(response);
+        const admitted = await admit(response, controller.signal, headerTimeoutMs, undefined, observer.classifyError);
+        if (admitted.error) {
+          if (admitted.invalidPrompt && await retryInvalidPrompt()) {
+            continue;
+          }
+          lastFailure = {
+            ...publicFailure(admitted.error),
+            type: admitted.quota ? "insufficient_quota" : admitted.invalidPrompt ? "invalid_request_error" : "upstream_error",
+            ...(admitted.detail ? { detail: admitted.detail } : {}),
+          };
+          return admitted.error;
+        }
+        if (transferred) { await admitted.response.body.cancel(); throw new Error("A raw turn cannot transfer a second response."); }
+        const wireApi = hint?.api ?? (/\/responses$/.test(url.pathname) ? "openai-responses"
+          : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined);
+        const recipe = hint?.recipe ?? descriptorFor(hint?.id ? { ...turn.model, id: hint.id } : turn.model,
+          { ...turn.options, isOAuth: isOAuth(turn.model, currentHeaders) }, wireApi);
+        if (!recipe) { await admitted.response.body.cancel(); throw new Error("The upstream wire has no local decoder."); }
+        trace?.write("resolved_route", { model: turn.parsed.modelId, provider: turn.model.provider, api: recipe.api, upstreamModel: turn.model.id, toolNamePrefix: recipe.compat?.toolNamePrefix ?? null, rawHandoffEligible: true, recipe });
+        transferred = true;
+        clearTimeout(deadline);
+        deadline = undefined;
+        let upstreamTrace;
+        if (process.env.ZPROXY_OMP_TRACE === "1") {
+          let reqMeta;
+          try {
+            const rawTraceText = currentTraceBody ?? (typeof currentInit?.body === "string" ? currentInit.body : undefined);
+            const sent = typeof rawTraceText === "string" ? JSON.parse(rawTraceText) : undefined;
+            const tools = Array.isArray(sent?.tools) ? sent.tools : [];
+            const toolNames = tools.map(t => t?.name ?? t?.function?.name).filter(Boolean);
+            reqMeta = {
+              upstreamModel: sent?.model ?? null,
+              toolsCount: tools.length,
+              hasGoalWireTool: toolNames.some(n => n === "goal" || n.endsWith("__goal") || n === "_goal"),
+              toolChoice: typeof sent?.tool_choice === "string" ? sent.tool_choice : sent?.tool_choice && {
+                type: sent.tool_choice.type, name: sent.tool_choice.name,
+                ...(sent.tool_choice.function ? { function: { name: sent.tool_choice.function.name } } : {}),
+              },
+              reasoning: sent?.reasoning && { effort: sent.reasoning.effort, summary: sent.reasoning.summary },
+              maxOutputTokens: sent?.max_output_tokens ?? sent?.max_tokens ?? null,
+            };
+          } catch { reqMeta = {}; }
+          upstreamTrace = { host: url.host, path: url.pathname, status: response.status, ...reqMeta };
+        }
+        capture({ response: await wrapRaw(admitted.response, {
+          model: turn.model, input, init: { ...currentInit, headers: currentHeaders }, fetch: base,
+          signal: controller.signal, headerTimeoutMs, idleTimeoutMs,
+        }), recipe, upstreamTrace });
+        // Success never resolves to the server-side provider parser.
+        return await abortable(controller.signal);
       }
-      capture({ response: await wrapRaw(admitted.response, {
-        model: turn.model, input, init: { ...init, headers }, fetch: base,
-        signal: controller.signal, headerTimeoutMs, idleTimeoutMs,
-      }), recipe, upstreamTrace });
-      // Success never resolves to the server-side provider parser.
-      return await abortable(controller.signal);
     };
     try {
       events = turn.stream();

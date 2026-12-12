@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Attempt, readErrorVerdict } from "./attempt.mjs";
+import { Attempt, createAttemptLayer, readErrorVerdict } from "./attempt.mjs";
 import { GatewayDispatcher } from "./dispatcher.mjs";
 import { formatForPath } from "./formats.mjs";
 
@@ -198,4 +198,38 @@ test("dispatcher populates timeout detail and scanner.push error detail", async 
   expect(scanOutcome.verdict.status).toBe(502);
   expect(scanOutcome.verdict.detail).toBeTruthy();
   expect(scanOutcome.verdict.detail).toContain("exceeds");
+});
+
+test("createAttemptLayer defers premature failure on 400 invalid_prompt so inner retry succeeds", async () => {
+  let calls = 0;
+  const layer = createAttemptLayer({ credentials: { resolve: async () => ({ secret: "tok" }) } });
+  const attempt = new Attempt({
+    unit: { provider: "openai-api", key: "k", label: "l" },
+    model: "openai-api/gpt-6.1-terra",
+    upstreamHosts: ["api.openai.com"],
+    upstreamPaths: ["/v1/responses"],
+  });
+  const dispatcher = makeDispatcher(async () => {
+    const fetchWithAttempt = (url, init) =>
+      layer(url, init, async () => {
+        calls++;
+        if (calls === 1) {
+          return jsonResponse(400, {
+            error: {
+              code: "invalid_prompt",
+              message: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+            },
+          });
+        }
+        return jsonResponse(200, { id: "resp_ok" });
+      });
+    const first = await fetchWithAttempt("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
+    expect(first.status).toBe(400);
+    return await fetchWithAttempt("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
+  });
+  const req = dispatcher.internalRequest("/v1/chat/completions", { model: "openai-api/gpt-6.1-terra", messages: [] });
+  const outcome = await dispatcher.run(attempt, req, {});
+  expect(calls).toBe(2);
+  expect(outcome.verdict.ok).toBe(true);
+  expect(outcome.response.status).toBe(200);
 });

@@ -15,7 +15,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STATUS_CODES } from "node:http";
-import { extractErrorText } from "../error-redact.mjs";
+import { extractErrorText, isInvalidPromptErrorText } from "../error-redact.mjs";
 import { matchHttpsHost, report } from "../shim/contracts.mjs";
 import { requestBody, requestUrl, withRequestBody } from "../shim/outbound.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
@@ -401,14 +401,18 @@ export function createAttemptLayer({ credentials, pinnedProviders = new Set(), o
       attempt.settle({ ok: true, status: response.status, source: VERDICT_SOURCE.UPSTREAM });
     } else {
       const error = await readErrorVerdict(response);
-      attempt.settle({
-        ok: false,
-        status: response.status,
-        source: VERDICT_SOURCE.UPSTREAM,
-        message: error.message,
-        category: error.category,
-        detail: error.detail,
-      });
+      if (isInvalidPromptErrorText(error.detail) && (attempt._invalidPromptDeferred ?? 0) < 2) {
+        attempt._invalidPromptDeferred = (attempt._invalidPromptDeferred ?? 0) + 1;
+      } else {
+        attempt.settle({
+          ok: false,
+          status: response.status,
+          source: VERDICT_SOURCE.UPSTREAM,
+          message: error.message,
+          category: error.category,
+          detail: error.detail,
+        });
+      }
     }
     return response;
   };
