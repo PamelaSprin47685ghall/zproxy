@@ -12,7 +12,7 @@ import { errorSnippet, quotaWording } from "./router/attempt.mjs";
 import { createUsageTap } from "./router/router.mjs";
 import { traceContext, traceHeaders, traceStream } from "./trace.mjs";
 import { rebuildResponse, transformSseStream } from "./shim/sse.mjs";
-import { checkTextDialectFrame, prepareTextDialectRequest } from "./text-dialect.mjs";
+import { createTextDialectGuard, prepareTextDialectRequest } from "./text-dialect.mjs";
 
 const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 
@@ -21,11 +21,13 @@ function dialectFailure(status, message) {
 }
 
 function guardDialectStream(response) {
+  const guard = createTextDialectGuard();
   return rebuildResponse(response, transformSseStream(response.body, {
     onFrame(frame, emit) {
-      checkTextDialectFrame(frame);
+      guard.check(frame);
       emit(frame.raw + "\n\n");
     },
+    onFlush() { guard.finish(); },
   }));
 }
 

@@ -234,7 +234,7 @@ zproxy 保留其核心职责：本地到服务器的压缩隧道与 HTTP/1.1 式
 "textDialectProviders": ["text-backend"]
 ```
 
-这项配置独立于 `passthroughProviders`。仅支持直接选择自定义 provider，不支持 OAuth/数据库账户池、特殊 transport 或 `lazy/*` 路由。上游必须使用 HTTPS 或 loopback HTTP；禁止重定向和在上游拒绝后自动重试。文本请求在远端检查，原生工具请求和结果一律报错，空工具列表及 `tool_choice: none` 等中性字段不转发。工具历史的 XML/文本原样通过，不新增工具解析器。响应按有界 SSE 事件检查；若上游返回结构化工具调用则中止，客户端始终拥有工具执行权。会话标识按已认证用户和模型隔离。首次实现仅支持流式 chat 和文本内容（不含图片、非流式或旧 completions）。
+这项配置独立于 `passthroughProviders`。仅支持直接选择自定义 provider，不支持 OAuth/数据库账户池、特殊 transport 或 `lazy/*` 路由。上游必须使用 HTTPS 或 loopback HTTP；禁止重定向和在上游拒绝后自动重试。文本请求在远端检查，原生工具请求和结果一律报错，空工具列表及 `tool_choice: none` 等中性字段不转发。工具历史的 XML/文本原样通过，不新增工具解析器。响应按有界 SSE 事件检查；若上游返回结构化工具调用、非法事件、输出后错误或无终止标志的断流则失败，不生成伪造的正常结束事件。客户端始终拥有工具执行权。发往上游的会话标识按已认证用户和模型派生，但有状态上游还必须尊重这些标识；不能因此假设任意上游都隔离会话。推荐无状态、完整历史的端点。当前仅支持流式 chat 和文本内容（不含图片、非流式或旧 completions）。
 
 调用端 OMP 使用自己的 [XML dialect](https://github.com/can1357/oh-my-pi/blob/main/docs/toolconv/xml.md)。在本地 OMP 的会话配置或项目 overlay 中明确选择：
 
@@ -243,7 +243,7 @@ tools:
   format: xml
 ```
 
-`PI_DIALECT=xml` 是配置未选择 owned dialect 时的后备设置，而不是总能覆盖已有格式。不要依赖 `supportsTools: false` 自动选到 XML；该标志还可能按模型家族选用其他 dialect。远端 zproxy 不需要设置 `PI_DIALECT`。OMP 自己渲染工具目录、历史调用和结果，自行解析文字中的调用，再按本地工具审批和执行规则处理。对服务端账号和实际模型的可用性不作保证。
+`PI_DIALECT=xml` 是配置未选择 owned dialect 时的后备设置，而不是总能覆盖已有格式。不要依赖 `supportsTools: false` 自动选到 XML；该标志还可能按模型家族选用其他 dialect。远端 zproxy 不需要设置 `PI_DIALECT`。完整的两端配置和验证方法见 [文本 dialect 接入指南](docs/OMP_TEXT_DIALECT.md)。OMP 自己渲染工具目录、历史调用和结果，自行解析文字中的调用，再按本地工具审批和执行规则处理。对服务端账号和实际模型的可用性不作保证。
 
 ### 下行范围和限制
 

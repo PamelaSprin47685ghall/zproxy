@@ -4,14 +4,16 @@ import { createHash } from "node:crypto";
 const ROLES = new Set(["system", "developer", "user", "assistant"]);
 const OPTIONS = ["temperature", "top_p", "max_tokens", "max_completion_tokens",
   "reasoning_effort", "stop", "seed", "frequency_penalty", "presence_penalty", "n"];
+const FINISH_REASONS = new Set(["stop", "length", "content_filter"]);
 
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const hasCalls = value => value != null && (!Array.isArray(value) || value.length !== 0);
 const hasChoice = value => value != null && value !== "none";
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const nativeCall = value => value && (hasCalls(value.tool_calls) || value.function_call != null || value.tool_call_id != null);
 
 function textMessage(message) {
-  if (!message || !ROLES.has(message.role) || hasCalls(message.tool_calls)
-    || message.tool_call_id != null || message.function_call != null) {
+  if (!record(message) || !ROLES.has(message.role) || nativeCall(message)) {
     throw new Error("Text dialect providers require client-encoded tool history.");
   }
   let content = message.content;
@@ -28,7 +30,8 @@ function textMessage(message) {
 }
 
 export function prepareTextDialectRequest(body, model, userId) {
-  if (body.stream !== true) throw new Error("Text dialect providers require streaming chat completions.");
+  if (!record(body) || body.stream !== true) throw new Error("Text dialect providers require streaming chat completions.");
+  if (body.n != null && body.n !== 1) throw new Error("Text dialect providers require one completion.");
   if (hasCalls(body.tools) || hasCalls(body.functions) || hasChoice(body.tool_choice)
     || hasChoice(body.function_call) || (body.parallel_tool_calls != null && body.parallel_tool_calls !== false)) {
     throw new Error("Enable the client tool dialect; native tool calls are not supported.");
@@ -51,19 +54,55 @@ export function prepareTextDialectRequest(body, model, userId) {
   return outgoing;
 }
 
-// Inspect only the OpenAI envelope. XML and all other text stay opaque.
-export function checkTextDialectFrame(frame) {
-  if (!frame.data || frame.isDone) return;
-  const value = frame.json();
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Invalid text dialect response event.");
-  }
-  if (!Array.isArray(value.choices)) return;
-  for (const choice of value.choices) {
-    if (choice?.finish_reason === "tool_calls" || choice?.finish_reason === "function_call"
-      || [choice?.delta, choice?.message].some(message => message && (hasCalls(message.tool_calls)
-        || message.function_call != null || message.tool_call_id != null))) {
-      throw new Error("The text dialect provider returned a native tool call.");
-    }
-  }
+// Own only the OpenAI envelope and its lifecycle. The text is opaque.
+export function createTextDialectGuard() {
+  let started = false;
+  let finished = false;
+  let done = false;
+  let failed = false;
+  return {
+    check(frame) {
+      if (!frame.data) return;
+      if (done) throw new Error("Unexpected event after text dialect termination.");
+      if (frame.isDone) { done = true; return; }
+      if (failed) throw new Error("Unexpected event after text dialect termination.");
+      const value = frame.json();
+      if (!record(value)) throw new Error("Invalid text dialect response event.");
+      // Initial errors are consumed and redacted by the existing admission path.
+      // Never pass a late provider error (which may contain private details).
+      if (value.error != null || value.type === "error") {
+        if (started || finished) throw new Error("The text dialect provider failed after output.");
+        failed = true;
+        return;
+      }
+      if (!Array.isArray(value.choices) || value.choices.length > 1) {
+        throw new Error("Invalid text dialect response choices.");
+      }
+      if (!value.choices.length) return; // Usage or metadata only.
+      const choice = value.choices[0];
+      if (!record(choice) || (choice.index != null && choice.index !== 0)) {
+        throw new Error("Invalid text dialect response choice.");
+      }
+      if (choice.finish_reason === "tool_calls" || choice.finish_reason === "function_call"
+        || nativeCall(choice.delta) || nativeCall(choice.message)) {
+        throw new Error("The text dialect provider returned a native tool call.");
+      }
+      if (finished || choice.message != null || !record(choice.delta)) {
+        throw new Error("Invalid text dialect response delta.");
+      }
+      const delta = choice.delta;
+      if (delta.role != null && delta.role !== "assistant") throw new Error("Invalid text dialect response role.");
+      for (const name of ["content", "reasoning_content", "reasoning"]) {
+        if (delta[name] != null && typeof delta[name] !== "string") throw new Error("Invalid text dialect response text.");
+      }
+      if (delta.content || delta.reasoning_content || delta.reasoning) started = true;
+      if (choice.finish_reason != null) {
+        if (!FINISH_REASONS.has(choice.finish_reason)) throw new Error("Invalid text dialect finish reason.");
+        finished = true;
+      }
+    },
+    finish() {
+      if (!finished && !done && !failed) throw new Error("The text dialect stream ended without a terminal event.");
+    },
+  };
 }

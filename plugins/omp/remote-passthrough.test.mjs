@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkedResponse, createRemoteGateway } from "./remote.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
-import { createInbandScanner } from "@oh-my-pi/pi-ai/dialect";
+import { createInbandScanner, encodeInbandToolHistory, renderInbandToolPrompt, wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 let folder;
 let server;
@@ -37,7 +39,7 @@ beforeAll(async () => {
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     seen = { body: await request.json(), auth: request.headers.get("authorization"),
       serverToken: request.headers.get("x-server-token"), url: request.url };
-    if (["dialect", "dialect-denial", "dialect-native"].includes(seen.body.model)) {
+    if (["dialect", "dialect-denial", "dialect-native", "dialect-roundtrip", "dialect-truncated"].includes(seen.body.model)) {
       dialectRequests.push(seen);
       if (seen.body.model === "dialect-denial") {
         return Response.json({ error: { message: "Fixture refusal." } }, {
@@ -49,7 +51,11 @@ beforeAll(async () => {
           headers: { "content-type": "text/event-stream" },
         });
       }
-      const bytes = new TextEncoder().encode(dialectEvent);
+      const resultSeen = seen.body.model === "dialect-roundtrip" &&
+        JSON.stringify(seen.body.messages.at(-1)).includes("roundtrip fixture result");
+      const wire = resultSeen ? event : seen.body.model === "dialect-truncated"
+        ? dialectEvent.split("\n\n")[0] + "\n\n" : dialectEvent;
+      const bytes = new TextEncoder().encode(wire);
       return new Response(new ReadableStream({
         start(target) {
           for (let offset = 0; offset < bytes.length; offset += 7) target.enqueue(bytes.subarray(offset, offset + 7));
@@ -75,7 +81,7 @@ beforeAll(async () => {
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   await writeFile(modelsFile, JSON.stringify({ providers: {
     fixture: { ...provider, apiKey: "server-fast-key" },
-    "fixture-dialect": { ...provider, apiKey: "server-dialect-key", models: ["dialect", "dialect-denial", "dialect-native"]
+    "fixture-dialect": { ...provider, apiKey: "server-dialect-key", models: ["dialect", "dialect-denial", "dialect-native", "dialect-roundtrip", "dialect-truncated"]
       .map(id => ({ ...model, id, supportsTools: false })) },
     "fixture-keyless": { ...provider, auth: "none" },
     "fixture-refresh": { ...provider, apiKey: `!cat ${quote(refreshKey)}`,
@@ -281,7 +287,7 @@ test("text dialect history and split XML deltas reach the actual OMP scanner", a
   expect(seen.body).not.toHaveProperty("tools");
   expect(seen.body).not.toHaveProperty("tool_choice");
   expect(seen.body.user).not.toBe("caller-selected-user");
-  const scanner = createInbandScanner("xml", { stringArgs: () => true });
+  const scanner = createInbandScanner("xml", { stringArgs: () => new Set(["path"]) });
   const events = [];
   for (const block of wire.split("\n\n")) {
     if (!block.startsWith("data: {")) continue;
@@ -322,4 +328,58 @@ test("text dialect refusals are returned once and structured upstream calls fail
     messages: [{ role: "user", content: "fixture" }] });
   expect(response.status).toBe(502);
   expect(await response.text()).not.toContain("call_fixture");
+});
+
+
+test("real OMP OpenAI serializer and XML projector complete two fixture turns", async () => {
+  const tools = [{ name: "read", description: "Return an inert fixture value.",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
+  const model = buildModel({ api: "openai-completions", provider: "zproxy-fixture",
+    id: "fixture-dialect/dialect-roundtrip", name: "Text fixture",
+    baseUrl: "http://private/v1", reasoning: false, input: ["text"],
+    contextWindow: 8192, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+  const history = [{ role: "user", content: "Return the fixture value.", timestamp: Date.now() }];
+  const run = async () => {
+    const context = { systemPrompt: [renderInbandToolPrompt(tools, "xml")],
+      messages: encodeInbandToolHistory(history, "xml", tools) };
+    const source = streamOpenAICompletions(model, context, {
+      apiKey: "local-placeholder", maxHttpAttempts: 1,
+      async fetch(input, init) {
+        const request = new Request(input, init);
+        const privateHeaders = new Headers(request.headers);
+        for (const [name, value] of Object.entries(headers)) privateHeaders.set(name, value);
+        return gateway.handle(new Request(request, { headers: privateHeaders }));
+      },
+    });
+    return wrapInbandToolStream(source, tools, "xml").result();
+  };
+  const first = await run();
+  expect(first.stopReason).toBe("toolUse");
+  const calls = first.content.filter(part => part.type === "toolCall");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ name: "read", arguments: { path: "中文.txt" } });
+  expect(seen.auth).toBe("Bearer server-dialect-key");
+  expect(seen.body).not.toHaveProperty("tools");
+  expect(seen.body).not.toHaveProperty("tool_choice");
+  expect(JSON.stringify(seen.body.messages)).toContain("<tools>");
+  // Supply an inert result; no shell, file access or third-party model is used.
+  history.push(first, { role: "toolResult", toolCallId: calls[0].id, toolName: "read",
+    content: [{ type: "text", text: "roundtrip fixture result" }], isError: false, timestamp: Date.now() });
+  const second = await run();
+  expect(second.stopReason).toBe("stop");
+  expect(second.content.some(part => part.type === "text" && part.text === "fast")).toBe(true);
+  expect(seen.body).not.toHaveProperty("tools");
+  expect(seen.body.messages.every(message => message.role !== "tool")).toBe(true);
+  expect(JSON.stringify(seen.body.messages)).toContain("<tool_response>");
+  expect(JSON.stringify(seen.body.messages)).toContain("roundtrip fixture result");
+});
+
+test("a truncated text stream cannot finish as a successful completion", async () => {
+  const response = await invoke({ model: "fixture-dialect/dialect-truncated", stream: true,
+    messages: [{ role: "user", content: "fixture" }] });
+  if (response.ok) await expect(response.text()).rejects.toThrow();
+  else {
+    expect(response.status).toBe(502);
+    await response.arrayBuffer();
+  }
 });
