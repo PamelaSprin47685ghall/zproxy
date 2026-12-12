@@ -14,6 +14,7 @@ Use Ubuntu 24.04 x86-64, Python 3.11 or newer, Git, and the .NET SDK selected by
 
 ```sh
 python3 scripts/prepare-omp.py
+python3 scripts/prepare-gemini-web.py
 plugins/omp/bin/bun run --cwd plugins/omp test
 dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
   --runtime linux-x64 --self-contained true -p:PublishAot=true \
@@ -49,6 +50,7 @@ The image includes these important paths:
 | `usr/bin/ZProxy` | NativeAOT core |
 | `usr/bin/bun` | Pinned baseline x86-64 Bun |
 | `usr/lib/zproxy/omp` | Optional plugin and complete OMP runtime graph |
+| `usr/lib/zproxy/omp/bin/zproxy-gemini-web` | Optional slim static Go Gemini Web protocol worker (when prepared) |
 | `usr/lib/zproxy/omp/agy-fix` | In-process agy-fix runtime patch (system-prompt demotion, chunked replay, stateless recovery) |
 | `usr/lib/zproxy/lib` | zstd, OpenSSL, and non-glibc dependency closure |
 | `usr/share/zproxy/bundle.json` | Source, lock, binary, library, and platform provenance |

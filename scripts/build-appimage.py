@@ -130,6 +130,13 @@ def copy_plugin(destination):
     shutil.copytree(PLUGIN, destination, symlinks=True, ignore=ignored)
     (destination / "bin").mkdir()
     (destination / "bin/bun").symlink_to(os.path.relpath(destination.parents[2] / "bin/bun", destination / "bin"))
+    gemini_worker = PLUGIN / "bin/zproxy-gemini-web"
+    if gemini_worker.is_file():
+        copy_file(gemini_worker, destination / "bin/zproxy-gemini-web")
+        (destination / "bin/zproxy-gemini-web").chmod(0o755)
+        bundle_meta = PLUGIN / "bin/zproxy-gemini-web.bundle.json"
+        if bundle_meta.is_file():
+            copy_file(bundle_meta, destination / "bin/zproxy-gemini-web.bundle.json")
 
 
 def check_links(appdir):
@@ -153,6 +160,9 @@ def copy_notices(lock, cache, appdir, dotnet_root):
     for name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
         if (ROOT / name).is_file():
             copy_file(ROOT / name, destination / "zproxy" / name)
+    gemini_licenses = PLUGIN / "bin/zproxy-gemini-web-licenses"
+    if gemini_licenses.is_dir():
+        shutil.copytree(gemini_licenses, destination / "gemini-web")
     copy_file(ROOT / "packaging/NOTICE.md", destination / "NOTICE.md")
     return destination
 
@@ -217,8 +227,13 @@ def main():
         license_dir = copy_notices(lock, cache, appdir, dotnet_root.resolve())
         addons = list((plugin / "node_modules/@oh-my-pi/pi-natives-linux-x64").glob("*.node"))
         binaries = [appdir / "usr/bin/ZProxy", appdir / "usr/bin/bun", *addons]
+        gemini_worker = plugin / "bin/zproxy-gemini-web"
+        if gemini_worker.is_file():
+            binaries.append(gemini_worker)
         libraries, platform = bundle_libraries(appdir, binaries, license_dir)
         binaries.extend((appdir / "usr/lib/zproxy/lib").iterdir())
+        gemini_bundle_path = PLUGIN / "bin/zproxy-gemini-web.bundle.json"
+        gemini_bundle = json.loads(gemini_bundle_path.read_text()) if gemini_bundle_path.is_file() else None
         manifest = {
             "schema": 1,
             "target": "linux-x64",
@@ -228,6 +243,7 @@ def main():
             "zproxySha256": sha256(binary),
             "bunSha256": sha256(bun),
             "nativeAddonSha256": {path.name: sha256(path) for path in addons},
+            **({"geminiWebWorker": gemini_bundle} if gemini_bundle else {}),
             "upstream": {
                 "config": lock,
                 "ompCommit": read_source_commit(PLUGIN / "vendor/omp"),

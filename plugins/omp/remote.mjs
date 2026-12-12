@@ -16,6 +16,7 @@ import { continueGoogle } from "./remote-google.mjs";
 import { legacyResponse, legacyStream } from "./local-codec.mjs";
 import { createRemoteFeatures, getWireInfo } from "./remote-features.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
+import { createRemoteGeminiWeb } from "./remote-gemini-web.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
@@ -27,7 +28,8 @@ const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
 const HEADER_NAMES = ["content-type", "cache-control", "retry-after", "x-zproxy-decode"];
 const CONFIG_KEYS = new Set(["version", "authDatabase", "modelsFile", "modelCache", "aliases", "providerOrder",
   "disabledProviders", "discovery", "refreshMs", "headerTimeoutMs", "idleTimeoutMs", "maxRequestBytes",
-  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders", "textDialectProviders"]);
+  "accountPolicies", "defaultReservePct", "shimsConfig", "passthroughProviders", "textDialectProviders",
+  "geminiWeb"]);
 const utf8 = new TextEncoder();
 
 function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
@@ -109,6 +111,19 @@ export function validateConfig(value, base = process.cwd()) {
     if (!Number.isInteger(config[key]) || config[key] < min || config[key] > max) throw new Error(`Invalid ${key}.`);
   }
   if (config.defaultReservePct !== undefined && (!Number.isFinite(config.defaultReservePct) || config.defaultReservePct < 0 || config.defaultReservePct > 100)) throw new Error("Invalid defaultReservePct.");
+  if (config.geminiWeb !== undefined && typeof config.geminiWeb !== "boolean") {
+    if (!config.geminiWeb || typeof config.geminiWeb !== "object" || Array.isArray(config.geminiWeb)) {
+      throw new Error("Invalid geminiWeb configuration.");
+    }
+    const gw = { ...config.geminiWeb };
+    for (const key of Object.keys(gw)) {
+      if (!["enabled", "proxy", "binary"].includes(key)) throw new Error(`Unknown geminiWeb configuration field: ${key}`);
+    }
+    if (gw.enabled !== undefined && typeof gw.enabled !== "boolean") throw new Error("Invalid geminiWeb.enabled.");
+    if (gw.proxy !== undefined && gw.proxy !== "") plain(gw.proxy, 1024, "geminiWeb.proxy");
+    if (gw.binary !== undefined) gw.binary = resolve(base, plain(gw.binary, 4096, "geminiWeb.binary"));
+    config.geminiWeb = gw;
+  }
   return config;
 }
 
@@ -156,7 +171,7 @@ export function chunkedResponse(response) {
   return ipcResponse(response, HEADER_NAMES);
 }
 
-export async function createRemoteGateway(input, { fetch: testFetch, routingFactory } = {}) {
+export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker } = {}) {
   const config = validateConfig(input);
   await activateAgyFix();
   let storage;
@@ -164,6 +179,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
   let gateway;
   let routing;
   let features;
+  let geminiWeb;
   let closing;
   const active = new Set();
   try {
@@ -177,18 +193,24 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     if (registry.getError()) throw new Error("The server models file is invalid.");
     features = await createRemoteFeatures({ config, storage, registry, fetch: testFetch });
     let index;
+    const resolveModel = (id, options) => resolveGatewayModel(Object.hasOwn(config.aliases, id) ? config.aliases[id] : id, index, options);
+    geminiWeb = createRemoteGeminiWeb({
+      config, storage, registry, resolveModel,
+      observeTurn: model => routing?.observeTurn?.(model) ?? {},
+      worker: geminiWebWorker,
+    });
     const disabled = new Set(config.disabledProviders);
     let refreshing;
     const refresh = () => refreshing ??= (async () => {
       await storage.credentials.poll();
       await features.refresh();
+      await geminiWeb.refresh();
       await registry.refresh(config.discovery);
       if (registry.getError()) throw new Error("The server models file is invalid.");
       const models = registry.getAll("chat").filter(model => !disabled.has(model.provider)).map(normalizeMuseCodeModel);
       index = indexModelsByRequestId(models, new Set(models.map(model => model.provider)), config.providerOrder);
     })().finally(() => { refreshing = undefined; });
     await refresh();
-    const resolveModel = (id, options) => resolveGatewayModel(Object.hasOwn(config.aliases, id) ? config.aliases[id] : id, index, options);
     const chooseFetch = model => model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : fetch;
     const handoff = createRawHandoff({
       descriptorFor, serializeRecipe, chooseFetch,
@@ -227,7 +249,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     const passthrough = createPassthrough({ config, storage, registry, resolveModel, fetch: testFetch,
       observeTurn: model => routing?.observeTurn?.(model) ?? {}, usesCustomTransport: model => features.usesCustomTransport(model) });
     const dispatch = (request, peer, scope) => features.dispatch(request, peer, scope,
-      async (request, peer, scope) => await passthrough(request, scope) ?? gateway.route(request, peer, scope));
+      async (request, peer, scope) => await geminiWeb.handle(request, scope) ?? await passthrough(request, scope) ?? gateway.route(request, peer, scope));
     if (routingFactory) routing = await routingFactory({ config, storage, registry, dispatch, resolveModel });
     else if (config.shimsConfig) {
       const { createRemoteRouting } = await import("./remote-routing.mjs");
@@ -334,6 +356,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           for (const controller of active) controller.abort(new DOMException("The gateway stopped.", "AbortError"));
           active.clear();
           await routing?.close?.();
+          await geminiWeb?.close?.();
           gateway.close();
           await features.close();
           storage.close();
@@ -343,6 +366,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
   } catch (error) {
     clearInterval(timer);
     await routing?.close?.();
+    await geminiWeb?.close?.();
     gateway?.close();
     await features?.close();
     storage?.close();

@@ -379,10 +379,122 @@ def run(binary, omp_dir, timeout):
                 "models": [{"id": "model", "name": "Muse fixture", "reasoning": True, "input": ["text"],
                     "contextWindow": 8192, "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}))
         provider, model_id = "fixture", "model"
+        # Exercise the real Gemini Web worker IPC + agent.db OAuth path through
+        # the NativeAOT tunnel using a tiny loopback Unix-socket worker fixture.
+        gemini_psid = "smoke-gemini-psid-secret-0123456789"
+        gemini_psidts = "smoke-gemini-psidts-secret-9876543210"
+        gemini_parts = ['<invoke name="read"><parameter name="path">', '网页.txt', '</parameter></invoke>']
+        fake_gw_binary = directory / "fake-zproxy-gemini-web.py"
+        fake_gw_binary.write_text(f"""#!/usr/bin/env python3
+import argparse, http.server, json, os, signal, socketserver, sys
+
+parts = {gemini_parts!r}
+expected_psid = {gemini_psid!r}
+rotated_psidts = {gemini_psidts + '-rotated'!r}
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length else b"{{}}"
+        body = json.loads(raw.decode("utf-8"))
+        if self.path == "/cookies":
+            out = json.dumps({{"cookies": [
+                {{"name": "__Secure-1PSID", "value": expected_psid, "domain": ".google.com", "path": "/"}},
+                {{"name": "__Secure-1PSIDTS", "value": rotated_psidts, "domain": ".google.com", "path": "/"}},
+            ], "cookieVersion": 1}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if self.path == "/chat":
+            cookies = body.get("account", {{}}).get("cookies", [])
+            if not any(c.get("name") == "__Secure-1PSID" and c.get("value") == expected_psid for c in cookies):
+                err = json.dumps({{"error": {{"type": "authentication_error", "message": "missing psid"}}}}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            chunks = []
+            for delta in parts:
+                chunks.append("data: " + json.dumps({{
+                    "id": "chatcmpl-gw-smoke", "object": "chat.completion.chunk", "created": 1,
+                    "model": body.get("model", "gemini-4-neon"),
+                    "choices": [{{"index": 0, "delta": {{"content": delta}}, "finish_reason": None}}],
+                }}, ensure_ascii=False) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": "chatcmpl-gw-smoke", "object": "chat.completion.chunk", "created": 1,
+                "model": body.get("model", "gemini-4-neon"),
+                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
+            }}) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": "chatcmpl-gw-smoke", "object": "chat.completion.chunk", "created": 1,
+                "model": body.get("model", "gemini-4-neon"),
+                "choices": [], "usage": {{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+            }}) + "\\n\\n")
+            chunks.append("data: [DONE]\\n\\n")
+            payload = "".join(chunks).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--socket", required=True)
+args = parser.parse_args()
+if os.path.exists(args.socket):
+    os.unlink(args.socket)
+srv = UnixHTTPServer(args.socket, Handler)
+os.chmod(args.socket, 0o600)
+def stop(*_):
+    srv.shutdown()
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+try:
+    srv.serve_forever()
+finally:
+    srv.server_close()
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+""")
+        fake_gw_binary.chmod(0o700)
+        # Seed a logged-in gemini-web OAuth account into auth.db via OMP AuthStorage.
+        seed_script = (
+            'import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage"; '
+            'import { encodeGeminiWebCredential, GEMINI_WEB_PROVIDER } from "./gemini-web-auth.mjs"; '
+            f'const s = await AuthStorage.create({json.dumps(str(directory / "auth.db"))}, {{}}); '
+            'await s.credentials.upsertOAuth(GEMINI_WEB_PROVIDER, { type: "oauth", ...encodeGeminiWebCredential({ '
+            f'cookies: [{{ name: "__Secure-1PSID", value: {json.dumps(gemini_psid)}, domain: ".google.com", path: "/" }}, '
+            f'{{ name: "__Secure-1PSIDTS", value: {json.dumps(gemini_psidts)}, domain: ".google.com", path: "/" }}], '
+            'email: "smoke@example.test", accountId: "smoke-gw", tier: "pro", contextWindow: 1048576, '
+            'models: [{ id: "gemini-4-neon", displayName: "4 Neon", thinkingLevels: ["high"], contextWindow: 1048576 }] }) }); '
+            's.close();'
+        )
+        subprocess.run([str(Path(omp_dir) / "bin/bun"), "-e", seed_script], cwd=str(omp_dir), check=True)
+        real_gw_binary = Path(omp_dir) / "bin/zproxy-gemini-web"
+        if real_gw_binary.is_file():
+            ver = subprocess.check_output([str(real_gw_binary), "--version"], text=True, timeout=10).strip()
+            require(ver.startswith("zproxy-gemini-web "), f"Unexpected zproxy-gemini-web --version output: {ver}")
         config.write_text(json.dumps({"version": 1, "authDatabase": str(directory / "auth.db"), "modelsFile": str(models),
                                      "modelCache": str(directory / "models.db"), "discovery": "offline",
                                      "aliases": {"fixture-alias": f"{provider}/{model_id}"},
-                                     "textDialectProviders": ["fixture-dialect"]}))
+                                     "textDialectProviders": ["fixture-dialect"],
+                                     "geminiWeb": {"enabled": True, "binary": str(fake_gw_binary)}}))
         models.chmod(0o600)
         config.chmod(0o600)
         try:
@@ -659,6 +771,33 @@ def run(binary, omp_dir, timeout):
                         text = choice["message"]["content"]
                     require(text == "".join(dialect_parts), "XML or Unicode changed across the tunnel.")
             require(failures.empty(), "The dialect fixture reported a failure.")
+            phase = "checking Gemini Web streaming and local buffered conversion through the tunnel"
+            for stream in (True, False):
+                body = json.dumps({"model": "gemini-web/gemini-4-neon", "stream": stream,
+                                   "messages": dialect_history + [{"role": "user", "content":
+                                       "gemini-web-stream" if stream else "gemini-web-buffered"}],
+                                   "tools": [], "tool_choice": "none"}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    require(response.status == 200, f"Gemini Web completion returned {response.status}.")
+                    safe_headers(response)
+                    raw_reply = response.read(65537)
+                    require(gemini_psid.encode() not in raw_reply and gemini_psidts.encode() not in raw_reply,
+                            "A Gemini Web cookie leaked into the tunnel response.")
+                    if stream:
+                        require(b"data: [DONE]" in raw_reply, "Gemini Web SSE did not finish.")
+                        events = [json.loads(line[6:]) for line in raw_reply.splitlines()
+                                  if line.startswith(b"data: {")]
+                        text = "".join(choice.get("delta", {}).get("content", "")
+                                       for event in events for choice in event.get("choices", []))
+                    else:
+                        value = json.loads(raw_reply)
+                        choice = value["choices"][0]
+                        require("tool_calls" not in choice["message"], "Buffered Gemini Web took ownership of tools.")
+                        require(choice["finish_reason"] == "stop", "Buffered Gemini Web stop reason changed.")
+                        text = choice["message"]["content"]
+                    require(text == "".join(gemini_parts), "Gemini Web XML or Unicode changed across the tunnel.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)

@@ -245,6 +245,10 @@ tools:
 
 `PI_DIALECT=xml` 是配置未选择 owned dialect 时的后备设置，而不是总能覆盖已有格式。不要依赖 `supportsTools: false` 自动选到 XML；该标志还可能按模型家族选用其他 dialect。远端 zproxy 不需要设置 `PI_DIALECT`。完整的两端配置和验证方法见 [文本 dialect 接入指南](docs/OMP_TEXT_DIALECT.md)。OMP 自己渲染工具目录、历史调用和结果，自行解析文字中的调用，再按本地工具审批和执行规则处理。对服务端账号和实际模型的可用性不作保证。
 
+### Gemini Web（上游协议库包装 + 浏览器登录）
+
+远端可通过薄静态 Go worker（`plugins/omp/bin/zproxy-gemini-web`，由 `python3 scripts/prepare-gemini-web.py` 基于未修改的 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 协议库编译，仅保留协议、Cookie 轮换与分词器，裁剪上游工具桥、桌面端与管理面板）接入 `gemini-web/<model>`。管理员运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json` 在真实浏览器完成 Google 登录（无头环境支持 `--cdp` / `--cookie-file` / `--paste`），凭据与其他厂商一样存入远端 `agent.db`，自动发现账号真实模型、轮换 `__Secure-1PSIDTS` 并支持多账号故障切换；工具调用仍由调用端 OMP 的 `tools.format: xml` 独占。完整构建、登录与配置见 [Gemini Web 接入指南](docs/GEMINI_WEB.md)。
+
 ### 下行范围和限制
 
 当前本地解析覆盖 OpenAI chat、Responses（含适配到该线格式的 Codex/Azure）、Anthropic、Google（含 Vertex）与 Gemini CLI 的受支持 SSE 路径。远端先检查有界的首段事件以保留前置错误和重试机会，再交接原字节；随后只保留有界的用量、健康、时序及必要的流续接处理。它不会在成功交接后重新组装整段 OMP 消息再序列化。

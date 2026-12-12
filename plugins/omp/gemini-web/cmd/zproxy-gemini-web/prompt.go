@@ -1,0 +1,222 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
+)
+
+const (
+	maxInlineImageBytes = 4 * 1024 * 1024
+	maxInlineImages     = 16
+)
+
+type chatMessage struct {
+	Role             string          `json:"role"`
+	Content          json.RawMessage `json:"content"`
+	Name             string          `json:"name,omitempty"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	// Present only to reject native tool history cleanly if a caller bypassed upstream checks.
+	ToolCallID   json.RawMessage `json:"tool_call_id,omitempty"`
+	ToolCalls    json.RawMessage `json:"tool_calls,omitempty"`
+	FunctionCall json.RawMessage `json:"function_call,omitempty"`
+}
+
+type chatRequest struct {
+	Account         accountCredentials `json:"account"`
+	Model           string             `json:"model"`
+	Messages        []chatMessage      `json:"messages"`
+	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
+	IncludeUsage    bool               `json:"include_usage,omitempty"`
+	// Native tool fields are explicitly forbidden here: OMP owns the tool dialect.
+	Tools             json.RawMessage `json:"tools,omitempty"`
+	Functions         json.RawMessage `json:"functions,omitempty"`
+	ToolChoice        json.RawMessage `json:"tool_choice,omitempty"`
+	FunctionCall      json.RawMessage `json:"function_call,omitempty"`
+	ParallelToolCalls json.RawMessage `json:"parallel_tool_calls,omitempty"`
+}
+
+func isNonEmptyJSON(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null" && trimmed != "[]" && trimmed != `"none"` && trimmed != "false"
+}
+
+func parseThinkingLevel(effort string) gemini.ThinkingLevel {
+	// Match upstream adapter.reasoningEffortLevel + unspecifiedThinkingLevel:
+	// default to ThinkingLow when effort is omitted, none, minimal, low, or auto.
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "medium":
+		return gemini.ThinkingMedium
+	case "high", "xhigh", "max":
+		return gemini.ThinkingHigh
+	default:
+		return gemini.ThinkingLow
+	}
+}
+
+func decodeInlineImage(dataURL string, index int) (gemini.FileData, error) {
+	if !strings.HasPrefix(dataURL, "data:") {
+		return gemini.FileData{}, errors.New("only bounded inline data:image/* URLs are accepted")
+	}
+	meta, encoded, ok := strings.Cut(strings.TrimPrefix(dataURL, "data:"), ",")
+	if !ok {
+		return gemini.FileData{}, errors.New("inline image data URL is missing base64 data")
+	}
+	mimeType, encoding, hasEncoding := strings.Cut(meta, ";")
+	if !hasEncoding || strings.ToLower(strings.TrimSpace(encoding)) != "base64" {
+		return gemini.FileData{}, errors.New("inline images must be base64 encoded")
+	}
+	var ext string
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png":
+		ext = ".png"
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	default:
+		return gemini.FileData{}, fmt.Errorf("unsupported inline image media type %q", mimeType)
+	}
+	if len(encoded) > ((maxInlineImageBytes+2)/3)*4+8 {
+		return gemini.FileData{}, errors.New("inline image exceeds the 4 MiB limit")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return gemini.FileData{}, errors.New("inline image has invalid base64 encoding")
+	}
+	if len(decoded) == 0 || len(decoded) > maxInlineImageBytes {
+		return gemini.FileData{}, errors.New("inline image exceeds the 4 MiB limit")
+	}
+	return gemini.FileData{
+		Data:     decoded,
+		FileName: fmt.Sprintf("image_%d%s", index, ext),
+		MimeType: strings.ToLower(strings.TrimSpace(mimeType)),
+	}, nil
+}
+
+type messagePart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	ImageURL *struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail,omitempty"`
+	} `json:"image_url,omitempty"`
+}
+
+func decodeChatContent(role string, raw json.RawMessage, imageIndex *int) (string, []gemini.FileData, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", nil, errors.New("text message content is required")
+	}
+	var plain string
+	if err := json.Unmarshal(raw, &plain); err == nil {
+		return plain, nil, nil
+	}
+	var parts []messagePart
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return "", nil, errors.New("message content must be a string or an array of text/image parts")
+	}
+	var builder strings.Builder
+	var files []gemini.FileData
+	for _, part := range parts {
+		switch part.Type {
+		case "text":
+			if builder.Len() > 0 && part.Text != "" {
+				builder.WriteByte('\n')
+			}
+			builder.WriteString(part.Text)
+		case "image_url":
+			if role != "user" {
+				return "", nil, errors.New("inline images are only allowed in user messages")
+			}
+			if part.ImageURL == nil || part.ImageURL.URL == "" {
+				return "", nil, errors.New("inline image_url is required")
+			}
+			*imageIndex++
+			if *imageIndex > maxInlineImages {
+				return "", nil, errors.New("too many inline images in one request")
+			}
+			file, err := decodeInlineImage(part.ImageURL.URL, *imageIndex)
+			if err != nil {
+				return "", nil, err
+			}
+			files = append(files, file)
+			builder.WriteString("[Image]")
+		default:
+			return "", nil, fmt.Errorf("unsupported message content part type %q", part.Type)
+		}
+	}
+	return builder.String(), files, nil
+}
+
+// buildPrompt converts a validated text-dialect OpenAI chat conversation into a
+// plain Gemini Web prompt plus inline image attachments. It intentionally omits
+// all upstream tool-calling prompts and parsers: OMP owns the XML tool dialect.
+func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
+	if isNonEmptyJSON(req.Tools) || isNonEmptyJSON(req.Functions) || isNonEmptyJSON(req.ToolChoice) ||
+		isNonEmptyJSON(req.FunctionCall) || isNonEmptyJSON(req.ParallelToolCalls) {
+		return "", nil, errors.New("native tool fields are not supported; use the OMP client text dialect")
+	}
+	if len(req.Messages) == 0 {
+		return "", nil, errors.New("messages are required")
+	}
+	type turn struct {
+		role string
+		text string
+	}
+	turns := make([]turn, 0, len(req.Messages))
+	var files []gemini.FileData
+	imageIndex := 0
+	for _, msg := range req.Messages {
+		if isNonEmptyJSON(msg.ToolCalls) || isNonEmptyJSON(msg.FunctionCall) || isNonEmptyJSON(msg.ToolCallID) {
+			return "", nil, errors.New("native tool history is not supported; use client-encoded tool history")
+		}
+		var role string
+		switch msg.Role {
+		case "system", "developer":
+			role = "system"
+		case "user":
+			role = "user"
+		case "assistant":
+			role = "assistant"
+		default:
+			return "", nil, fmt.Errorf("unsupported text dialect role %q", msg.Role)
+		}
+		text, msgFiles, err := decodeChatContent(role, msg.Content, &imageIndex)
+		if err != nil {
+			return "", nil, err
+		}
+		files = append(files, msgFiles...)
+		if msg.Name != "" && text != "" {
+			text = msg.Name + ": " + text
+		}
+		turns = append(turns, turn{role: role, text: text})
+	}
+	if len(turns) == 1 && turns[0].role == "user" {
+		return turns[0].text, files, nil
+	}
+	var builder strings.Builder
+	index := 0
+	for index < len(turns) && turns[index].role == "system" {
+		if text := strings.TrimSpace(turns[index].text); text != "" {
+			builder.WriteString(text)
+			builder.WriteString("\n\n")
+		}
+		index++
+	}
+	for ; index < len(turns); index++ {
+		builder.WriteString("<|im_start|>")
+		builder.WriteString(turns[index].role)
+		builder.WriteByte('\n')
+		builder.WriteString(turns[index].text)
+		builder.WriteString("<|im_end|>\n")
+	}
+	builder.WriteString("<|im_start|>assistant\n")
+	return builder.String(), files, nil
+}

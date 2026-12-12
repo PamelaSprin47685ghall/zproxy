@@ -1,0 +1,514 @@
+// Remote Gemini Web provider: OMP owns accounts, refresh, model discovery,
+// routing, and usage; the slim static Go worker owns only the upstream
+// Mag1cFall/Gemini-Web2API protocol layer. OMP's client owns the XML tool
+// dialect (never the upstream tool-calling bridge).
+import { createHash, randomUUID } from "node:crypto";
+import { seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { recordGatewayUsage } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
+import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { descriptorFor, serializeRecipe } from "./contract.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
+import {
+  GEMINI_WEB_PROVIDER,
+  createGeminiWebOAuthProvider,
+  decodeGeminiWebCredential,
+  encodeGeminiWebCredential,
+  geminiWebHandle,
+} from "./gemini-web-auth.mjs";
+import { createGeminiWebWorker, defaultGeminiWebBinary, hasGeminiWebBinary } from "./gemini-web-worker.mjs";
+import { admit, framed, rejectedResponse, timeoutRead, usageTap } from "./remote-handoff.mjs";
+import { createUsageTap } from "./router/router.mjs";
+import { rebuildResponse, transformSseStream } from "./shim/sse.mjs";
+import { createTextDialectGuard, prepareTextDialectRequest } from "./text-dialect.mjs";
+import { traceContext } from "./trace.mjs";
+
+const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
+const SOURCE_ID = "zproxy-gemini-web";
+const DEFAULT_MAX_OUTPUT_TOKENS = 65536;
+const DEFAULT_CONTEXT_WINDOW = 32768;
+
+function failureResponse(status, message, { type, retryAfter } = {}) {
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
+  if (typeof retryAfter === "string" && retryAfter.length <= 128) headers.set("retry-after", retryAfter);
+  const errorType = type ?? (status === 401 ? "authentication_error" : status === 429 ? "insufficient_quota" : status < 500 ? "invalid_request_error" : "upstream_error");
+  return new Response(JSON.stringify({ error: { type: errorType, message } }), { status, headers });
+}
+
+function guardDialectStream(response) {
+  const guard = createTextDialectGuard();
+  return rebuildResponse(response, transformSseStream(response.body, {
+    onFrame(frame, emit) {
+      guard.check(frame);
+      emit(frame.raw + "\n\n");
+    },
+    onFlush() { guard.finish(); },
+  }));
+}
+
+function normalizeGeminiWebConfig(value) {
+  if (value === undefined) return { mode: "auto", proxy: "", binary: defaultGeminiWebBinary() };
+  if (typeof value === "boolean") {
+    return { mode: value ? "on" : "off", proxy: "", binary: defaultGeminiWebBinary() };
+  }
+  return {
+    mode: value.enabled === false ? "off" : "on",
+    proxy: value.proxy ?? "",
+    binary: value.binary ?? defaultGeminiWebBinary(),
+  };
+}
+
+function toModelSpec(entry, accountAccess) {
+  const levels = Array.isArray(entry.thinkingLevels) ? entry.thinkingLevels.filter(Boolean) : [];
+  const contextWindow = Number.isInteger(entry.contextWindow) && entry.contextWindow > 0
+    ? entry.contextWindow
+    : DEFAULT_CONTEXT_WINDOW;
+  const spec = {
+    id: entry.id,
+    name: entry.displayName || entry.id,
+    api: "openai-completions",
+    baseUrl: "https://gemini.google.com",
+    reasoning: levels.length > 0,
+    input: ["text", "image"],
+    supportsTools: false,
+    contextWindow,
+    maxTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  if (levels.length > 0) {
+    spec.thinking = {
+      efforts: levels,
+      defaultEffort: levels.includes("medium") ? "medium" : levels[0],
+    };
+  }
+  if (accountAccess && Object.keys(accountAccess).length > 0) {
+    spec.accountAccess = accountAccess;
+  }
+  return spec;
+}
+
+export function createRemoteGeminiWeb({
+  config,
+  storage,
+  registry,
+  resolveModel,
+  observeTurn = () => ({}),
+  worker: injectedWorker,
+}) {
+  const settings = normalizeGeminiWebConfig(config.geminiWeb);
+  let worker = injectedWorker;
+  const ownWorker = !injectedWorker;
+  const seenCookieVersion = new Map();
+  let registered = false;
+  let closed = false;
+
+  const activeRows = () => storage.credentials.list(GEMINI_WEB_PROVIDER)
+    .filter(row => !row.disabledCause && row.credential?.type === "oauth");
+
+  const isEnabled = () => {
+    if (closed || settings.mode === "off") return false;
+    if (settings.mode === "on") return true;
+    return activeRows().length > 0 && (Boolean(worker) || hasGeminiWebBinary(settings.binary));
+  };
+
+  const getWorker = () => {
+    if (closed) throw new Error("Gemini Web bridge is closed.");
+    if (!worker) {
+      worker = createGeminiWebWorker({
+        binary: settings.binary,
+        onExit: () => {
+          if (!closed) {
+            process.stderr.write("zproxy-gemini-web worker exited unexpectedly; it will restart on the next request.\n");
+            worker = undefined;
+            seenCookieVersion.clear();
+          }
+        },
+      });
+    }
+    return worker;
+  };
+
+  const oauthProvider = createGeminiWebOAuthProvider({ getWorker, proxy: settings.proxy });
+
+  const persistRowUpdate = async (row, patch) => {
+    if (closed) return;
+    const upsertOAuth = storage.credentials.upsertOAuth;
+    const upsert = storage.credentials.upsert;
+    if (typeof upsertOAuth !== "function" && typeof upsert !== "function") return;
+    const current = storage.credentials.list(GEMINI_WEB_PROVIDER).find(item => item.id === row.id && !item.disabledCause);
+    if (!current || current.credential?.type !== "oauth") return;
+    let decoded;
+    try { decoded = decodeGeminiWebCredential(current.credential); } catch { return; }
+    const next = {
+      type: "oauth",
+      ...encodeGeminiWebCredential({
+        cookies: patch.cookies?.length ? patch.cookies : decoded.cookies,
+        email: patch.email || current.credential.email,
+        accountId: current.credential.accountId,
+        tier: patch.tier || current.credential.tier,
+        authUser: decoded.authUser,
+        language: decoded.language,
+        chrome: decoded.chrome,
+        rotatedAt: patch.rotatedAt ?? (patch.cookies?.length ? Date.now() : decoded.rotatedAt),
+        contextWindow: patch.contextWindow ?? current.credential.contextWindow,
+        models: patch.models ?? current.credential.models,
+        expires: patch.expires ?? current.credential.expires,
+      }),
+    };
+    try {
+      if (typeof upsertOAuth === "function") {
+        await upsertOAuth.call(storage.credentials, GEMINI_WEB_PROVIDER, next);
+      } else {
+        await upsert.call(storage.credentials, GEMINI_WEB_PROVIDER, next);
+      }
+    } catch {}
+  };
+
+  const syncRotatedCookies = async (row, handle) => {
+    if (closed || !row || !worker) return;
+    try {
+      const snapshot = await worker.cookies(handle);
+      const version = Number(snapshot?.cookieVersion ?? 0);
+      if (version > (seenCookieVersion.get(handle) ?? 0) && Array.isArray(snapshot?.cookies) && snapshot.cookies.length) {
+        seenCookieVersion.set(handle, version);
+        await persistRowUpdate(row, { cookies: snapshot.cookies, rotatedAt: Date.now() });
+      }
+    } catch {}
+  };
+
+  // Follow upstream accounts.Manager: warm up real worker clients asynchronously
+  // at gateway startup when online networking is permitted so Init/Rotate/telemetry
+  // finish before the first user chat request arrives.
+  const warmupAccounts = async rows => {
+    if (closed || injectedWorker || config.discovery === "offline") return;
+    for (const row of rows) {
+      if (closed) return;
+      let decoded;
+      try { decoded = decodeGeminiWebCredential(row.credential); } catch { continue; }
+      try {
+        const handle = geminiWebHandle(row.credential, row.id);
+        const reply = await getWorker().models({
+          account: { handle, ...decoded, proxy: settings.proxy },
+          refresh: false,
+        });
+        if (!closed && Number(reply?.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0) && Array.isArray(reply?.cookies) && reply.cookies.length) {
+          seenCookieVersion.set(handle, Number(reply.cookieVersion));
+          await persistRowUpdate(row, {
+            cookies: reply.cookies,
+            rotatedAt: Date.now(),
+            email: reply.email,
+            tier: reply.tier,
+            contextWindow: reply.contextWindow,
+            models: Array.isArray(reply.models) && reply.models.length ? reply.models : undefined,
+          });
+        }
+      } catch {}
+    }
+  };
+
+  if (settings.mode === "on" && !worker && !hasGeminiWebBinary(settings.binary)) {
+    throw new Error(`Gemini Web is enabled in remote.json, but ${settings.binary} is missing. Run python3 scripts/prepare-gemini-web.py first.`);
+  }
+
+  const refresh = async () => {
+    if (!isEnabled()) {
+      if (registered) {
+        registry.unregisterProvider(GEMINI_WEB_PROVIDER);
+        unregisterOAuthProvider(GEMINI_WEB_PROVIDER);
+        registered = false;
+      }
+      return;
+    }
+    registerOAuthProvider({ ...oauthProvider, sourceId: SOURCE_ID });
+    registered = true;
+
+    const rows = activeRows();
+    if (rows.length === 0) {
+      registry.registerProvider(GEMINI_WEB_PROVIDER, {
+        api: "openai-completions",
+        baseUrl: "https://gemini.google.com",
+        models: [],
+        oauth: oauthProvider,
+      }, SOURCE_ID);
+      return;
+    }
+
+    const byId = new Map();
+    const accessById = new Map();
+    const pendingWarmup = [];
+
+    for (const row of rows) {
+      let decoded;
+      try { decoded = decodeGeminiWebCredential(row.credential); } catch { continue; }
+      const cached = Array.isArray(row.credential.models) ? row.credential.models : [];
+      const shouldDiscover = config.discovery === "online"
+        || (config.discovery === "online-if-uncached" && cached.length === 0);
+
+      let discovered = cached;
+      if (shouldDiscover) {
+        try {
+          const handle = geminiWebHandle(row.credential, row.id);
+          const reply = await getWorker().models({
+            account: { handle, ...decoded, proxy: settings.proxy },
+            refresh: config.discovery === "online",
+          });
+          if (Array.isArray(reply?.models) && reply.models.length > 0) {
+            discovered = reply.models;
+            const changedVersion = Number(reply.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0);
+            if (Number(reply.cookieVersion ?? 0) > 0) seenCookieVersion.set(handle, Number(reply.cookieVersion));
+            await persistRowUpdate(row, {
+              cookies: reply.cookies,
+              rotatedAt: changedVersion ? Date.now() : decoded.rotatedAt,
+              email: reply.email,
+              tier: reply.tier,
+              contextWindow: reply.contextWindow,
+              models: reply.models,
+            });
+          }
+        } catch (error) {
+          process.stderr.write(`zproxy-gemini-web discovery warning for account ${row.id}: ${extractErrorText(error?.message ?? String(error), 200)}\n`);
+        }
+      } else {
+        pendingWarmup.push(row);
+      }
+
+      const accountKey = oauthAccountKey(row.credential);
+      for (const entry of discovered) {
+        if (!entry?.id) continue;
+        const existing = byId.get(entry.id);
+        if (!existing || (entry.contextWindow ?? 0) > (existing.contextWindow ?? 0)) {
+          byId.set(entry.id, entry);
+        }
+        if (accountKey) {
+          let map = accessById.get(entry.id);
+          if (!map) { map = {}; accessById.set(entry.id, map); }
+          map[accountKey] = { available: true };
+        }
+      }
+    }
+
+    const models = [...byId.values()].map(entry => toModelSpec(entry, accessById.get(entry.id)));
+    registry.registerProvider(GEMINI_WEB_PROVIDER, {
+      api: "openai-completions",
+      baseUrl: "https://gemini.google.com",
+      models,
+      oauth: oauthProvider,
+    }, SOURCE_ID);
+
+    if (pendingWarmup.length > 0) {
+      void warmupAccounts(pendingWarmup);
+    }
+  };
+
+  const handle = async (request, scope) => {
+    if (!isEnabled()) return undefined;
+    const body = await request.clone().json();
+    const model = resolveModel(body.model);
+    if (!model || model.provider !== GEMINI_WEB_PROVIDER) return undefined;
+    if (scope.completionPath === "/v1/completions") {
+      return failureResponse(400, "Gemini Web requires chat completions (/v1/chat/completions).");
+    }
+    if (!scope.allows(model)) return failureResponse(403, "The model is not allowed.");
+
+    let outgoing;
+    try { outgoing = prepareTextDialectRequest(body, model, scope.name); }
+    catch (error) { return failureResponse(400, error.message); }
+
+    let bufferedRecipe;
+    if (body.stream !== true) {
+      try {
+        // Client owns the XML tool dialect; disable native tool markup healing.
+        bufferedRecipe = serializeRecipe(descriptorFor({ ...model, compat: { streamMarkupHealingPattern: null } }));
+      } catch {
+        return failureResponse(502, "The Gemini Web model cannot be decoded locally.");
+      }
+    }
+
+    const keyHash = createHash("sha256").update(JSON.stringify([model.id, body.prompt_cache_key ?? body.messages?.[0]])).digest("hex");
+    const session = scope.credentialSessionId(GEMINI_WEB_PROVIDER, keyHash);
+    const initial = await registry.getApiKeyWithCredentialForProvider(GEMINI_WEB_PROVIDER, session, {
+      modelId: model.id, baseUrl: model.baseUrl, signal: request.signal,
+    });
+    if (!initial?.apiKey) {
+      return failureResponse(401, "No signed-in Gemini Web account is configured. Run gemini-web-login.mjs to sign in with your browser.");
+    }
+
+    const metaByKey = new Map();
+    const remember = entry => {
+      if (entry && typeof entry === "object" && typeof entry.apiKey === "string") {
+        metaByKey.set(entry.apiKey, entry);
+      }
+      return entry;
+    };
+    remember(initial);
+    const resolveKey = registry.resolver(model, session);
+    const resolver = seedApiKeyResolver(initial, async context => remember(await resolveKey(context)));
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(request.signal.reason);
+    if (request.signal.aborted) onAbort();
+    else request.signal.addEventListener("abort", onAbort, { once: true });
+    const release = scope.retain();
+    let finished = false;
+    let activeRow;
+    let activeHandle;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      controller.abort();
+      request.signal.removeEventListener("abort", onAbort);
+      release();
+      if (activeRow && activeHandle) void syncRotatedCookies(activeRow, activeHandle);
+    };
+
+    const observer = observeTurn(model);
+    const trace = traceContext.getStore();
+    trace?.write("resolved_route", {
+      model: body.model, provider: model.provider, api: model.api,
+      upstreamModel: model.id, rawHandoffEligible: false,
+    });
+
+    let failure;
+    try {
+      const response = await withAuth(resolver, async apiKey => {
+        const meta = metaByKey.get(apiKey);
+        const row = meta?.credentialId != null
+          ? storage.credentials.list(GEMINI_WEB_PROVIDER).find(item => item.id === meta.credentialId)
+          : activeRows().find(item => item.credential?.access === apiKey);
+        const decoded = decodeGeminiWebCredential(apiKey);
+        const handleId = geminiWebHandle(row?.credential ?? meta?.oauthIdentity ?? { accountId: session }, row?.id ?? meta?.credentialId);
+        activeRow = row;
+        activeHandle = handleId;
+
+        const deadline = setTimeout(() => controller.abort(new Error("The Gemini Web request timed out.")), config.headerTimeoutMs);
+        try {
+          observer.onContact?.(new URL("https://gemini.google.com/"));
+          trace?.write("upstream_request", { url: "unix://zproxy-gemini-web/chat", method: "POST", model: model.id });
+          let reply = await getWorker().chat({
+            account: { handle: handleId, ...decoded, proxy: settings.proxy },
+            model: model.id,
+            messages: outgoing.messages,
+            ...(outgoing.reasoning_effort ? { reasoning_effort: outgoing.reasoning_effort } : {}),
+            include_usage: outgoing.stream_options?.include_usage === true || body.stream !== true,
+          }, { signal: controller.signal });
+
+          if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
+            if (reply.body) reply = guardDialectStream(reply);
+            const checked = await admit(reply, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
+            if (checked.error) reply = checked.error;
+            else reply = checked.response;
+          }
+          if (reply.ok) {
+            if (!/text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
+              await reply.body?.cancel();
+              throw new Error("The Gemini Web worker did not return an event stream.");
+            }
+            // Persist any initial ensureInit cookie rotation immediately on admission
+            // so restarts never lose a newly minted __Secure-1PSIDTS.
+            if (row) void syncRotatedCookies(row, handleId);
+            return reply;
+          }
+          if (row) void syncRotatedCookies(row, handleId);
+          const rejected = await rejectedResponse(reply, controller.signal, config.headerTimeoutMs);
+          const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
+          const type = reply.status === 401 ? "authentication_error"
+            : reply.status === 429 ? "insufficient_quota"
+              : reply.status < 500 ? "invalid_request_error" : "upstream_error";
+          failure = { status: reply.status, type, retryAfter: reply.headers.get("retry-after"), ...(detail ? { detail } : {}) };
+          throw Object.assign(new Error(detail || rejected.text), { status: reply.status, headers: reply.headers });
+        } finally {
+          clearTimeout(deadline);
+        }
+      }, { signal: controller.signal, isAuthError: error => [401, 403, 429].includes(error?.status) });
+
+      const recordUsage = usage => {
+        usage.cost = calculateCost(model, usage);
+        recordGatewayUsage(storage, model, { installId: scope.name, app: "zproxy" }, usage);
+      };
+
+      if (bufferedRecipe) {
+        const headers = new Headers({ "x-zproxy-decode": "1" });
+        for (const name of SAFE_HEADERS) if (response.headers.has(name)) headers.set(name, response.headers.get(name));
+        const alias = typeof body.model === "string" && Buffer.byteLength(body.model) <= 128
+          && !/[\u0000-\u001f\u007f-\u009f]/u.test(body.model) ? body.model : "";
+        const metadata = {
+          decoder: "omp-response", version: 2, modelAlias: alias,
+          requestId: trace?.requestId ?? randomUUID().replaceAll("-", ""), attempt: 1,
+          isStreaming: false, recipe: bufferedRecipe,
+        };
+        try {
+          const stream = framed(metadata, response.body, finish, controller.signal,
+            config.idleTimeoutMs, usageTap(recordUsage, "openai-completions"));
+          return new Response(stream, { status: response.status, headers });
+        } catch (error) {
+          await response.body?.cancel().catch(() => {});
+          throw error;
+        }
+      }
+
+      const observed = createUsageTap(response, {
+        onUsage(value) {
+          const usage = {
+            input: value.uncachedInput ?? 0, output: value.output ?? 0, cacheRead: value.cachedInput ?? 0,
+            cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          };
+          usage.totalTokens = usage.input + usage.output + usage.cacheRead;
+          recordUsage(usage);
+        },
+      });
+      const headers = new Headers({ "x-zproxy-passthrough": "1" });
+      for (const name of SAFE_HEADERS) if (response.headers.has(name)) headers.set(name, response.headers.get(name));
+      if (!observed.body) { finish(); return new Response(null, { status: response.status, headers }); }
+      const reader = observed.body.getReader();
+      return new Response(new ReadableStream({
+        async pull(target) {
+          try {
+            const item = await timeoutRead(reader, config.idleTimeoutMs, controller.signal);
+            if (item.done) { reader.releaseLock(); finish(); target.close(); }
+            else target.enqueue(item.value);
+          } catch {
+            finish();
+            try { await reader.cancel(); } catch {}
+            try { reader.releaseLock(); } catch {}
+            target.error(new Error("The Gemini Web response stopped."));
+          }
+        },
+        async cancel(reason) {
+          finish();
+          try { await reader.cancel(reason); } finally { try { reader.releaseLock(); } catch {} }
+        },
+      }, { highWaterMark: 0 }), { status: response.status, headers });
+    } catch (error) {
+      finish();
+      const status = failure?.status >= 400 && failure.status <= 599
+        ? failure.status
+        : (error?.status >= 400 && error.status <= 599 ? error.status : 502);
+      const detail = failure?.detail
+        || (error instanceof Error && error.message ? extractErrorText(error.message, MAX_ERROR_DETAIL_CHARS) : "")
+        || "The Gemini Web request failed.";
+      return failureResponse(status, detail, { type: failure?.type, retryAfter: failure?.retryAfter });
+    }
+  };
+
+  return {
+    refresh,
+    handle,
+    oauthProvider,
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (registered) {
+        try { registry.unregisterProvider(GEMINI_WEB_PROVIDER); } catch {}
+        try { unregisterOAuthProvider(GEMINI_WEB_PROVIDER); } catch {}
+        registered = false;
+      }
+      seenCookieVersion.clear();
+      if (ownWorker && worker) {
+        const current = worker;
+        worker = undefined;
+        await current.close();
+      }
+    },
+  };
+}
