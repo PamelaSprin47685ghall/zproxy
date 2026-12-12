@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkedResponse, createRemoteGateway } from "./remote.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
+import { decodeUpstream } from "./local-codec.mjs";
 import { createInbandScanner, encodeInbandToolHistory, renderInbandToolPrompt, wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -305,7 +306,7 @@ test("text dialect requests cannot activate native tools or fall back to another
   for (const patch of [
     { tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }] },
     { messages: [{ role: "tool", content: "result", tool_call_id: "call_fixture" }] },
-    { stream: false },
+    { stream: "false" },
   ]) {
     const response = await invoke({ model: "fixture-dialect/dialect", stream: true,
       messages: [{ role: "user", content: "fixture" }], ...patch });
@@ -382,4 +383,29 @@ test("a truncated text stream cannot finish as a successful completion", async (
     expect(response.status).toBe(502);
     await response.arrayBuffer();
   }
+});
+
+
+test("buffered dialect chat uses the existing local decoder and preserves XML as text", async () => {
+  const request = { model: "fixture-dialect/dialect", stream: false,
+    messages: [{ role: "user", content: "fixture" }] };
+  const response = await invoke(request);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("x-zproxy-decode")).toBe("1");
+  expect(response.headers.has("x-zproxy-passthrough")).toBe(false);
+  expect(seen.body.stream).toBe(true);
+  expect(seen.body.stream_options).toEqual({ include_usage: true });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const size = new DataView(bytes.buffer).getUint32(0);
+  const metadata = JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4)));
+  expect(metadata).toMatchObject({ decoder: "omp-response", version: 2, isStreaming: false });
+  expect(metadata.recipe).not.toContain("server-dialect-key");
+  const decoded = await decodeUpstream({ path: "/v1/chat/completions", request, metadata,
+    recipe: metadata.recipe, status: response.status, headers: [...response.headers],
+    body: new Response(bytes.subarray(size + 4)).body });
+  expect(decoded.status).toBe(200);
+  const answer = await decoded.json();
+  expect(answer.choices[0].message.content).toBe(dialectDeltas.join(""));
+  expect(answer.choices[0].message).not.toHaveProperty("tool_calls");
+  expect(answer.choices[0].finish_reason).toBe("stop");
 });

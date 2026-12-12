@@ -58,6 +58,7 @@ def run(binary, omp_dir, timeout):
     nickname = "OMP smoke 用户"
     release = threading.Event()
     finish_stream = threading.Event()
+    dialect_release = threading.Event()
     origin_finished = threading.Event()
     failures = queue.Queue()
     raw_bytes = [0]
@@ -82,6 +83,12 @@ def run(binary, omp_dir, timeout):
     original = {"model": "fixture-alias", "messages": [{"role": "user", "content": "stream-smoke " + "context " * 8192}], "stream": True, "stream_options": {"include_usage": True}}
     request_bytes = json.dumps(original, separators=(",", ":")).encode()
     legacy_bytes = b'{"model":"fixture-alias","prompt":"legacy-smoke","stream":false}'
+    dialect_parts = ['<invoke name="read"><parameter name="path">', '示例.txt', '</parameter></invoke>']
+    dialect_history = [
+        {"role": "system", "content": "<tools>fixture</tools>"},
+        {"role": "assistant", "content": '<invoke name="read"><parameter name="path">old.txt</parameter></invoke>'},
+        {"role": "user", "content": "<tool_response>fixture result & < >\n</tool_response>"},
+    ]
     followup_bytes = b""
 
     def remaining(limit=10):
@@ -156,6 +163,29 @@ def run(binary, omp_dir, timeout):
             for secret in (password, user_uuid, caller_key):
                 require(secret not in str(self.headers), "A caller credential reached the upstream.")
             body = self.body()
+            if body.get("model") == "dialect-model":
+                require(self.path == "/v1/chat/completions" and body.get("stream") is True,
+                        "The dialect did not request the ordinary upstream SSE interface.")
+                require(body["messages"][:-1] == dialect_history, "The text history changed.")
+                require("tools" not in body and "tool_choice" not in body,
+                        "Native tool fields reached the text endpoint.")
+                require(body.get("user") != "caller-selected-user" and len(body.get("user", "")) == 64,
+                        "The dialect did not scope the upstream identity.")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Set-Cookie", "provider=" + provider_key)
+                self.end_headers()
+                for index, content in enumerate(dialect_parts):
+                    self.chunk(frame({"id": "chatcmpl-dialect", "object": "chat.completion.chunk",
+                                      "model": "dialect-model", "choices": [{"index": 0,
+                                      "delta": {"content": content}, "finish_reason": None}]}))
+                    if index == 0 and body["messages"][-1]["content"] == "dialect-stream":
+                        require(dialect_release.wait(remaining(20)), "Dialect text was buffered before EOF.")
+                self.chunk(terminal)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
             require(body.get("model") == "model", "The remote model alias was not resolved.")
             require(body.get("stream") is True, "The remote OMP adapter did not request the raw stream.")
             contents = body.get("input") if self.path == "/v1/responses" else body.get("messages")
@@ -339,6 +369,11 @@ def run(binary, omp_dir, timeout):
             "api": "openai-completions", "apiKey": provider_key,
             "models": [{"id": "model", "name": "Fixture", "reasoning": True, "input": ["text"], "contextWindow": 8192,
                         "maxTokens": 1024, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]},
+            "fixture-dialect": {"baseUrl": f"http://127.0.0.1:{origin.server_port}/v1",
+                "api": "openai-completions", "apiKey": provider_key,
+                "models": [{"id": "dialect-model", "name": "Dialect fixture", "reasoning": False,
+                    "input": ["text"], "contextWindow": 8192, "maxTokens": 1024,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]},
             "muse-code": {"baseUrl": f"http://127.0.0.1:{origin.server_port}/v1", "api": "openai-responses",
                 "apiKey": json.dumps({"oauthAccessToken": provider_key, "apiKey": provider_key}),
                 "models": [{"id": "model", "name": "Muse fixture", "reasoning": True, "input": ["text"],
@@ -346,7 +381,8 @@ def run(binary, omp_dir, timeout):
         provider, model_id = "fixture", "model"
         config.write_text(json.dumps({"version": 1, "authDatabase": str(directory / "auth.db"), "modelsFile": str(models),
                                      "modelCache": str(directory / "models.db"), "discovery": "offline",
-                                     "aliases": {"fixture-alias": f"{provider}/{model_id}"}}))
+                                     "aliases": {"fixture-alias": f"{provider}/{model_id}"},
+                                     "textDialectProviders": ["fixture-dialect"]}))
         models.chmod(0o600)
         config.chmod(0o600)
         try:
@@ -591,6 +627,38 @@ def run(binary, omp_dir, timeout):
                             received.extend(line)
                         bypass_release.set()
                         require(b"[DONE]" in response.read(65537), "Bypass response did not complete.")
+            phase = "checking text dialect streaming and local buffered conversion"
+            for stream in (True, False):
+                body = json.dumps({"model": "fixture-dialect/dialect-model", "stream": stream,
+                                   "messages": dialect_history + [{"role": "user", "content":
+                                       "dialect-stream" if stream else "dialect-buffered"}],
+                                   "tools": [], "tool_choice": "none", "user": "caller-selected-user"}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    require(response.status == 200, f"Dialect completion returned {response.status}.")
+                    safe_headers(response)
+                    if stream:
+                        received = bytearray()
+                        while b"<invoke" not in received:
+                            line = response.readline(65537)
+                            require(line and len(received) + len(line) < 65536, "No early XML delta.")
+                            received.extend(line)
+                        dialect_release.set()
+                        received.extend(response.read(65537))
+                        require(b"data: [DONE]" in received, "Dialect SSE did not finish.")
+                        events = [json.loads(line[6:]) for line in received.splitlines()
+                                  if line.startswith(b"data: {")]
+                        text = "".join(choice.get("delta", {}).get("content", "")
+                                       for event in events for choice in event.get("choices", []))
+                    else:
+                        value = json.loads(response.read(65537))
+                        choice = value["choices"][0]
+                        require("tool_calls" not in choice["message"], "The local codec took ownership of tools.")
+                        require(choice["finish_reason"] == "stop", "Buffered dialect stop reason changed.")
+                        text = choice["message"]["content"]
+                    require(text == "".join(dialect_parts), "XML or Unicode changed across the tunnel.")
+            require(failures.empty(), "The dialect fixture reported a failure.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)
@@ -611,6 +679,7 @@ def run(binary, omp_dir, timeout):
         finally:
             release.set()
             finish_stream.set()
+            dialect_release.set()
             legacy_ready.set()
             for process in reversed(processes):
                 stop(process)

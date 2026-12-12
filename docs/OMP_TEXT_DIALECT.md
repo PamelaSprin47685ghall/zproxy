@@ -1,6 +1,6 @@
 # OMP-owned text dialect 接入指南
 
-该功能使用已经获授权的 OpenAI 兼容文本服务。工具渲染、结果编码、解析与审批属于调用端 OMP，zproxy 只传输文本和检查 SSE 外层协议。没有浏览器登录、私有网页协议、自动换号、配额规避或上游工具模拟逻辑。
+该功能使用已经获授权的 OpenAI 兼容文本服务。它不是 Gemini Web 登录或私有网页协议的实现；参见 [TODO](../TODO.md)。工具渲染、结果编码、解析与审批属于调用端 OMP，zproxy 只传输文本和检查 SSE 外层协议。没有浏览器登录、私有网页协议、自动换号、配额规避或上游工具模拟逻辑。
 
 ## 远端
 
@@ -66,4 +66,4 @@ tools:
 - 不需要外部账号的测试：在 plugins/omp 目录运行 bin/bun test ./text-dialect.test.mjs ./remote-passthrough.test.mjs --timeout 30000。
 - 在自有、已授权的实际端点上，用普通文本请求及只读、无副作用的测试任务确认工具定义、XML 历史和返回文字保真，再验证取消和服务端限流状态。
 - 遇到 400 时先确认本地确实在使用 owned dialect；请求不得含原生 tools 或原生工具结果消息。401/403/429 应修正授权或等待服务恢复，而不是重试、换号或模拟其他客户端。
-- 当前限制：文本输入、流式 chat、单一 choice。不支持图片、旧 completions 或非流式调用。服务返回原生工具事件时失败；流结束至少需要 finish_reason 或 [DONE]。zproxy 不判定 XML 内容的语义或授权，调用端必须保留正常的参数验证和工具审批。
+- 当前支持：单一 choice 的 chat completions。上游始终 SSE；非流式回复在调用端原有 decoder 中转换为 JSON。声明 image 输入的模型可以接收 user 消息中的 PNG/JPEG/WebP/GIF 内联图片，每张最多 4 MiB，并受整个请求上限约束；不获取远程图片 URL 或本地文件。旧 completions 不支持。服务返回原生工具事件时失败；流结束至少需要 finish_reason 或 [DONE]。zproxy 不判定 XML 内容的语义或授权，调用端必须保留正常的参数验证和工具审批。

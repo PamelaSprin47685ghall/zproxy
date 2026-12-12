@@ -38,10 +38,10 @@ test("scopes session keys and never forwards caller authority or user identity",
   assert.equal(Object.hasOwn(a, "apiKey"), false);
 });
 
-test("rejects native calls, incompatible history and non-streaming requests", () => {
+test("rejects native calls, incompatible history and invalid stream options", () => {
   for (const patch of [
     { tools: [{ type: "function" }] }, { functions: [{}] }, { tool_choice: "auto" },
-    { parallel_tool_calls: true }, { function_call: "auto" }, { stream: false }, { n: 2 },
+    { parallel_tool_calls: true }, { function_call: "auto" }, { stream: "false" }, { n: 2 },
     { messages: [{ role: "tool", content: "result" }] },
     { messages: [{ role: "assistant", content: null, tool_calls: [{}] }] },
     { messages: [{ role: "user", content: [{ type: "image_url", image_url: {} }] }] },
@@ -95,4 +95,32 @@ test("keeps initial errors for admission and refuses late errors without their d
   late.check(choice({ content: "hello" }));
   assert.throws(() => late.check(frame({ error: { message: "private fixture details" } })),
     { message: "The text dialect provider failed after output." });
+});
+
+
+test("requests upstream SSE for buffered clients without guessing usage", () => {
+  for (const stream of [false, undefined]) {
+    const result = prepare({ ...request, stream });
+    assert.equal(result.stream, true);
+    assert.deepEqual(result.stream_options, { include_usage: true });
+    assert.deepEqual(result.messages, messages);
+  }
+});
+
+test("accepts only bounded inline user images for an image-capable model", () => {
+  const image = { type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=", detail: "auto" } };
+  const input = { ...request, messages: [{ role: "user", content: [{ type: "text", text: "fixture" }, image] }] };
+  const capable = { ...model, input: ["text", "image"] };
+  assert.deepEqual(prepareTextDialectRequest(input, capable, "user-a").messages, input.messages);
+  assert.throws(() => prepare(input));
+  for (const url of ["https://example.invalid/a.png", "file:///tmp/fixture.png",
+    "data:image/svg+xml;base64,aGVsbG8=", "data:image/png;base64,abc",
+    "data:image/png;base64," + "A".repeat(4 * 1024 * 1024 * 2)]) {
+    assert.throws(() => prepareTextDialectRequest({ ...input, messages: [
+      { role: "user", content: [{ ...image, image_url: { url } }] },
+    ] }, capable, "user-a"));
+  }
+  assert.throws(() => prepareTextDialectRequest({ ...input, messages: [
+    { role: "assistant", content: [image] },
+  ] }, capable, "user-a"));
 });

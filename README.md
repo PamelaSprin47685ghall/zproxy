@@ -234,7 +234,7 @@ zproxy 保留其核心职责：本地到服务器的压缩隧道与 HTTP/1.1 式
 "textDialectProviders": ["text-backend"]
 ```
 
-这项配置独立于 `passthroughProviders`。仅支持直接选择自定义 provider，不支持 OAuth/数据库账户池、特殊 transport 或 `lazy/*` 路由。上游必须使用 HTTPS 或 loopback HTTP；禁止重定向和在上游拒绝后自动重试。文本请求在远端检查，原生工具请求和结果一律报错，空工具列表及 `tool_choice: none` 等中性字段不转发。工具历史的 XML/文本原样通过，不新增工具解析器。响应按有界 SSE 事件检查；若上游返回结构化工具调用、非法事件、输出后错误或无终止标志的断流则失败，不生成伪造的正常结束事件。客户端始终拥有工具执行权。发往上游的会话标识按已认证用户和模型派生，但有状态上游还必须尊重这些标识；不能因此假设任意上游都隔离会话。推荐无状态、完整历史的端点。当前仅支持流式 chat 和文本内容（不含图片、非流式或旧 completions）。
+这项配置独立于 `passthroughProviders`。仅支持直接选择自定义 provider，不支持 OAuth/数据库账户池、特殊 transport 或 `lazy/*` 路由。上游必须使用 HTTPS 或 loopback HTTP；禁止重定向和在上游拒绝后自动重试。文本请求在远端检查，原生工具请求和结果一律报错，空工具列表及 `tool_choice: none` 等中性字段不转发。工具历史的 XML/文本原样通过，不新增工具解析器。响应按有界 SSE 事件检查；若上游返回结构化工具调用、非法事件、输出后错误或无终止标志的断流则失败，不生成伪造的正常结束事件。客户端始终拥有工具执行权。发往上游的会话标识按已认证用户和模型派生，但有状态上游还必须尊重这些标识；不能因此假设任意上游都隔离会话。推荐无状态、完整历史的端点。上游始终使用流式 chat；非流式调用通过现有本地 decoder 生成 JSON，不在远端累积回复。模型声明 image 输入时允许有界内联图片，不接受外部图片 URL。旧 completions 仍不支持。
 
 调用端 OMP 使用自己的 [XML dialect](https://github.com/can1357/oh-my-pi/blob/main/docs/toolconv/xml.md)。在本地 OMP 的会话配置或项目 overlay 中明确选择：
 
