@@ -192,9 +192,9 @@ export function chunkedResponse(response) {
   return ipcResponse(response, HEADER_NAMES);
 }
 
-export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker } = {}) {
+export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, enableAgyDiskGc = false } = {}) {
   const config = validateConfig(input);
-  await activateAgyFix();
+  await activateAgyFix(undefined, enableAgyDiskGc ? { conversationMaxAgeMs: 24 * 3600_000 } : undefined);
   let storage;
   let timer;
   let gateway;
@@ -410,7 +410,7 @@ async function main() {
   const text = await readFile(configPath, "utf8");
   if (utf8.encode(text).length > 1048576) throw new Error("The OMP server configuration exceeds its limit.");
   const config = validateConfig(JSON.parse(text), dirname(configPath));
-  const app = await createRemoteGateway(config);
+  const app = await createRemoteGateway(config, { enableAgyDiskGc: true });
   let stopping = false;
   let server;
   const stop = async () => {

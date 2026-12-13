@@ -24,3 +24,8 @@ Once `agy-fix` is linked, remove `PI_AGY_PATH=/usr/local/bin/agy-shim` from `~/.
 - `AGY_FIX_DEMOTE_SYSTEM=0` (or `AGY_SHIM_OFF=1`) — disable system-prompt demotion while keeping checkpoint/fork/chunking active.
 - `AGY_FIX_KEEP_OMP_SYSTEM=1` — opt out of stripping `omp`'s built-in system prompt (demote the full prompt instead of plugin-only delta).
 - `AGY_FIX_LOG=/path/to/file.log` — write one diagnostic line per rewrite.
+- `AGY_MAX_ACTIVE` (or `AGY_MAX_CONCURRENT`) — override maximum concurrent `agy` steps (auto-scaled from `os.totalmem()` by default, e.g. `3` on a 2 GiB VPS, `32` on ≥16 GiB hosts).
+- `AGY_MAX_LIVE` — override maximum resident `agy` subprocesses (`>= AGY_MAX_ACTIVE`; LRU evicts idle `end_turn` hosts first, then parked `toolUse` hosts).
+- `AGY_IDLE_STOP_MS` / `AGY_PARKED_STOP_MS` — override idle (`end_turn`) and abandoned parked (`toolUse`) subprocess retirement timeouts.
+- `AGY_MAX_TIP_TEXT_BYTES` — cap raw transcript text bytes retained in `tipRegistry` while keeping all SHA-256 digests intact.
+- `AGY_CONVERSATION_TTL_MS` — optional TTL (ms) for background cleanup of expired conversation DBs and superseded `agy` binaries (`0` disables; `zproxy` daemon defaults to 24h).

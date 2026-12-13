@@ -28,7 +28,7 @@ excludeDefaultComponents: true
 const INITIAL_CANCEL_DELAY_MS = 25;
 const CANCEL_RETRY_MS = 50;
 const POST_INGEST_DRAIN_MS = 30;
-const INGEST_CHUNK_TIMEOUT_MS = 10_000;
+const INGEST_CHUNK_TIMEOUT_MS = 30_000;
 const ACCOUNT_DISABLED_NOTICE =
 	/^\s*⚠\uFE0F?\s*This service has been disabled in this account for violation of Terms of Service\b/i;
 
@@ -124,6 +124,7 @@ export async function sendIngestChunk(
 		timeoutMs = INGEST_CHUNK_TIMEOUT_MS,
 		signal = null,
 		transportId = null,
+		ProviderHttpError = null,
 	} = {},
 ) {
 	if (signal?.aborted) {
@@ -191,6 +192,10 @@ export async function sendIngestChunk(
 
 		if (signal?.aborted) {
 			throw new ChunkIngestError("Chunk ingestion aborted");
+		}
+		const disabled = controller.consumeDisabledAccountNotice?.();
+		if (disabled) {
+			throw makeAccountDisabledError(disabled, ProviderHttpError);
 		}
 		if (response?.stopReason !== "cancelled") {
 			throw new ChunkIngestError(
@@ -305,6 +310,7 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 		beginIngest(cancelFn, transportId = null) {
 			ingesting = true;
 			sawOutputDuringIngest = false;
+			disabledAccountNotice = null;
 			ingestCancel = cancelFn;
 			activeIngestTransport = transportId;
 		},
@@ -329,6 +335,9 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 				typeof update.content.text === "string" &&
 				update.content.text.length > 0
 			) {
+				if (kind === "agent_message_chunk" && ACCOUNT_DISABLED_NOTICE.test(update.content.text)) {
+					disabledAccountNotice = update.content.text.trim();
+				}
 				sawOutputDuringIngest = true;
 				try {
 					ingestCancel?.();
@@ -609,6 +618,7 @@ export function wrapAcpConnection(
 						retryMs,
 						signal: stepSignal,
 						transportId,
+						ProviderHttpError,
 					});
 				}
 				await drainAfterIngest(sessionId);
@@ -637,6 +647,7 @@ export function wrapAcpConnection(
 							retryMs,
 							signal: stepSignal,
 							transportId,
+							ProviderHttpError,
 						});
 					}
 					await drainAfterIngest(sessionId);

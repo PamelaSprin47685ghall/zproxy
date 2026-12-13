@@ -28,6 +28,8 @@ import {
 	hashSessionScope,
 	stripThinkingMessages,
 } from "./tip-registry.mjs";
+import { computeProcessBudget, createProcessGovernor } from "./process-governor.mjs";
+import { startDiskGcScheduler } from "./disk-gc.mjs";
 import {
 	ForkFallbackError,
 	RestoreFallbackError,
@@ -533,7 +535,22 @@ function snapshotTranscript(messages, transcriptDigest, stableStringifyJson) {
  * and StepWriter classes. Accepts injectable dependencies so unit/integration
  * tests run cleanly without spawning real agy binaries.
  */
-export function installAgyFixPatch(deps, { env = process.env, log = null, startTransportFactory = null } = {}) {
+export function installAgyFixPatch(
+	deps,
+	{
+		env = process.env,
+		log = null,
+		startTransportFactory = null,
+		governor = null,
+		maxActive,
+		maxLive,
+		idleStopMs,
+		parkedStopMs,
+		evictWaitMs,
+		maxTipTextBytes,
+		conversationMaxAgeMs,
+	} = {},
+) {
 	const {
 		AgyHost,
 		StepWriter,
@@ -571,14 +588,40 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			? ExtensionRunner.prototype.emitBeforeAgentStart
 			: null;
 
+	const budget = computeProcessBudget({ env });
+	const activeGovernor =
+		governor ??
+		createProcessGovernor({
+			env,
+			log,
+			maxActive,
+			maxLive,
+			idleStopMs,
+			parkedStopMs,
+			evictWaitMs,
+		});
 	const demoterEnabled = isDemoterEnabled(env);
 	const onlyOmpPlugin = shouldFilterToOmpPluginOnly(env);
 	const systemPromptRegistry = createSystemPromptRegistry();
 	const filterSystem = (text) => systemPromptRegistry.resolve(text, { onlyOmpPlugin });
-	const tipRegistry = createTipRegistry();
+	const tipRegistry = createTipRegistry({
+		maxTextBytes: maxTipTextBytes ?? budget.maxTipTextBytes,
+	});
 	const resolveGeminiDir = deps.resolveGeminiDir ?? createGeminiDirResolver({ agyGeminiDir, conversationStorePath });
 	const outerStates = new WeakMap();
 	const writerMeta = new WeakMap();
+
+	const envTtlRaw = env?.AGY_CONVERSATION_TTL_MS;
+	const envTtlMs =
+		envTtlRaw !== undefined && /^\d+$/.test(String(envTtlRaw).trim()) ? Number(String(envTtlRaw).trim()) : null;
+	const resolvedConversationMaxAgeMs =
+		envTtlMs !== null ? envTtlMs : Number.isFinite(conversationMaxAgeMs) ? conversationMaxAgeMs : 0;
+	const diskGc = startDiskGcScheduler({
+		agyGeminiDir,
+		conversationMaxAgeMs: resolvedConversationMaxAgeMs,
+		isConversationProtected: (id) => tipRegistry.has(id) || tipRegistry.hasCheckpointFor(id),
+		log,
+	});
 
 	// Track exact plugin modifications relative to omp's raw base systemPrompt
 	// whenever running inside an omp ExtensionRunner host.
@@ -605,38 +648,68 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 		};
 	}
 
-	function makeInnerHost(geminiDir) {
+	function createHostState(geminiDir, { busy = false } = {}) {
 		const demoter = createDemoter({ enabled: demoterEnabled, filterSystem, onLog: log });
 		const controller = createTransportController({ demoter, tipRegistry, log });
-		const startTransport =
+		let state = null;
+		const ownerHandle = {
+			isParked: () => Boolean(state?.innerHost && origPendingDesc?.get?.call(state.innerHost)),
+			evict: () => {
+				if (!state) return;
+				state.anchor = null;
+				state.lastTranscript = null;
+				state.lastPendingToolCallId = undefined;
+				try {
+					origClose.call(state.innerHost);
+				} catch {
+					// Best-effort close during governor eviction.
+				}
+			},
+			onProcessExited: () => {
+				if (!state || state.busy) return;
+				state.anchor = null;
+				state.lastTranscript = null;
+				state.lastPendingToolCallId = undefined;
+			},
+		};
+		const rawStartTransport =
 			typeof startTransportFactory === "function"
 				? startTransportFactory(controller, geminiDir)
 				: createEnhancedStartTransport(deps, controller, env);
-		const inner = new AgyHost(geminiDir, { startTransport });
+		const startTransport = activeGovernor.wrapStartTransport(ownerHandle, rawStartTransport);
+		const inner = new AgyHost(geminiDir, {
+			startTransport,
+			idleStopMs: activeGovernor.idleStopMs + 5_000,
+		});
 		Object.defineProperty(inner, INNER_HOST, { value: true, enumerable: false });
-		return { inner, controller };
+		state = {
+			geminiDir,
+			innerHost: inner,
+			controller,
+			ownerHandle,
+			anchor: null,
+			lastTranscript: null,
+			lastPendingToolCallId: undefined,
+			busy,
+		};
+		return state;
 	}
 
 	function ensureOuterState(outer, geminiDir) {
 		let state = outerStates.get(outer);
 		if (state && state.geminiDir === geminiDir) return state;
 		if (state) {
+			state.anchor = null;
+			state.lastTranscript = null;
+			state.lastPendingToolCallId = undefined;
+			activeGovernor.onOwnerClosed(state.ownerHandle);
 			try {
 				origClose.call(state.innerHost);
 			} catch {
 				// Ignore close error on account switch.
 			}
 		}
-		const { inner, controller } = makeInnerHost(geminiDir);
-		state = {
-			geminiDir,
-			innerHost: inner,
-			controller,
-			anchor: null,
-			lastTranscript: null,
-			lastPendingToolCallId: undefined,
-			busy: false,
-		};
+		state = createHostState(geminiDir);
 		outerStates.set(outer, state);
 		return state;
 	}
@@ -767,46 +840,40 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 
 		const systemText = Array.isArray(context?.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
 		const systemHash = hashSessionScope(context?.systemPrompt, context?.tools, stableStringifyJson);
-		const primaryState = ensureOuterState(this, geminiDir);
 
-		// Concurrency guard for shared gateway sessions (e.g., a client harness firing
-		// parallel subagent/title requests with the same x-session-id): run the overlapping
-		// call on an isolated ephemeral innerHost instead of throwing "already running".
-		let state = primaryState;
+		const releaseStep = await activeGovernor.acquireStep(options?.signal ?? null);
+		let state = null;
 		let ephemeral = false;
 		let stepSucceeded = false;
-		if (primaryState.busy) {
-			ephemeral = true;
-			const { inner, controller } = makeInnerHost(geminiDir);
-			state = {
-				geminiDir,
-				innerHost: inner,
-				controller,
-				anchor: null,
-				lastTranscript: null,
-				lastPendingToolCallId: undefined,
-				busy: true,
-			};
-		} else {
-			primaryState.busy = true;
-		}
-		state.controller.setStepSignal(options?.signal ?? null);
-
-		const runInner = async (sentMessages) => {
-			writerMeta.set(writer, {
-				fullMessages,
-				sentMessages,
-				geminiDir,
-				systemHash,
-				outerState: ephemeral ? null : state,
-			});
-			const nextContext = sentMessages === fullMessages ? context : { ...context, messages: sentMessages };
-			const res = await origStep.call(state.innerHost, model, nextContext, options, writer);
-			stepSucceeded = true;
-			return res;
-		};
-
 		try {
+			const primaryState = ensureOuterState(this, geminiDir);
+			// Concurrency guard for shared gateway sessions (e.g., a client harness firing
+			// parallel subagent/title requests with the same x-session-id): run the overlapping
+			// call on an isolated ephemeral innerHost instead of throwing "already running".
+			if (primaryState.busy) {
+				ephemeral = true;
+				state = createHostState(geminiDir, { busy: true });
+			} else {
+				primaryState.busy = true;
+				state = primaryState;
+			}
+			activeGovernor.markStepStart(state.ownerHandle);
+			state.controller.setStepSignal(options?.signal ?? null);
+
+			const runInner = async (sentMessages) => {
+				writerMeta.set(writer, {
+					fullMessages,
+					sentMessages,
+					geminiDir,
+					systemHash,
+					outerState: ephemeral ? null : state,
+				});
+				const nextContext = sentMessages === fullMessages ? context : { ...context, messages: sentMessages };
+				const res = await origStep.call(state.innerHost, model, nextContext, options, writer);
+				stepSucceeded = true;
+				return res;
+			};
+
 			// Fast path: live resumable innerHost (never applies to ephemeral hosts).
 			const liveDigests = ephemeral ? undefined : origReplayedDigests.call(state.innerHost);
 			if (liveDigests && state.lastTranscript) {
@@ -1047,24 +1114,32 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			state.controller.armChunks(fullPlan.prefixChunks, fullPlan.finalBlocks);
 			return await runInner([sentinel]);
 		} finally {
-			state.controller.setStepSignal(null);
-			state.controller.clearArmed?.();
-			if (ephemeral) {
-				// On success, close() terminates the child process immediately while
-				// keeping the on-disk conversation intact for stateless Tier 1A/1B
-				// follow-ups. On failure, dispose() also cleans up unused DB files.
-				try {
-					if (stepSucceeded) {
-						origClose.call(state.innerHost);
-					} else {
-						await origDispose.call(state.innerHost);
+			if (state) {
+				state.controller.setStepSignal(null);
+				state.controller.clearArmed?.();
+				if (ephemeral) {
+					// On success, close() terminates the child process immediately while
+					// keeping the on-disk conversation intact for stateless Tier 1A/1B
+					// follow-ups. On failure, dispose() also cleans up unused DB files.
+					// Wait briefly for process exit so Linux reclaims RSS before waking
+					// the next queued caller.
+					try {
+						await activeGovernor.closeAndAwaitExit(state.ownerHandle, async () => {
+							if (stepSucceeded) {
+								origClose.call(state.innerHost);
+							} else {
+								await origDispose.call(state.innerHost);
+							}
+						});
+					} catch {
+						// Best-effort cleanup of detached ephemeral host.
 					}
-				} catch {
-					// Best-effort cleanup of detached ephemeral host.
+				} else {
+					state.busy = false;
+					activeGovernor.markStepEnd(state.ownerHandle);
 				}
-			} else {
-				primaryState.busy = false;
 			}
+			releaseStep();
 		}
 	};
 
@@ -1072,8 +1147,10 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 		if (this[INNER_HOST]) return origClose.call(this);
 		const state = outerStates.get(this);
 		if (state) {
+			state.anchor = null;
 			state.lastTranscript = null;
 			state.lastPendingToolCallId = undefined;
+			activeGovernor.onOwnerClosed(state.ownerHandle);
 			origClose.call(state.innerHost);
 		}
 		return origClose.call(this);
@@ -1086,7 +1163,7 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 			state.anchor = null;
 			state.lastTranscript = null;
 			state.lastPendingToolCallId = undefined;
-			await origDispose.call(state.innerHost);
+			await activeGovernor.closeAndAwaitExit(state.ownerHandle, () => origDispose.call(state.innerHost));
 		}
 		return origDispose.call(this);
 	};
@@ -1130,8 +1207,12 @@ export function installAgyFixPatch(deps, { env = process.env, log = null, startT
 	const handle = {
 		tipRegistry,
 		systemPromptRegistry,
+		governor: activeGovernor,
+		diskGc,
 		uninstall() {
 			if (AgyHost.prototype[PATCH_SLOT] !== handle) return;
+			diskGc.stop();
+			if (!governor) activeGovernor.dispose();
 			AgyHost.prototype.step = origStep;
 			AgyHost.prototype.close = origClose;
 			AgyHost.prototype.dispose = origDispose;

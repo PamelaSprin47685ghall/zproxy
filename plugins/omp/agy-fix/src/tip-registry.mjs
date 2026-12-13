@@ -10,10 +10,13 @@
 //      so tenants with different system prompts can never cross-match.
 
 import { createHash } from "node:crypto";
+import * as os from "node:os";
 import { defaultStableStringify } from "./chunker.mjs";
 
 const MAX_TIPS = 256;
 const MAX_CHECKPOINTS = 1024;
+const MIB = 1024 * 1024;
+const DEFAULT_MAX_TEXT_BYTES = os.totalmem() <= 4096 * MIB ? 4 * MIB : 16 * MIB;
 
 export function hashSystemPrompt(systemPrompt) {
 	const text = Array.isArray(systemPrompt)
@@ -131,14 +134,24 @@ function extractTexts(message) {
 	return texts;
 }
 
-function fingerprintEntry(message, digestFn) {
+function textListBytes(texts) {
+	if (!Array.isArray(texts)) return 0;
+	let bytes = 0;
+	for (const text of texts) {
+		bytes += Buffer.byteLength(text, "utf8");
+	}
+	return bytes;
+}
+
+function fingerprintEntry(message, digestFn, retainTexts = true) {
+	const texts = retainTexts ? extractTexts(message) : null;
 	return {
 		role: message.role,
 		digest: digestFn([message]),
 		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
 		toolName: message.role === "toolResult" ? message.toolName : undefined,
 		isError: message.role === "toolResult" ? message.isError : undefined,
-		texts: extractTexts(message),
+		texts,
 	};
 }
 
@@ -151,6 +164,7 @@ function entryMatches(recorded, candidate, digestFn, matchesShakenText) {
 	}
 	if (digestFn([candidate]) === recorded.digest) return true;
 	if (typeof matchesShakenText !== "function") return false;
+	if (!Array.isArray(recorded.texts)) return false;
 
 	const candTexts = extractTexts(candidate);
 	if (candTexts.length !== recorded.texts.length) return false;
@@ -225,13 +239,38 @@ function putLru(map, key, value, maxSize) {
 	}
 }
 
-export function createTipRegistry({ maxTips = MAX_TIPS, maxCheckpoints = MAX_CHECKPOINTS } = {}) {
+export function createTipRegistry({
+	maxTips = MAX_TIPS,
+	maxCheckpoints = MAX_CHECKPOINTS,
+	maxTextBytes = DEFAULT_MAX_TEXT_BYTES,
+} = {}) {
 	const tips = new Map();
 	const tipsByDigest = new Map();
 	const checkpointsByDigest = new Map();
+	const textBudget = Math.max(0, Number.isFinite(maxTextBytes) ? Math.floor(maxTextBytes) : DEFAULT_MAX_TEXT_BYTES);
+	let totalTextBytes = 0;
+
+	function shedTipTexts(tip) {
+		if (!tip || !tip.textBytes) return;
+		for (const entry of tip.entries) {
+			entry.texts = null;
+		}
+		totalTextBytes = Math.max(0, totalTextBytes - tip.textBytes);
+		tip.textBytes = 0;
+	}
+
+	function enforceTextBudget() {
+		if (totalTextBytes <= textBudget) return;
+		for (const tip of tips.values()) {
+			if (totalTextBytes <= textBudget) break;
+			if (tip.textBytes > 0) shedTipTexts(tip);
+		}
+	}
 
 	function removeTipDigestKeys(tip) {
-		if (!tip?.digestKeys) return;
+		if (!tip) return;
+		shedTipTexts(tip);
+		if (!tip.digestKeys) return;
 		for (const key of tip.digestKeys) {
 			if (tipsByDigest.get(key)?.conversationId === tip.conversationId) {
 				tipsByDigest.delete(key);
@@ -271,6 +310,22 @@ export function createTipRegistry({ maxTips = MAX_TIPS, maxCheckpoints = MAX_CHE
 				keys.push(digestKey(geminiDir, systemHash, noThinkingDigest));
 			}
 
+			// Measure raw text size first so one huge transcript never spikes heap
+			// past `textBudget` (its SHA-256 digests are still indexed in full).
+			let candidateTextBytes = 0;
+			let retainTexts = textBudget > 0;
+			if (retainTexts) {
+				for (const m of messages) {
+					candidateTextBytes += textListBytes(extractTexts(m));
+					if (candidateTextBytes > textBudget) {
+						retainTexts = false;
+						candidateTextBytes = 0;
+						break;
+					}
+				}
+			}
+
+			const entries = messages.map((m) => fingerprintEntry(m, transcriptDigest, retainTexts));
 			const record = {
 				conversationId,
 				digest,
@@ -278,13 +333,15 @@ export function createTipRegistry({ maxTips = MAX_TIPS, maxCheckpoints = MAX_CHE
 				geminiDir,
 				systemHash,
 				turnCount: messages.length,
-				entries: messages.map((m) => fingerprintEntry(m, transcriptDigest)),
+				entries,
+				textBytes: candidateTextBytes,
 				digestKeys: keys,
 				recordedAt: Date.now(),
 			};
 
 			tips.delete(conversationId);
 			tips.set(conversationId, record);
+			totalTextBytes += candidateTextBytes;
 			for (const k of keys) {
 				putLru(tipsByDigest, k, record, maxTips * 2);
 			}
@@ -295,6 +352,7 @@ export function createTipRegistry({ maxTips = MAX_TIPS, maxCheckpoints = MAX_CHE
 				removeTipDigestKeys(oldest);
 				tips.delete(oldestKey);
 			}
+			enforceTextBudget();
 			return true;
 		},
 
@@ -430,10 +488,27 @@ export function createTipRegistry({ maxTips = MAX_TIPS, maxCheckpoints = MAX_CHE
 			return null;
 		},
 
+		has(conversationId) {
+			return typeof conversationId === "string" && tips.has(conversationId);
+		},
+
+		hasCheckpointFor(conversationId) {
+			if (typeof conversationId !== "string" || !conversationId) return false;
+			for (const rec of checkpointsByDigest.values()) {
+				if (rec.conversationId === conversationId) return true;
+			}
+			return false;
+		},
+
+		retainedTextBytes() {
+			return totalTextBytes;
+		},
+
 		clear() {
 			tips.clear();
 			tipsByDigest.clear();
 			checkpointsByDigest.clear();
+			totalTextBytes = 0;
 		},
 
 		size() {

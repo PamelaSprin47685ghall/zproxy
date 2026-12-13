@@ -24,7 +24,7 @@ function createLogger(env = process.env) {
 	};
 }
 
-export default async function activate(pi) {
+export default async function activate(pi, options = {}) {
 	// Register a no-op message renderer so omp's startup-deferral treats this
 	// extension as eager and loads it before any Antigravity CLI request runs.
 	try {
@@ -91,11 +91,17 @@ export default async function activate(pi) {
 				matchesShakenText: shakeMod.matchesShakenText,
 				ProviderHttpError: errorClassesMod.ProviderHttpError,
 			},
-			{ env: process.env, log },
+			{
+				env: process.env,
+				log,
+				conversationMaxAgeMs: options?.conversationMaxAgeMs,
+			},
 		);
 
 		globalThis[ACTIVATION_SLOT] = handle;
-		log?.("installed agy-fix runtime patch");
+		log?.(
+			`installed agy-fix runtime patch (maxActive=${handle.governor.maxActive}, maxLive=${handle.governor.maxLive}, idleStopMs=${handle.governor.idleStopMs}, parkedStopMs=${handle.governor.parkedStopMs})`,
+		);
 	} catch (error) {
 		// Fail-open: never block omp startup if a future omp version changes internal module paths.
 		const message = error instanceof Error ? error.message : String(error);
