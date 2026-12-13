@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -43,9 +44,33 @@ func isContinuationRebuildError(err error) bool {
 	return errors.As(err, &protocolErr) && protocolErr.Code == 1050
 }
 
+// isTimeoutError reports a stalled or expired upstream wait. The gateway did
+// not fail; it stopped waiting, so the caller must read this as 504 rather than
+// as an upstream fault. Google's idle watchdogs surface as an unexported
+// sentinel, so their wording is the only portable evidence.
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	text := err.Error()
+	return strings.Contains(text, "长时间没有收发数据") ||
+		strings.Contains(text, "长时间没有新内容") ||
+		strings.Contains(text, "context deadline exceeded")
+}
+
 func classifyUpstreamError(err error) (status int, errType, code string) {
 	if errors.Is(err, context.Canceled) {
 		return 499, "invalid_request_error", "request_cancelled"
+	}
+	if isTimeoutError(err) {
+		return http.StatusGatewayTimeout, "upstream_error", "upstream_timeout"
 	}
 	if gemini.IsAuthenticationError(err) || errors.Is(err, gemini.ErrSignedOut) {
 		return http.StatusUnauthorized, "authentication_error", "session_expired"
@@ -380,6 +405,9 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 
 	var textTracker snapshotTracker
 	var thoughtTracker snapshotTracker
+	// refusalOpen stays true while the reply could still be a canned refusal; it
+	// is cleared the moment the text diverges from every known wording.
+	refusalOpen := true
 	var upstreamUsage *gemini.Usage
 	var sawDone bool
 	var resolvedModel gemini.Model
@@ -467,6 +495,11 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 				delta := textTracker.apply(event)
 				if delta == "" {
 					return nil
+				}
+				// The body is forwarded unchanged. Only the verdict is tracked, so a
+				// canned refusal is reported as a failure instead of a success.
+				if refusalOpen && !isCannedFailurePrefix(textTracker.sent) {
+					refusalOpen = false
 				}
 				if err := sendRole(); err != nil {
 					return err
@@ -594,6 +627,16 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		finalStatus = http.StatusBadGateway
 		if !sse.isStarted() {
 			writeErrorJSON(rw, http.StatusBadGateway, "upstream_error", "truncated_stream", "Gemini Web stream ended without a terminal event.")
+		}
+		return
+	}
+	if matched, canned := leadingCannedFailure(textTracker.sent); canned && thoughtTracker.sent == "" {
+		_ = matched
+		finalStatus = http.StatusBadGateway
+		reason := cannedFailureError(textTracker.sent)
+		reqTrace.Fail(http.StatusBadGateway, reason.Error())
+		if !sse.isStarted() {
+			writeErrorJSON(rw, http.StatusBadGateway, "upstream_error", "upstream_failure_reply", reason.Error())
 		}
 		return
 	}

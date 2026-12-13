@@ -225,6 +225,21 @@ func buildPromptFromMessagesWithDirective(messages []chatMessage, turnDirective 
 			return "", nil, err
 		}
 		files = append(files, msgFiles...)
+		// Strip the client harness' own identity and billing wording. Gemini Web
+		// answers a foreign harness prompt with a canned failure, so these
+		// sentences are removed before the transcript is sent.
+		switch role {
+		case "system":
+			text = clientSystemText(text)
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+		case "user":
+			text = clientUserText(text)
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+		}
 		if msg.Name != "" && text != "" {
 			text = msg.Name + ": " + text
 		}

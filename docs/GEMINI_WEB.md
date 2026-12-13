@@ -87,11 +87,16 @@ python3 scripts/prepare-gemini-web.py
     "proxy": "",
     "continueSession": true,
     "sessionTtlMs": 1800000,
-    "saveHistory": false
+    "saveHistory": false,
+    "concurrency": 16,
+    "headerTimeoutMs": 600000,
+    "idleTimeoutMs": 600000
   }
 }
 ```
 
+- **并发（`concurrency`，默认 16，允许 `1`–`64`）**：每个已登录账号可同时在跑的上游生成数。Google 对同一账号的多次生成独立排队，旧默认值 4 只会把调用方串行化；提高后可并行推进多个会话。每个槽位是一次独立的网页生成，占用账号连接与配额。
+- **超时（`headerTimeoutMs` / `idleTimeoutMs`，默认均为 600000 即 10 分钟）**：`headerTimeoutMs` 是等待本轮首个可用事件的上限，`idleTimeoutMs` 是流内两个事件之间的上限。Gemini Web 的思考阶段可以静默数分钟，原先沿用网关通用的 120 秒会把仍在工作的请求掐断；Web 因此使用更宽的独立预算。超时会返回 **`504 upstream_timeout`**（`error.type` 为 `upstream_timeout`），`429` 才是配额或限流，`502 upstream_error` 仅表示上游真正故障。
 - **多轮树状分叉续接（默认开启）**：`continueSession` 默认为 `true`（对应上游 `GEMINI_CONTINUE_SESSION`），按已认证用户与账号隔离记录网页 `ConversationState`（CID/RID/RCID/Token），`sessionTtlMs` 默认 30 分钟（允许 `60000`–`86400000`）：
   - **最长公共前缀匹配（Longest Matching Prefix）**：每次请求从最新到最早扫描全部 `assistant` 边界（含工具轮通过 `/bind-session` 绑定的规范 XML 键，最多 256 个候选），命中已存的最深公共前缀节点 `k` 后仅发送增量尾部 `messages[k+1:]`；即使中间轮次被编辑、重试或夹入其他模型回复，也能回溯到公共父节点分叉续接。
   - **脏 HEAD 保护与显式父节点分叉**：对已有 `CID` 发起任意上游生成前即将其 HEAD 置脏，仅当本轮完整结束且产出新 `RCID` 才恢复干净；任何兄弟分叉或前序失败/取消/重生成后的续接均强制走显式父节点分叉（`Branch: true`，`inner[2]` + `inner[72]=2`），若父快照缺失 `RID`/`RCID` 锚点则自动降级按完整历史新建会话；遇 `409/1097`（会话失效）或 `1050`（换模型冲突）时亦自动清键并回退全量重建。
@@ -150,4 +155,4 @@ python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugi
 
 1. 运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json`（或 `--via root@your-server`），确认浏览器弹出后正常登录并打印真实邮箱与可用模型列表。
 2. 启动 zproxy `server --omp` 与 `client --omp`，确认流式文本、思考增量（`reasoning_content`）、多轮增量续接与部分前缀分叉、原生 OpenAI `tools` → `tool_calls` 多轮回环和取消（Ctrl-C）正常。
-3. 遇到 `401` 表示浏览器会话失效，重新运行 `gemini-web-login.mjs` 刷新登录；遇到 `429` 表示账号配额或模型降级保护触发，等待重置或使用其他已授权账号；如 Google 网页协议变更导致 `502`，重跑 `python3 scripts/prepare-gemini-web.py` 更新上游库并重启远端即可。
+3. 遇到 `401` 表示浏览器会话失效，重新运行 `gemini-web-login.mjs` 刷新登录；`429` 表示账号配额或模型降级保护触发，等待重置或使用其他已授权账号；`504 upstream_timeout` 表示本轮超过了 Web 的 `headerTimeoutMs` / `idleTimeoutMs`（可调大，或确认 Google 侧是否变慢）；`400 invalid_request_error` 携带 `context_length_exceeded` 类文本时表示对话超出模型上下文窗口；只有 `502 upstream_error` 才表示上游真正故障，此时重跑 `python3 scripts/prepare-gemini-web.py` 更新上游库并重启远端。

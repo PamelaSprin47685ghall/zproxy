@@ -162,6 +162,9 @@ export async function appendInvalidPromptSafetyNote(init, headersLike) {
   return { body: encoded, headers, traceBody: nextJson };
 }
 
+const TIMEOUT_TEXT = /\btimed? ?out\b|\btimeout\b|\bstall(?:ed|s|ing)?\b|deadline exceeded/i;
+const OVERFLOW_TEXT = /context_length_exceeded|context window|context length|too many tokens|prompt is too long/i;
+
 function streamError(value, classifyError) {
   const payload = value?.response ?? value;
   const nestedError = payload?.error ?? payload?.status_details?.error;
@@ -172,10 +175,15 @@ function streamError(value, classifyError) {
   const code = Number(error.code);
   const raw = JSON.stringify(payload);
   const quota = !invalidPrompt && (classifyError?.(raw) === "quota" || quotaWording(raw) || /quota|billing/i.test(type));
+  const overflow = !quota && !invalidPrompt && OVERFLOW_TEXT.test(raw);
+  const timedOut = !quota && !invalidPrompt && !overflow && TIMEOUT_TEXT.test(raw);
   const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code
     : invalidPrompt ? 400
     : quota || /rate|resource_exhausted|429/.test(type) ? 429
-    : /permission|forbidden|403/.test(type) ? 403 : /auth|401/.test(type) ? 401 : 502;
+    : /permission|forbidden|403/.test(type) ? 403
+    : /auth|401/.test(type) ? 401
+    : timedOut ? 504
+    : overflow ? 400 : 502;
   const detail = extractErrorText(payload, MAX_ERROR_DETAIL_CHARS);
   const message = detail || "The upstream stream returned an error.";
   return {
@@ -183,11 +191,13 @@ function streamError(value, classifyError) {
     invalidPrompt,
     detail,
     response: new Response(JSON.stringify({ error: {
-      type: quota ? "insufficient_quota" : invalidPrompt ? "invalid_request_error" : "upstream_error",
+      type: quota ? "insufficient_quota"
+        : invalidPrompt || overflow ? "invalid_request_error"
+          : timedOut ? "upstream_timeout" : "upstream_error",
       message,
       ...(detail ? { detail } : {}),
     } }),
-      { status, headers: { "Content-Type": "application/json", ...(quota || invalidPrompt ? { "x-should-retry": "false" } : {}) } }),
+      { status, headers: { "Content-Type": "application/json", ...(quota || invalidPrompt || overflow ? { "x-should-retry": "false" } : {}) } }),
   };
 }
 

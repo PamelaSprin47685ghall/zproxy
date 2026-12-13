@@ -33,18 +33,22 @@ const CONFIG_KEYS = new Set(["version", "authDatabase", "modelsFile", "modelCach
 const utf8 = new TextEncoder();
 
 function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
-  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : fallbackStatus;
+  const text = `${error?.message ?? ""} ${error?.code ?? ""}`;
+  const timedOut = /\btimed? ?out\b|\btimeout\b|\bstalled?\b|deadline exceeded/i.test(text);
+  const overflow = /context_length_exceeded|context window|context length|too many tokens/i.test(text);
+  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
+    ? error.status
+    : timedOut ? 504
+      : overflow ? 400
+        : fallbackStatus;
   const raw = typeof error?.detail === "string" && error.detail ? error.detail
     : error instanceof Error && error.message ? error.message
     : typeof error === "string" ? error : "";
   const detail = raw ? extractErrorText(raw, MAX_ERROR_DETAIL_CHARS) : "";
   const message = detail || fallbackMessage;
+  const type = status === 504 ? "upstream_timeout" : status < 500 ? "invalid_request_error" : "upstream_error";
   process.stderr.write(`zproxy-omp remote error status=${status}: ${JSON.stringify(message)}\n`);
-  return Response.json({ error: {
-    type: status < 500 ? "invalid_request_error" : "upstream_error",
-    message,
-    ...(detail ? { detail } : {}),
-  } }, { status });
+  return Response.json({ error: { type, message, ...(detail ? { detail } : {}) } }, { status });
 }
 
 function applyMistralRequestOptions({ model, options, parsed }) {
@@ -117,7 +121,8 @@ export function validateConfig(value, base = process.cwd()) {
     }
     const gw = { ...config.geminiWeb };
     for (const key of Object.keys(gw)) {
-      if (!["enabled", "proxy", "binary", "continueSession", "sessionTtlMs", "saveHistory"].includes(key)) {
+      if (!["enabled", "proxy", "binary", "continueSession", "sessionTtlMs", "saveHistory",
+        "concurrency", "headerTimeoutMs", "idleTimeoutMs"].includes(key)) {
         throw new Error(`Unknown geminiWeb configuration field: ${key}`);
       }
     }
@@ -126,6 +131,15 @@ export function validateConfig(value, base = process.cwd()) {
     if (gw.saveHistory !== undefined && typeof gw.saveHistory !== "boolean") throw new Error("Invalid geminiWeb.saveHistory.");
     if (gw.sessionTtlMs !== undefined && (!Number.isInteger(gw.sessionTtlMs) || gw.sessionTtlMs < 60000 || gw.sessionTtlMs > 86400000)) {
       throw new Error("Invalid geminiWeb.sessionTtlMs.");
+    }
+    // Concurrency is per account: each slot is one independent Google generation.
+    if (gw.concurrency !== undefined && (!Number.isInteger(gw.concurrency) || gw.concurrency < 1 || gw.concurrency > 64)) {
+      throw new Error("Invalid geminiWeb.concurrency.");
+    }
+    for (const key of ["headerTimeoutMs", "idleTimeoutMs"]) {
+      if (gw[key] !== undefined && (!Number.isInteger(gw[key]) || gw[key] < 1000 || gw[key] > 1800000)) {
+        throw new Error(`Invalid geminiWeb.${key}.`);
+      }
     }
     if (gw.proxy !== undefined && gw.proxy !== "") plain(gw.proxy, 1024, "geminiWeb.proxy");
     if (gw.binary !== undefined) gw.binary = resolve(base, plain(gw.binary, 4096, "geminiWeb.binary"));

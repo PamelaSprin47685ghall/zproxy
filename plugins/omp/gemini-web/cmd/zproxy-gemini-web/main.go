@@ -31,9 +31,12 @@ import (
 var upstreamVersion = "dev"
 
 const (
-	maxRequestBytes           = 32 << 20 // 32 MiB bounded private IPC payload
-	maxAccounts               = 128
-	defaultAccountConcurrency = 4
+	maxRequestBytes = 32 << 20 // 32 MiB bounded private IPC payload
+	maxAccounts     = 128
+	// defaultAccountConcurrency is how many upstream generations one Gemini Web
+	// account runs at once. Google serves these independently, so a small number
+	// only serializes the caller; the remote config can raise or lower it.
+	defaultAccountConcurrency = 16
 	initTimeout               = 45 * time.Second
 	rotateTimeout             = 45 * time.Second
 	deleteChatTimeout         = 10 * time.Second

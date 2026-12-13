@@ -33,11 +33,13 @@ type fakeWebClient struct {
 	deletedCIDs   []string
 }
 
-func (f *fakeWebClient) Init(context.Context) error                           { return f.initErr }
-func (f *fakeWebClient) FetchUsage(context.Context) (gemini.UsageInfo, error) { return gemini.UsageInfo{}, gemini.ErrUsageUnavailable }
-func (f *fakeWebClient) CachedUsage() *gemini.UsageInfo                       { return nil }
-func (f *fakeWebClient) ObserveCatalog()                                      {}
-func (f *fakeWebClient) AcquireRequest(context.Context) (func(), error)       { return func() {}, nil }
+func (f *fakeWebClient) Init(context.Context) error { return f.initErr }
+func (f *fakeWebClient) FetchUsage(context.Context) (gemini.UsageInfo, error) {
+	return gemini.UsageInfo{}, gemini.ErrUsageUnavailable
+}
+func (f *fakeWebClient) CachedUsage() *gemini.UsageInfo                 { return nil }
+func (f *fakeWebClient) ObserveCatalog()                                {}
+func (f *fakeWebClient) AcquireRequest(context.Context) (func(), error) { return func() {}, nil }
 func (f *fakeWebClient) Stream(ctx context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
 	f.mu.Lock()
 	f.lastReq = req
@@ -659,4 +661,64 @@ func TestContinueSessionRebuildsOnLostOrModelMismatchAndDeletesTempToolsChat(t *
 	if len(fake.deletedCIDs) != 2 {
 		t.Fatalf("expected 2 temporary chats deleted on shutdown, got %v", fake.deletedCIDs)
 	}
+}
+
+func TestClassifyUpstreamErrorSeparatesTimeoutFromFault(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"deadline", context.DeadlineExceeded, http.StatusGatewayTimeout, "upstream_timeout"},
+		{"stream-idle-wording", errors.New("官网的回答长时间没有新内容"), http.StatusGatewayTimeout, "upstream_timeout"},
+		{"connection-idle-wording", errors.New("官网连接长时间没有收发数据（10m0s）"), http.StatusGatewayTimeout, "upstream_timeout"},
+		{"cancelled-stays-499", context.Canceled, 499, "request_cancelled"},
+		{"transient-fault-stays-502", errors.New("connection reset by peer"), http.StatusBadGateway, "upstream_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _, code := classifyUpstreamError(tc.err)
+			if status != tc.wantStatus || code != tc.wantCode {
+				t.Fatalf("got %d/%s, want %d/%s", status, code, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestAccountConcurrencyReachesTheUpstreamClient(t *testing.T) {
+	var seen []int
+	w := newWorker(func(source gemini.AccountSource, _ string, _ bool) (webClient, error) {
+		seen = append(seen, source.Concurrency)
+		return &fakeWebClient{email: "a@example.test"}, nil
+	})
+	defer w.closeAll()
+	// Default cap is applied when the caller omits one.
+	_, err := w.getOrCreateAccount(fixtureAccount())
+	if err != nil {
+		t.Fatalf("default account: %v", err)
+	}
+	if seen[0] != defaultAccountConcurrency {
+		t.Fatalf("default concurrency %d, want %d", seen[0], defaultAccountConcurrency)
+	}
+	// An explicit cap from the remote config wins.
+	explicit := fixtureAccount()
+	explicit.Handle = "acct-handle-2"
+	explicit.Concurrency = 24
+	if _, err := w.getOrCreateAccount(explicit); err != nil {
+		t.Fatalf("explicit account: %v", err)
+	}
+	if seen[1] != 24 {
+		t.Fatalf("explicit concurrency %d, want 24", seen[1])
+	}
+}
+
+// jsonMessage builds one chat message with a JSON string content field.
+func jsonMessage(t *testing.T, role, content string) chatMessage {
+	t.Helper()
+	raw, err := json.Marshal(content)
+	if err != nil {
+		t.Fatalf("marshal content: %v", err)
+	}
+	return chatMessage{Role: role, Content: raw}
 }

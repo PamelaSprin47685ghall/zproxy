@@ -7,7 +7,15 @@
   "aliases": {},
   "passthroughProviders": [],
   "textDialectProviders": [],
-  "geminiWeb": false,
+  "geminiWeb": {
+    "enabled": false,
+    "continueSession": true,
+    "sessionTtlMs": 1800000,
+    "saveHistory": false,
+    "concurrency": 16,
+    "headerTimeoutMs": 600000,
+    "idleTimeoutMs": 600000
+  },
   "antigravity2api": false,
   "headerTimeoutMs": 120000,
   "idleTimeoutMs": 120000,

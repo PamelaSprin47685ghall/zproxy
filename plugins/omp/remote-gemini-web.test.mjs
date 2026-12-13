@@ -146,6 +146,23 @@ describe("Gemini Web browser cookie and recipe contract helpers", () => {
     expect(valid.geminiWeb).toMatchObject({
       enabled: true, continueSession: true, sessionTtlMs: 600_000, saveHistory: false,
     });
+    const tuned = validateConfig({
+      version: 1,
+      authDatabase: "/tmp/auth.db",
+      geminiWeb: { concurrency: 32, headerTimeoutMs: 900_000, idleTimeoutMs: 180_000 },
+    });
+    expect(tuned.geminiWeb).toMatchObject({ concurrency: 32, headerTimeoutMs: 900_000, idleTimeoutMs: 180_000 });
+    for (const concurrency of [0, 65, 1.5]) {
+      expect(() => validateConfig({
+        version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { concurrency },
+      })).toThrow(/concurrency/);
+    }
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { headerTimeoutMs: 999 },
+    })).toThrow(/headerTimeoutMs/);
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { idleTimeoutMs: 1_800_001 },
+    })).toThrow(/idleTimeoutMs/);
     expect(() => validateConfig({
       version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { continueSession: "yes" },
     })).toThrow(/continueSession/);
@@ -322,11 +339,15 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   let dbPath;
   let gateway;
   let workerMode = "ok"; // ok | fabricated | truncated | native-tool | refresh-once | failover-429 | hang
+  // | deadline | overflow | throwing-timeout | concurrent
   let chatCalls = [];
   let bindCalls = [];
   let rotateCalls = 0;
   const cookiesByHandle = new Map();
   let hangCancelled = false;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const concurrencyGate = Promise.withResolvers();
 
   const fakeWorker = {
     async models({ account }) {
@@ -414,6 +435,32 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
           cancel() { hangCancelled = true; },
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      }
+      if (workerMode === "deadline") {
+        // The worker waited for Google past the Web deadline, then answered 504.
+        return Response.json({
+          error: { type: "upstream_error", code: "upstream_timeout", message: "官网的回答 10m0s 没有新内容" },
+        }, { status: 504 });
+      }
+      if (workerMode === "overflow") {
+        return Response.json({
+          error: {
+            type: "invalid_request_error",
+            code: "context_length_exceeded",
+            message: "The prompt exceeds the model's context window.",
+          },
+        }, { status: 400 });
+      }
+      if (workerMode === "throwing-timeout") {
+        throw new Error("The Gemini Web turn timed out.");
+      }
+      if (workerMode === "concurrent") {
+        // Hold every turn until the test releases them, so the worker-side
+        // concurrency cap is observed rather than hidden by fast replies.
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await concurrencyGate.promise;
+        inFlight -= 1;
       }
       const isSecondTurn = JSON.stringify(payload.messages).includes("roundtrip-result");
       const wire = isSecondTurn
@@ -534,6 +581,9 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     expect(workerTurn1.tools).toBeUndefined();
     expect(workerTurn1.continue_session).toBe(true);
     expect(workerTurn1.client_tools).toBe(true);
+    // The per-account concurrency cap reaches the worker, so callers are not
+    // serialized behind one slot.
+    expect(workerTurn1.account.concurrency).toBe(16);
     expect(workerTurn1.session_scope).toBe(HEADERS["x-zproxy-user-id"]);
     expect(workerTurn1.messages[0].role).toBe("system");
     expect(workerTurn1.messages[0].content).toContain("\x3ctools>");
@@ -778,5 +828,50 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     await reader.cancel();
     await Bun.sleep(40);
     expect(hangCancelled).toBe(true);
+  });
+
+  test("a Web deadline answers 504 upstream_timeout, never a generic 502", async () => {
+    for (const mode of ["deadline", "throwing-timeout"]) {
+      workerMode = mode;
+      const body = { model: "gemini-web/gemini-4-neon", stream: true, messages: [{ role: "user", content: "slow" }] };
+      const response = await invoke(body);
+      expect(response.status).toBe(504);
+      const payload = await response.json();
+      expect(payload.error.type).toBe("upstream_timeout");
+    }
+  });
+
+  test("a context-window rejection answers 400 invalid_request_error instead of 502", async () => {
+    workerMode = "overflow";
+    const response = await invoke({
+      model: "gemini-web/gemini-4-neon", stream: false, messages: [{ role: "user", content: "long" }],
+    });
+    expect(response.status).toBe(400);
+    const payload = await response.json();
+    expect(payload.error.type).toBe("invalid_request_error");
+    expect(payload.error.message).toContain("context window");
+  });
+
+  test("concurrent turns reach the worker in parallel up to the configured cap", async () => {
+    workerMode = "concurrent";
+    inFlight = 0;
+    peakInFlight = 0;
+    const turns = Array.from({ length: 4 }, (_, index) => invoke({
+      model: "gemini-web/gemini-4-neon",
+      stream: false,
+      messages: [{ role: "user", content: `parallel-${index}` }],
+      prompt_cache_key: `parallel-${index}`,
+    }));
+    // Give every request a chance to reach the worker before releasing them.
+    await Bun.sleep(50);
+    concurrencyGate.resolve();
+    const responses = await Promise.all(turns);
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      await response.arrayBuffer();
+    }
+    // Serialized turns would peak at 1; the cap admits all four at once.
+    expect(peakInFlight).toBe(4);
+    workerMode = "ok";
   });
 });

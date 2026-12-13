@@ -32,6 +32,11 @@ const SOURCE_ID = "zproxy-gemini-web";
 const DEFAULT_MAX_OUTPUT_TOKENS = 65536;
 const DEFAULT_CONTEXT_WINDOW = 32768;
 const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
+// One Gemini Web turn can think for minutes before its first visible token. The
+// generic 2-minute gateway deadline cut those turns off and reported 502 while
+// the model was still working, so Web carries its own, wider budget.
+const DEFAULT_WEB_TIMEOUT_MS = 600_000;
+const DEFAULT_WEB_CONCURRENCY = 16;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const MAX_RESUME_CANDIDATES = 256;
@@ -263,6 +268,39 @@ function failureResponse(status, message, { type, retryAfter } = {}) {
   return new Response(JSON.stringify({ error: { type: errorType, message } }), { status, headers });
 }
 
+const TIMEOUT_TEXT = /\btimed? ?out\b|\btimeout\b|\bstalled?\b|deadline exceeded/i;
+const OVERFLOW_TEXT = /context_length_exceeded|context window|context length|too many tokens|prompt is too long/i;
+
+/**
+ * Name what an unclassified throw means for the caller.
+ *
+ * A gateway deadline and an upstream fault are different facts: the first says
+ * "we stopped waiting", the second says "the provider broke". Collapsing both
+ * into 502 told the caller nothing and made every slow Neon turn look like a
+ * broken model.
+ */
+function classifyFailure(error, fallback) {
+  const detail = error instanceof Error && error.message
+    ? extractErrorText(error.message, MAX_ERROR_DETAIL_CHARS)
+    : "";
+  const text = `${detail} ${error?.code ?? ""}`;
+  if (TIMEOUT_TEXT.test(text)) {
+    return {
+      status: 504,
+      type: "upstream_timeout",
+      message: detail || "The Gemini Web turn exceeded its deadline.",
+    };
+  }
+  if (OVERFLOW_TEXT.test(text)) {
+    return {
+      status: 400,
+      type: "invalid_request_error",
+      message: detail || "The Gemini Web conversation exceeds the model context window.",
+    };
+  }
+  return { ...fallback, message: detail || fallback.message };
+}
+
 function guardDialectStream(response, onComplete) {
   const guard = createTextDialectGuard();
   let turnId = "";
@@ -302,26 +340,18 @@ function guardDialectStream(response, onComplete) {
 }
 
 function normalizeGeminiWebConfig(value) {
-  if (value === undefined) {
-    return {
-      mode: "auto",
-      proxy: "",
-      binary: defaultGeminiWebBinary(),
-      continueSession: true,
-      sessionTtlMs: DEFAULT_SESSION_TTL_MS,
-      saveHistory: false,
-    };
-  }
-  if (typeof value === "boolean") {
-    return {
-      mode: value ? "on" : "off",
-      proxy: "",
-      binary: defaultGeminiWebBinary(),
-      continueSession: true,
-      sessionTtlMs: DEFAULT_SESSION_TTL_MS,
-      saveHistory: false,
-    };
-  }
+  const base = {
+    proxy: "",
+    binary: defaultGeminiWebBinary(),
+    continueSession: true,
+    sessionTtlMs: DEFAULT_SESSION_TTL_MS,
+    saveHistory: false,
+    concurrency: DEFAULT_WEB_CONCURRENCY,
+    headerTimeoutMs: DEFAULT_WEB_TIMEOUT_MS,
+    idleTimeoutMs: DEFAULT_WEB_TIMEOUT_MS,
+  };
+  if (value === undefined) return { mode: "auto", ...base };
+  if (typeof value === "boolean") return { mode: value ? "on" : "off", ...base };
   return {
     mode: value.enabled === false ? "off" : "on",
     proxy: value.proxy ?? "",
@@ -331,6 +361,20 @@ function normalizeGeminiWebConfig(value) {
       ? value.sessionTtlMs
       : DEFAULT_SESSION_TTL_MS,
     saveHistory: value.saveHistory === true,
+    concurrency: Number.isInteger(value.concurrency) ? value.concurrency : DEFAULT_WEB_CONCURRENCY,
+    headerTimeoutMs: Number.isInteger(value.headerTimeoutMs) ? value.headerTimeoutMs : DEFAULT_WEB_TIMEOUT_MS,
+    idleTimeoutMs: Number.isInteger(value.idleTimeoutMs) ? value.idleTimeoutMs : DEFAULT_WEB_TIMEOUT_MS,
+  };
+}
+
+/** The account fields every worker call shares, including the concurrency cap. */
+function accountPayload(settings, handle, decoded) {
+  return {
+    handle,
+    ...decoded,
+    proxy: settings.proxy,
+    ...(settings.saveHistory ? { saveHistory: true } : {}),
+    ...(settings.concurrency > 0 ? { concurrency: settings.concurrency } : {}),
   };
 }
 
@@ -464,12 +508,7 @@ export function createRemoteGeminiWeb({
       try {
         const handle = geminiWebHandle(row.credential, row.id);
         const reply = await getWorker().models({
-          account: {
-            handle,
-            ...decoded,
-            proxy: settings.proxy,
-            ...(settings.saveHistory ? { saveHistory: true } : {}),
-          },
+          account: accountPayload(settings, handle, decoded),
           refresh: false,
         });
         if (!closed && Number(reply?.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0) && Array.isArray(reply?.cookies) && reply.cookies.length) {
@@ -530,12 +569,7 @@ export function createRemoteGeminiWeb({
         try {
           const handle = geminiWebHandle(row.credential, row.id);
           const reply = await getWorker().models({
-            account: {
-              handle,
-              ...decoded,
-              proxy: settings.proxy,
-              ...(settings.saveHistory ? { saveHistory: true } : {}),
-            },
+            account: accountPayload(settings, handle, decoded),
             refresh: config.discovery === "online",
           });
           if (Array.isArray(reply?.models) && reply.models.length > 0) {
@@ -672,18 +706,16 @@ export function createRemoteGeminiWeb({
         activeRow = row;
         activeHandle = handleId;
 
-        const deadline = setTimeout(() => controller.abort(new Error("The Gemini Web request timed out.")), config.headerTimeoutMs);
+        const deadline = setTimeout(
+          () => controller.abort(new Error("The Gemini Web turn timed out.")),
+          settings.headerTimeoutMs,
+        );
         try {
           observer.onContact?.(new URL("https://gemini.google.com/"));
           trace?.write("upstream_request", { url: "unix://zproxy-gemini-web/chat", method: "POST", model: model.id });
           const currentWorker = getWorker();
           let reply = await currentWorker.chat({
-            account: {
-              handle: handleId,
-              ...decoded,
-              proxy: settings.proxy,
-              ...(settings.saveHistory ? { saveHistory: true } : {}),
-            },
+            account: accountPayload(settings, handleId, decoded),
             model: model.id,
             messages: prepared.messages,
             ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
@@ -716,7 +748,7 @@ export function createRemoteGeminiWeb({
                 }
               : undefined;
             if (reply.body) reply = guardDialectStream(reply, bindAlias);
-            const checked = await admit(reply, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
+            const checked = await admit(reply, controller.signal, settings.headerTimeoutMs, undefined, observer.classifyError);
             if (checked.error) reply = checked.error;
             else reply = checked.response;
           }
@@ -729,11 +761,14 @@ export function createRemoteGeminiWeb({
             return reply;
           }
           if (row) void syncRotatedCookies(row, handleId);
-          const rejected = await rejectedResponse(reply, controller.signal, config.headerTimeoutMs);
+          const rejected = await rejectedResponse(reply, controller.signal, settings.headerTimeoutMs);
           const detail = extractErrorText(rejected.text, MAX_ERROR_DETAIL_CHARS);
+          // A 504 from the worker already means "Google went quiet"; keep that
+          // meaning instead of relabelling it as a generic upstream fault.
           const type = reply.status === 401 ? "authentication_error"
             : reply.status === 429 ? "insufficient_quota"
-              : reply.status < 500 ? "invalid_request_error" : "upstream_error";
+              : reply.status === 504 ? "upstream_timeout"
+                : reply.status < 500 ? "invalid_request_error" : "upstream_error";
           failure = { status: reply.status, type, retryAfter: reply.headers.get("retry-after"), ...(detail ? { detail } : {}) };
           throw Object.assign(new Error(detail || rejected.text), { status: reply.status, headers: reply.headers });
         } finally {
@@ -758,7 +793,7 @@ export function createRemoteGeminiWeb({
         };
         try {
           const stream = framed(metadata, response.body, finish, controller.signal,
-            config.idleTimeoutMs, usageTap(recordUsage, "openai-completions"));
+            settings.idleTimeoutMs, usageTap(recordUsage, "openai-completions"));
           return new Response(stream, { status: response.status, headers });
         } catch (error) {
           await response.body?.cancel().catch(() => {});
@@ -783,7 +818,7 @@ export function createRemoteGeminiWeb({
       return new Response(new ReadableStream({
         async pull(target) {
           try {
-            const item = await timeoutRead(reader, config.idleTimeoutMs, controller.signal);
+            const item = await timeoutRead(reader, settings.idleTimeoutMs, controller.signal);
             if (item.done) { reader.releaseLock(); finish(); target.close(); }
             else target.enqueue(item.value);
           } catch {
@@ -800,13 +835,15 @@ export function createRemoteGeminiWeb({
       }, { highWaterMark: 0 }), { status: response.status, headers });
     } catch (error) {
       finish();
-      const status = failure?.status >= 400 && failure.status <= 599
-        ? failure.status
-        : (error?.status >= 400 && error.status <= 599 ? error.status : 502);
-      const detail = failure?.detail
-        || (error instanceof Error && error.message ? extractErrorText(error.message, MAX_ERROR_DETAIL_CHARS) : "")
-        || "The Gemini Web request failed.";
-      return failureResponse(status, detail, { type: failure?.type, retryAfter: failure?.retryAfter });
+      const fallback = failure?.status >= 400 && failure.status <= 599
+        ? { status: failure.status, type: failure.type, message: failure.detail || "The Gemini Web request failed." }
+        : error?.status >= 400 && error.status <= 599
+          ? { status: error.status, type: undefined, message: "The Gemini Web request failed." }
+          : { status: 502, type: "upstream_error", message: "The Gemini Web request failed." };
+      const verdict = failure?.status >= 400 && failure.status <= 599
+        ? { status: fallback.status, type: failure.type, message: fallback.message }
+        : classifyFailure(error, fallback);
+      return failureResponse(verdict.status, verdict.message, { type: verdict.type, retryAfter: failure?.retryAfter });
     }
   };
 
