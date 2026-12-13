@@ -385,7 +385,7 @@ def run(binary, omp_dir, timeout):
         gemini_psidts = "smoke-gemini-psidts-secret-9876543210"
         gemini_parts = ['<invoke name="read"><parameter name="path">', '网页.txt', '</parameter></invoke>']
         fake_gw_binary = directory / "fake-zproxy-gemini-web.py"
-        fake_gw_binary.write_text(f"""#!/usr/bin/env python3
+        fake_gw_binary.write_text(f"""#!{sys.executable}
 import argparse, http.server, json, os, signal, socketserver, sys
 
 parts = {gemini_parts!r}
