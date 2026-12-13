@@ -36,7 +36,8 @@ const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 // generic 2-minute gateway deadline cut those turns off and reported 502 while
 // the model was still working, so Web carries its own, wider budget.
 const DEFAULT_WEB_TIMEOUT_MS = 600_000;
-const DEFAULT_WEB_CONCURRENCY = 16;
+// 0 means unlimited concurrency: each generation proceeds immediately without slot gating.
+const DEFAULT_WEB_CONCURRENCY = 0;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const MAX_RESUME_CANDIDATES = 256;
@@ -361,20 +362,22 @@ function normalizeGeminiWebConfig(value) {
       ? value.sessionTtlMs
       : DEFAULT_SESSION_TTL_MS,
     saveHistory: value.saveHistory === true,
-    concurrency: Number.isInteger(value.concurrency) ? value.concurrency : DEFAULT_WEB_CONCURRENCY,
+    concurrency: Number.isInteger(value.concurrency) && value.concurrency >= 0
+      ? value.concurrency
+      : DEFAULT_WEB_CONCURRENCY,
     headerTimeoutMs: Number.isInteger(value.headerTimeoutMs) ? value.headerTimeoutMs : DEFAULT_WEB_TIMEOUT_MS,
     idleTimeoutMs: Number.isInteger(value.idleTimeoutMs) ? value.idleTimeoutMs : DEFAULT_WEB_TIMEOUT_MS,
   };
 }
 
-/** The account fields every worker call shares, including the concurrency cap. */
+/** The account fields every worker call shares, including the concurrency cap (0 = unlimited). */
 function accountPayload(settings, handle, decoded) {
   return {
     handle,
     ...decoded,
     proxy: settings.proxy,
     ...(settings.saveHistory ? { saveHistory: true } : {}),
-    ...(settings.concurrency > 0 ? { concurrency: settings.concurrency } : {}),
+    concurrency: settings.concurrency ?? 0,
   };
 }
 

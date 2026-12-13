@@ -13,7 +13,7 @@ module Options =
     let defaults =
         { UploadWindowLog = 23
           DownloadWindowLog = 20
-          MaxStreams = 16
+          MaxStreams = 256
           StreamWindowBytes = 256 * 1024 }
 
     let validate limits =

@@ -141,8 +141,8 @@ func TestModelsFilterAndCookieSync(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if seenConcurrency != defaultAccountConcurrency {
-		t.Fatalf("expected default concurrency %d, got %d", defaultAccountConcurrency, seenConcurrency)
+	if seenConcurrency != 1000000 {
+		t.Fatalf("expected unlimited concurrency source 1000000, got %d", seenConcurrency)
 	}
 	var resp struct {
 		Email         string            `json:"email"`
@@ -693,13 +693,13 @@ func TestAccountConcurrencyReachesTheUpstreamClient(t *testing.T) {
 		return &fakeWebClient{email: "a@example.test"}, nil
 	})
 	defer w.closeAll()
-	// Default cap is applied when the caller omits one.
+	// Default cap is applied when the caller omits one (0 means unlimited, source gets 1000000).
 	_, err := w.getOrCreateAccount(fixtureAccount())
 	if err != nil {
 		t.Fatalf("default account: %v", err)
 	}
-	if seen[0] != defaultAccountConcurrency {
-		t.Fatalf("default concurrency %d, want %d", seen[0], defaultAccountConcurrency)
+	if seen[0] != 1000000 {
+		t.Fatalf("default concurrency %d, want 1000000", seen[0])
 	}
 	// An explicit cap from the remote config wins.
 	explicit := fixtureAccount()

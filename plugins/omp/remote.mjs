@@ -132,8 +132,8 @@ export function validateConfig(value, base = process.cwd()) {
     if (gw.sessionTtlMs !== undefined && (!Number.isInteger(gw.sessionTtlMs) || gw.sessionTtlMs < 60000 || gw.sessionTtlMs > 86400000)) {
       throw new Error("Invalid geminiWeb.sessionTtlMs.");
     }
-    // Concurrency is per account: each slot is one independent Google generation.
-    if (gw.concurrency !== undefined && (!Number.isInteger(gw.concurrency) || gw.concurrency < 1 || gw.concurrency > 64)) {
+    // Concurrency is per account: 0 means unlimited concurrency (no slot gating).
+    if (gw.concurrency !== undefined && (!Number.isInteger(gw.concurrency) || gw.concurrency < 0)) {
       throw new Error("Invalid geminiWeb.concurrency.");
     }
     for (const key of ["headerTimeoutMs", "idleTimeoutMs"]) {

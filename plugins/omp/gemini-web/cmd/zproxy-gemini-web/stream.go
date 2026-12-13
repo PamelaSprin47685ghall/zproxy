@@ -367,13 +367,15 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	releaseSlot, err := account.client.AcquireRequest(r.Context())
-	if err != nil {
-		status, errType, code := classifyUpstreamError(err)
-		writeErrorJSON(rw, status, errType, code, err.Error())
-		return
+	if account.concurrency > 0 {
+		releaseSlot, err := account.client.AcquireRequest(r.Context())
+		if err != nil {
+			status, errType, code := classifyUpstreamError(err)
+			writeErrorJSON(rw, status, errType, code, err.Error())
+			return
+		}
+		defer releaseSlot()
 	}
-	defer releaseSlot()
 
 	reqTrace, reqCtx := logging.NewRequest(r.Context(), "POST", "/v1/chat/completions", "127.0.0.1")
 	reqTrace.Begin("chat", modelID, true, len(input.Messages), 0)

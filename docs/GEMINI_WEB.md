@@ -95,7 +95,7 @@ python3 scripts/prepare-gemini-web.py
 }
 ```
 
-- **并发（`concurrency`，默认 16，允许 `1`–`64`）**：每个已登录账号可同时在跑的上游生成数。Google 对同一账号的多次生成独立排队，旧默认值 4 只会把调用方串行化；提高后可并行推进多个会话。每个槽位是一次独立的网页生成，占用账号连接与配额。
+- **并发（`concurrency`，默认 0 为不限并发，或指定正整数）**：每个已登录账号可同时在跑的上游生成数。设为 0 表示不限制并发，请求直接进入上游处理，不再受槽位排队等待限制。
 - **超时（`headerTimeoutMs` / `idleTimeoutMs`，默认均为 600000 即 10 分钟）**：`headerTimeoutMs` 是等待本轮首个可用事件的上限，`idleTimeoutMs` 是流内两个事件之间的上限。Gemini Web 的思考阶段可以静默数分钟，原先沿用网关通用的 120 秒会把仍在工作的请求掐断；Web 因此使用更宽的独立预算。超时会返回 **`504 upstream_timeout`**（`error.type` 为 `upstream_timeout`），`429` 才是配额或限流，`502 upstream_error` 仅表示上游真正故障。
 - **多轮树状分叉续接（默认开启）**：`continueSession` 默认为 `true`（对应上游 `GEMINI_CONTINUE_SESSION`），按已认证用户与账号隔离记录网页 `ConversationState`（CID/RID/RCID/Token），`sessionTtlMs` 默认 30 分钟（允许 `60000`–`86400000`）：
   - **最长公共前缀匹配（Longest Matching Prefix）**：每次请求从最新到最早扫描全部 `assistant` 边界（含工具轮通过 `/bind-session` 绑定的规范 XML 键，最多 256 个候选），命中已存的最深公共前缀节点 `k` 后仅发送增量尾部 `messages[k+1:]`；即使中间轮次被编辑、重试或夹入其他模型回复，也能回溯到公共父节点分叉续接。

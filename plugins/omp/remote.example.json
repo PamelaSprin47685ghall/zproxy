@@ -12,7 +12,7 @@
     "continueSession": true,
     "sessionTtlMs": 1800000,
     "saveHistory": false,
-    "concurrency": 16,
+    "concurrency": 0,
     "headerTimeoutMs": 600000,
     "idleTimeoutMs": 600000
   },

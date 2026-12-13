@@ -152,7 +152,13 @@ describe("Gemini Web browser cookie and recipe contract helpers", () => {
       geminiWeb: { concurrency: 32, headerTimeoutMs: 900_000, idleTimeoutMs: 180_000 },
     });
     expect(tuned.geminiWeb).toMatchObject({ concurrency: 32, headerTimeoutMs: 900_000, idleTimeoutMs: 180_000 });
-    for (const concurrency of [0, 65, 1.5]) {
+    const unlimited = validateConfig({
+      version: 1,
+      authDatabase: "/tmp/auth.db",
+      geminiWeb: { concurrency: 0 },
+    });
+    expect(unlimited.geminiWeb.concurrency).toBe(0);
+    for (const concurrency of [-1, 1.5]) {
       expect(() => validateConfig({
         version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { concurrency },
       })).toThrow(/concurrency/);
@@ -581,9 +587,8 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     expect(workerTurn1.tools).toBeUndefined();
     expect(workerTurn1.continue_session).toBe(true);
     expect(workerTurn1.client_tools).toBe(true);
-    // The per-account concurrency cap reaches the worker, so callers are not
-    // serialized behind one slot.
-    expect(workerTurn1.account.concurrency).toBe(16);
+    // The per-account concurrency cap reaches the worker (0 = unlimited).
+    expect(workerTurn1.account.concurrency).toBe(0);
     expect(workerTurn1.session_scope).toBe(HEADERS["x-zproxy-user-id"]);
     expect(workerTurn1.messages[0].role).toBe("system");
     expect(workerTurn1.messages[0].content).toContain("\x3ctools>");

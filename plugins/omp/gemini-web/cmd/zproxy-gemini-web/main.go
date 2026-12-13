@@ -34,9 +34,8 @@ const (
 	maxRequestBytes = 32 << 20 // 32 MiB bounded private IPC payload
 	maxAccounts     = 128
 	// defaultAccountConcurrency is how many upstream generations one Gemini Web
-	// account runs at once. Google serves these independently, so a small number
-	// only serializes the caller; the remote config can raise or lower it.
-	defaultAccountConcurrency = 16
+	// account runs at once. 0 means unlimited concurrency (no slot gating).
+	defaultAccountConcurrency = 0
 	initTimeout               = 45 * time.Second
 	rotateTimeout             = 45 * time.Second
 	deleteChatTimeout         = 10 * time.Second
@@ -105,6 +104,7 @@ type managedAccount struct {
 	handle      string
 	fingerprint string
 	client      webClient
+	concurrency int
 	initialized bool
 	rotCancel   context.CancelFunc
 	cookies     []gemini.Cookie
@@ -352,8 +352,8 @@ func credentialFingerprint(cred accountCredentials) string {
 		}
 	}
 	concurrency := cred.Concurrency
-	if concurrency <= 0 {
-		concurrency = defaultAccountConcurrency
+	if concurrency < 0 {
+		concurrency = 0
 	}
 	data, _ := json.Marshal(struct {
 		PSID        string `json:"s"`
@@ -405,8 +405,12 @@ func (w *worker) getOrCreateAccount(cred accountCredentials) (*managedAccount, e
 		lang = "en-US,en;q=0.9"
 	}
 	concurrency := cred.Concurrency
-	if concurrency <= 0 {
-		concurrency = defaultAccountConcurrency
+	if concurrency < 0 {
+		concurrency = 0
+	}
+	sourceConcurrency := concurrency
+	if sourceConcurrency <= 0 {
+		sourceConcurrency = 1000000
 	}
 	// Follow upstream auth.File.Account() + accounts.Manager: always derive the
 	// Chrome build from the rolling pool via gemini.ChromeVersion(handle) so saved
@@ -415,6 +419,7 @@ func (w *worker) getOrCreateAccount(cred accountCredentials) (*managedAccount, e
 	account := &managedAccount{
 		handle:      handle,
 		fingerprint: fp,
+		concurrency: concurrency,
 		cookies:     append([]gemini.Cookie(nil), cred.Cookies...),
 		lastUsed:    time.Now(),
 	}
@@ -425,7 +430,7 @@ func (w *worker) getOrCreateAccount(cred accountCredentials) (*managedAccount, e
 		AuthUser:         cred.AuthUser,
 		Chrome:           chromeVer,
 		Save:             account.saveCookies,
-		Concurrency:      concurrency,
+		Concurrency:      sourceConcurrency,
 		DisableTelemetry: false,
 	}
 	client, err := w.factory(source, strings.TrimSpace(cred.Proxy), cred.SaveHistory)
