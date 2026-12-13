@@ -217,19 +217,26 @@ describe("agy-fix memory & process governor", () => {
 		expect(vps2g.idleStopMs).toBe(30_000);
 		expect(vps2g.parkedStopMs).toBe(60_000);
 		expect(vps2g.maxTipTextBytes).toBe(4 * mib);
+		expect(vps2g.maxHostTextBytes).toBe(512 * 1024);
+		expect(vps2g.agyGoMemLimit).toBe("140MiB");
+		expect(vps2g.agyGoGc).toBe("50");
 
 		// 1 GiB host clamps to floor 2
 		const vps1g = computeProcessBudget({ totalMemBytes: 1024 * mib, env: {} });
 		expect(vps1g.maxActive).toBe(2);
 		expect(vps1g.maxLive).toBe(2);
+		expect(vps1g.agyGoMemLimit).toBe("140MiB");
 
-		// 32 GiB workstation clamps to 32 active / 48 live
+		// 32 GiB workstation clamps to 32 active / 48 live and leaves Go GC untouched
 		const big = computeProcessBudget({ totalMemBytes: 32768 * mib, env: {} });
 		expect(big.maxActive).toBe(32);
 		expect(big.maxLive).toBe(48);
 		expect(big.idleStopMs).toBe(120_000);
 		expect(big.parkedStopMs).toBe(180_000);
 		expect(big.maxTipTextBytes).toBe(16 * mib);
+		expect(big.maxHostTextBytes).toBe(4 * mib);
+		expect(big.agyGoMemLimit).toBeNull();
+		expect(big.agyGoGc).toBeNull();
 
 		// Explicit env overrides (including maxLive clamped >= maxActive and invalid fallback)
 		const overridden = computeProcessBudget({
@@ -239,12 +246,16 @@ describe("agy-fix memory & process governor", () => {
 				AGY_MAX_LIVE: "2",
 				AGY_IDLE_STOP_MS: "15000",
 				AGY_PARKED_STOP_MS: "invalid",
+				AGY_GOMEMLIMIT: "200MiB",
+				AGY_GOGC: "75",
 			},
 		});
 		expect(overridden.maxActive).toBe(5);
 		expect(overridden.maxLive).toBe(5);
 		expect(overridden.idleStopMs).toBe(15_000);
 		expect(overridden.parkedStopMs).toBe(60_000);
+		expect(overridden.agyGoMemLimit).toBe("200MiB");
+		expect(overridden.agyGoGc).toBe("75");
 	});
 
 	test("caps peak live agy subprocesses and concurrent steps under a 10-request burst storm", async () => {

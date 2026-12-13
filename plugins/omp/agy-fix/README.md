@@ -28,4 +28,5 @@ Once `agy-fix` is linked, remove `PI_AGY_PATH=/usr/local/bin/agy-shim` from `~/.
 - `AGY_MAX_LIVE` — override maximum resident `agy` subprocesses (`>= AGY_MAX_ACTIVE`; LRU evicts idle `end_turn` hosts first, then parked `toolUse` hosts).
 - `AGY_IDLE_STOP_MS` / `AGY_PARKED_STOP_MS` — override idle (`end_turn`) and abandoned parked (`toolUse`) subprocess retirement timeouts.
 - `AGY_MAX_TIP_TEXT_BYTES` — cap raw transcript text bytes retained in `tipRegistry` while keeping all SHA-256 digests intact.
+- `AGY_GOMEMLIMIT` / `AGY_GOGC` — override Go runtime `GOMEMLIMIT` / `GOGC` passed to spawned `agy` children (defaults to `140MiB` / `50` on ≤4 GiB hosts; unset on larger hosts).
 - `AGY_CONVERSATION_TTL_MS` — optional TTL (ms) for background cleanup of expired conversation DBs and superseded `agy` binaries (`0` disables; `zproxy` daemon defaults to 24h).

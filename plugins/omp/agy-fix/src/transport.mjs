@@ -664,7 +664,7 @@ export function wrapAcpConnection(
  * Create a production `startTransport` callback for `new AgyHost(dir, { startTransport })`
  * using omp's own runtime modules.
  */
-export function createEnhancedStartTransport(ompApi, controller, env = process.env) {
+export function createEnhancedStartTransport(ompApi, controller, env = process.env, { goMemLimit = null, goGc = null } = {}) {
 	const {
 		resolveAgyBinary,
 		ensureAgyInstalled,
@@ -704,6 +704,13 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 
 		const bridge = new McpBridge(options.tools, wrappedOnCall, () => closeProcess?.());
 		try {
+			const childEnv = {
+				...Bun.env,
+				...agyCredentialEnv(),
+				AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+				...(goMemLimit ? { GOMEMLIMIT: goMemLimit } : {}),
+				...(goGc ? { GOGC: goGc } : {}),
+			};
 			const child = Bun.spawn(
 				[
 					binary,
@@ -721,7 +728,7 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 					stdin: "pipe",
 					stdout: "pipe",
 					stderr: "ignore",
-					env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+					env: childEnv,
 				},
 			);
 			let connection = null;

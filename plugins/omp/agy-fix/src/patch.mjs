@@ -407,6 +407,7 @@ function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matc
 			continue;
 		}
 		if (typeof matchesShakenText !== "function") return false;
+		if (!Array.isArray(rec.texts)) return false;
 		const candTexts =
 			typeof cand.content === "string"
 				? [cand.content]
@@ -421,13 +422,33 @@ function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matc
 	return true;
 }
 
+function boundedMessageTexts(messages, maxTextBytes) {
+	if (!Number.isFinite(maxTextBytes) || maxTextBytes <= 0) return false;
+	let total = 0;
+	for (const msg of messages) {
+		if (typeof msg?.content === "string") {
+			total += Buffer.byteLength(msg.content, "utf8");
+		} else if (Array.isArray(msg?.content)) {
+			for (const part of msg.content) {
+				if (part?.type === "text" && typeof part.text === "string") {
+					total += Buffer.byteLength(part.text, "utf8");
+				}
+			}
+		}
+		if (total > maxTextBytes) return false;
+	}
+	return true;
+}
+
 function createAnchor(
 	prefixMessages,
 	sentinelMessage,
 	transcriptDigest,
 	stableStringifyJson,
 	leadingMessages = null,
+	maxTextBytes = Infinity,
 ) {
+	const keepTexts = boundedMessageTexts(prefixMessages, maxTextBytes);
 	const prefixDigests = new Set();
 	const entries = prefixMessages.map((msg) => {
 		const digest = transcriptDigest([msg]);
@@ -436,12 +457,13 @@ function createAnchor(
 				? msg.providerPayload.digest
 				: digest,
 		);
-		const texts =
-			typeof msg?.content === "string"
+		const texts = keepTexts
+			? typeof msg?.content === "string"
 				? [msg.content]
 				: Array.isArray(msg?.content)
 					? msg.content.filter((p) => p?.type === "text").map((p) => p.text)
-					: [];
+					: []
+			: null;
 		return {
 			role: msg.role,
 			digest,
@@ -492,6 +514,7 @@ function canResumeMapped(
 			continue;
 		}
 		if (typeof matchesShakenText !== "function") return false;
+		if (!Array.isArray(prev.texts)) return false;
 		const currTexts =
 			typeof curr.content === "string"
 				? [curr.content]
@@ -514,19 +537,21 @@ function canResumeMapped(
 	return input.every(isInputMessage);
 }
 
-function snapshotTranscript(messages, transcriptDigest, stableStringifyJson) {
+function snapshotTranscript(messages, transcriptDigest, stableStringifyJson, maxTextBytes = Infinity) {
+	const keepTexts = boundedMessageTexts(messages, maxTextBytes);
 	return messages.map((msg) => ({
 		role: msg.role,
 		digest: transcriptDigest([msg]),
 		noThinkingDigest:
 			msg?.role === "assistant" ? computeNoThinkingDigest([msg], stableStringifyJson) : undefined,
 		toolCallId: msg.role === "toolResult" ? msg.toolCallId : undefined,
-		texts:
-			typeof msg?.content === "string"
+		texts: keepTexts
+			? typeof msg?.content === "string"
 				? [msg.content]
 				: Array.isArray(msg?.content)
 					? msg.content.filter((p) => p?.type === "text").map((p) => p.text)
-					: [],
+					: []
+			: null,
 	}));
 }
 
@@ -675,7 +700,10 @@ export function installAgyFixPatch(
 		const rawStartTransport =
 			typeof startTransportFactory === "function"
 				? startTransportFactory(controller, geminiDir)
-				: createEnhancedStartTransport(deps, controller, env);
+				: createEnhancedStartTransport(deps, controller, env, {
+						goMemLimit: budget.agyGoMemLimit,
+						goGc: budget.agyGoGc,
+					});
 		const startTransport = activeGovernor.wrapStartTransport(ownerHandle, rawStartTransport);
 		const inner = new AgyHost(geminiDir, {
 			startTransport,
@@ -809,6 +837,7 @@ export function installAgyFixPatch(
 					sentTranscript,
 					transcriptDigest,
 					stableStringifyJson,
+					budget.maxHostTextBytes,
 				);
 				meta.outerState.lastPendingToolCallId =
 					reason === "toolUse" ? extractPendingToolCallId(this.output) : undefined;
@@ -972,7 +1001,7 @@ export function installAgyFixPatch(
 						const sentinel = makeSentinelMessage(state.controller);
 						const prefixToAnchor = fullMessages.slice(0, nativeRestore.anchorIndex + 1);
 						const leading = [...prefixToAnchor, sentinel];
-						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
+						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading, budget.maxHostTextBytes);
 						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 						return await runInner(leading);
 					},
@@ -1024,7 +1053,7 @@ export function installAgyFixPatch(
 						}
 						const sentinel = makeSentinelMessage(state.controller);
 						const leading = [...prefixBase, sentinel];
-						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading);
+						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading, budget.maxHostTextBytes);
 						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 						return await runInner(leading);
 					},
@@ -1071,11 +1100,13 @@ export function installAgyFixPatch(
 							null,
 							transcriptDigest,
 							stableStringifyJson,
+							null,
+							budget.maxHostTextBytes,
 						);
 						return await runInner(tail);
 					}
 					const sentinel = makeSentinelMessage(state.controller);
-					state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson);
+					state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, null, budget.maxHostTextBytes);
 					state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 					return await runInner([sentinel]);
 				} catch (error) {
@@ -1110,7 +1141,7 @@ export function installAgyFixPatch(
 				return await runInner(stripStaleCheckpointsAfter(fullMessages, -1));
 			}
 			const sentinel = makeSentinelMessage(state.controller);
-			state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson);
+			state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, null, budget.maxHostTextBytes);
 			state.controller.armChunks(fullPlan.prefixChunks, fullPlan.finalBlocks);
 			return await runInner([sentinel]);
 		} finally {

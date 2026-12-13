@@ -31,6 +31,9 @@ const DEFAULT_LARGE_IDLE_STOP_MS = 120_000;
 const DEFAULT_SMALL_PARKED_STOP_MS = 60_000;
 const DEFAULT_LARGE_PARKED_STOP_MS = 180_000;
 const DEFAULT_EVICT_WAIT_MS = 1_000;
+const DEFAULT_SMALL_GO_MEM_LIMIT = "140MiB";
+const DEFAULT_SMALL_GO_GC = "50";
+const DEFAULT_GC_MIN_INTERVAL_MS = 5_000;
 
 function parsePositiveInt(raw) {
 	if (raw === undefined || raw === null) return null;
@@ -83,13 +86,30 @@ export function computeProcessBudget({ totalMemBytes = os.totalmem(), env = proc
 		(smallHost ? DEFAULT_SMALL_PARKED_STOP_MS : DEFAULT_LARGE_PARKED_STOP_MS);
 	const maxTipTextBytes =
 		parsePositiveInt(env?.AGY_MAX_TIP_TEXT_BYTES) ?? (smallHost ? 4 * MIB : 16 * MIB);
+	const maxHostTextBytes = smallHost ? 512 * 1024 : 4 * MIB;
+
+	// `agy` is a Go binary; on tight-memory hosts (<=4 GiB), soft-capping Go's
+	// heap with GOMEMLIMIT + lower GOGC keeps per-process private RSS lean
+	// while honoring any explicit operator GOMEMLIMIT / GOGC override.
+	const agyGoMemLimit =
+		(typeof env?.AGY_GOMEMLIMIT === "string" && env.AGY_GOMEMLIMIT.trim()) ||
+		(typeof env?.GOMEMLIMIT === "string" && env.GOMEMLIMIT.trim()) ||
+		(smallHost ? DEFAULT_SMALL_GO_MEM_LIMIT : null);
+	const agyGoGc =
+		(typeof env?.AGY_GOGC === "string" && env.AGY_GOGC.trim()) ||
+		(typeof env?.GOGC === "string" && env.GOGC.trim()) ||
+		(smallHost ? DEFAULT_SMALL_GO_GC : null);
 
 	return {
+		smallHost,
 		maxActive,
 		maxLive,
 		idleStopMs,
 		parkedStopMs,
 		maxTipTextBytes,
+		maxHostTextBytes,
+		agyGoMemLimit,
+		agyGoGc,
 		evictWaitMs: DEFAULT_EVICT_WAIT_MS,
 	};
 }
@@ -99,6 +119,7 @@ export function createProcessGovernor(options = {}) {
 		totalMemBytes: options.totalMemBytes,
 		env: options.env,
 	});
+	const smallHost = defaults.smallHost;
 	const maxActive = Math.max(1, options.maxActive ?? defaults.maxActive);
 	const maxLive = Math.max(maxActive, options.maxLive ?? defaults.maxLive);
 	const idleStopMs = Math.max(1, options.idleStopMs ?? defaults.idleStopMs);
@@ -108,6 +129,8 @@ export function createProcessGovernor(options = {}) {
 
 	let activeSteps = 0;
 	let spawningCount = 0;
+	let lastGcAt = 0;
+	let completedSinceGc = 0;
 	/** FIFO wait queue for step permits. */
 	const waiters = [];
 	/** Live transports in LRU order (oldest first), keyed by unique transport token. */
@@ -222,6 +245,21 @@ export function createProcessGovernor(options = {}) {
 		}
 	}
 
+	function maybeHintGc() {
+		if (!smallHost || typeof globalThis.Bun?.gc !== "function") return;
+		completedSinceGc += 1;
+		const now = Date.now();
+		if (now - lastGcAt < DEFAULT_GC_MIN_INTERVAL_MS) return;
+		if (activeSteps > 0 && completedSinceGc < 4) return;
+		lastGcAt = now;
+		completedSinceGc = 0;
+		try {
+			globalThis.Bun.gc(false);
+		} catch {
+			// Best-effort incremental GC hint.
+		}
+	}
+
 	function makeRelease() {
 		let released = false;
 		return () => {
@@ -229,6 +267,7 @@ export function createProcessGovernor(options = {}) {
 			released = true;
 			activeSteps = Math.max(0, activeSteps - 1);
 			wakeNextWaiter();
+			maybeHintGc();
 		};
 	}
 
