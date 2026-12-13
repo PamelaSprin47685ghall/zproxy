@@ -30,6 +30,19 @@ func isPreOutputRegenerable(err error) bool {
 	return errors.Is(err, gemini.ErrUpstreamFailureText) || gemini.TransientError(err)
 }
 
+func isContinuationRebuildError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gemini.ErrConversationLost) {
+		return true
+	}
+	// Error 1050 indicates a model/history mismatch when continuing an existing
+	// Gemini Web session with a different model; rebuild cleanly with full history.
+	var protocolErr *gemini.ProtocolError
+	return errors.As(err, &protocolErr) && protocolErr.Code == 1050
+}
+
 func classifyUpstreamError(err error) (status int, errType, code string) {
 	if errors.Is(err, context.Canceled) {
 		return 499, "invalid_request_error", "request_cancelled"
@@ -250,7 +263,11 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "model is required")
 		return
 	}
-	prompt, files, err := buildPrompt(input)
+	if err := validateChatRequest(input); err != nil {
+		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		return
+	}
+	fullPrompt, fullFiles, err := buildPromptFromMessages(input.Messages)
 	if err != nil {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
@@ -265,6 +282,56 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(rw, status, errType, code, err.Error())
 		return
 	}
+
+	sessionTTL := clampSessionTTL(input.SessionTTLMs)
+	thinkingLevel := parseThinkingLevel(input.ReasoningEffort)
+
+	prompt := fullPrompt
+	files := fullFiles
+	var conversation *gemini.ConversationState
+	var branch bool
+	var contextTokens int
+	var existingCID string
+	var matchedKey string
+	var continuing bool
+	releaseCID := func() {}
+	defer func() { releaseCID() }()
+
+	if input.ContinueSession {
+		if tail, hasTail := continuationTail(input.Messages); hasTail {
+			candidateKeys := make([]string, 0, 2)
+			if extKey := scopedResumeKey(input.SessionScope, account.handle, input.ResumeKey); extKey != "" {
+				candidateKeys = append(candidateKeys, extKey)
+			}
+			if histKey := historyPrefixKey(input.SessionScope, account.handle, input.Messages); histKey != "" {
+				candidateKeys = append(candidateKeys, histKey)
+			}
+			if key, entry, ok := w.sessions.lookup(candidateKeys, account.handle, sessionTTL); ok {
+				incPrompt, incFiles, incErr := buildPromptFromMessages(tail)
+				if incErr == nil {
+					rel, acqErr := w.sessions.acquireCID(r.Context(), entry.snapshot.CID)
+					if acqErr != nil {
+						status, errType, code := classifyUpstreamError(acqErr)
+						writeErrorJSON(rw, status, errType, code, acqErr.Error())
+						return
+					}
+					releaseCID = rel
+					matchedKey = key
+					existingCID = entry.snapshot.CID
+					conversation = gemini.NewConversationStateFrom(entry.snapshot)
+					branch = !w.sessions.isLatest(entry.snapshot)
+					contextTokens = entry.contextTokens
+					prompt = incPrompt
+					files = incFiles
+					continuing = true
+				}
+			}
+		}
+		if conversation == nil {
+			conversation = gemini.NewConversationState()
+		}
+	}
+
 	releaseSlot, err := account.client.AcquireRequest(r.Context())
 	if err != nil {
 		status, errType, code := classifyUpstreamError(err)
@@ -305,26 +372,46 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 	var thoughtTracker snapshotTracker
 	var upstreamUsage *gemini.Usage
 	var sawDone bool
-
-	req := gemini.GenerateRequest{
-		Prompt:        prompt,
-		Model:         modelID,
-		ThinkingLevel: parseThinkingLevel(input.ReasoningEffort),
-		Files:         files,
+	var resolvedModel gemini.Model
+	if m, mErr := account.client.ResolveModel(modelID); mErr == nil {
+		resolvedModel = m
+	}
+	deleteLevel := thinkingLevel
+	if deleteLevel == 0 && len(resolvedModel.ThinkingLevels) > 0 {
+		deleteLevel = resolvedModel.ThinkingLevels[0]
 	}
 
-	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
-			reqTrace.RetryLastAttempt()
-		}
+	regenerated := 0
+	rebuilt := false
+	for {
 		var streamErr error
+		var createdSessions []gemini.ConversationSnapshot
+		var lastEventSession gemini.ConversationSnapshot
 		sawDone = false
 		upstreamUsage = nil
+
+		req := gemini.GenerateRequest{
+			Prompt:        prompt,
+			Model:         modelID,
+			ThinkingLevel: thinkingLevel,
+			Files:         files,
+			Conversation:  conversation,
+			Branch:        branch,
+			ClientTools:   input.ClientTools,
+			OnSession: func(snapshot gemini.ConversationSnapshot) {
+				if snapshot.CID != "" {
+					createdSessions = append(createdSessions, snapshot)
+				}
+			},
+		}
 
 		err = account.client.Stream(reqCtx, req, func(event gemini.Event) error {
 			if event.Usage != nil {
 				u := *event.Usage
 				upstreamUsage = &u
+			}
+			if event.Kind == gemini.EventSession && event.Session.CID != "" {
+				lastEventSession = event.Session
 			}
 			if event.Candidate != 0 && (event.Kind == gemini.EventText || event.Kind == gemini.EventThought) {
 				return nil
@@ -379,11 +466,83 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		if err == nil && streamErr != nil {
 			err = streamErr
 		}
-		if err != nil && !sse.isStarted() && r.Context().Err() == nil &&
-			attempt < maxPreOutputRegenerations && isPreOutputRegenerable(err) {
+
+		// Mirror upstream adapter/stream.go: track saved temporary chats created
+		// for ClientTools when saveHistory is disabled so they are deleted once
+		// no longer referenced by any live session entry.
+		if len(createdSessions) == 0 && lastEventSession.CID != "" {
+			createdSessions = append(createdSessions, lastEventSession)
+		}
+		if account.client.TemporaryChats() {
+			for _, snap := range createdSessions {
+				if snap.CID == "" {
+					continue
+				}
+				if !w.sessions.isTemporary(snap.CID) {
+					if snap.CID == existingCID || !input.ClientTools {
+						continue
+					}
+				}
+				mode := snap.ModelMode
+				if mode == 0 {
+					mode = resolvedModel.Mode
+				}
+				w.sessions.markTemporary(snap, account.handle, mode, resolvedModel.Variant, deleteLevel)
+			}
+		}
+
+		// If continuing a stored web session failed before any visible output
+		// because the upstream conversation vanished (409/1097) or mismatched
+		// the requested model (1050), transparently rebuild with full history.
+		if err != nil && continuing && !rebuilt && !sse.isStarted() && r.Context().Err() == nil && isContinuationRebuildError(err) {
 			status, _, _ := classifyUpstreamError(err)
 			reqTrace.AttemptFailed(account.handle, status, err)
+			w.sessions.deleteKey(matchedKey)
+			releaseCID()
+			releaseCID = func() {}
+			continuing = false
+			rebuilt = true
+			existingCID = ""
+			branch = false
+			contextTokens = 0
+			prompt = fullPrompt
+			files = fullFiles
+			conversation = gemini.NewConversationState()
+			reqTrace.RetryLastAttempt()
 			continue
+		}
+
+		if err != nil && !sse.isStarted() && r.Context().Err() == nil &&
+			regenerated < maxPreOutputRegenerations && isPreOutputRegenerable(err) {
+			regenerated++
+			status, _, _ := classifyUpstreamError(err)
+			reqTrace.AttemptFailed(account.handle, status, err)
+			if !continuing && input.ContinueSession {
+				conversation = gemini.NewConversationState()
+			}
+			reqTrace.RetryLastAttempt()
+			continue
+		}
+
+		if err == nil && input.ContinueSession && conversation != nil {
+			if lastEventSession.CID != "" {
+				conversation.Update(lastEventSession)
+			}
+			snap := conversation.Snapshot()
+			if snap.CID != "" {
+				if snap.ModelMode == 0 {
+					snap.ModelMode = resolvedModel.Mode
+				}
+				promptTokens, completionTokens, _ := tokenBreakdown(prompt, textTracker.sent, thoughtTracker.sent, contextTokens, upstreamUsage)
+				nextContext := promptTokens + completionTokens + 1
+				histKey := historyFullKey(input.SessionScope, account.handle, input.Messages, textTracker.sent)
+				w.sessions.put(sessionEntry{
+					snapshot:      snap,
+					accountHandle: account.handle,
+					modelID:       modelID,
+					contextTokens: nextContext,
+				}, sessionTTL, responseID, histKey)
+			}
 		}
 		break
 	}
@@ -399,7 +558,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		// aborting without termination lets zproxy's text-dialect guard fail closed.
 		return
 	}
-	reqTrace.SetResult(modelID, "", string(gemini.FinishStop))
+	reqTrace.SetResult(modelID, conversation.Snapshot().CID, string(gemini.FinishStop))
 	if !sawDone {
 		finalStatus = http.StatusBadGateway
 		if !sse.isStarted() {
@@ -421,7 +580,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.IncludeUsage {
-		usage := computeUsage(prompt, textTracker.sent, thoughtTracker.sent, upstreamUsage)
+		usage := computeUsage(prompt, textTracker.sent, thoughtTracker.sent, contextTokens, upstreamUsage)
 		if err := sse.writeJSON(map[string]any{
 			"id": responseID, "object": "chat.completion.chunk", "created": created, "model": modelID,
 			"choices": []any{},
@@ -433,17 +592,15 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 	_ = sse.writeDone()
 }
 
-func computeUsage(prompt, text, thought string, upstream *gemini.Usage) map[string]any {
-	var promptTokens, completionTokens, thoughtTokens int
+func tokenBreakdown(prompt, text, thought string, contextTokens int, upstream *gemini.Usage) (int, int, int) {
 	if upstream != nil && (upstream.PromptTokens > 0 || upstream.CompletionTokens > 0 || upstream.ThoughtTokens > 0) {
-		promptTokens = upstream.PromptTokens
-		completionTokens = upstream.CompletionTokens
-		thoughtTokens = upstream.ThoughtTokens
-	} else {
-		promptTokens = tokencount.Content(prompt)
-		completionTokens = tokencount.Content(text)
-		thoughtTokens = tokencount.Content(thought)
+		return upstream.PromptTokens, upstream.CompletionTokens, upstream.ThoughtTokens
 	}
+	return contextTokens + tokencount.Content(prompt), tokencount.Content(text), tokencount.Content(thought)
+}
+
+func computeUsage(prompt, text, thought string, contextTokens int, upstream *gemini.Usage) map[string]any {
+	promptTokens, completionTokens, thoughtTokens := tokenBreakdown(prompt, text, thought, contextTokens, upstream)
 	out := map[string]any{
 		"prompt_tokens":     promptTokens,
 		"completion_tokens": completionTokens,

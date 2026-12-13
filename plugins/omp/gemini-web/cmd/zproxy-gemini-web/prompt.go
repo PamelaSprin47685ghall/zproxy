@@ -32,6 +32,12 @@ type chatRequest struct {
 	Messages        []chatMessage      `json:"messages"`
 	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
 	IncludeUsage    bool               `json:"include_usage,omitempty"`
+	// Multi-turn Gemini Web session continuation (mirrors upstream GEMINI_CONTINUE_SESSION).
+	ContinueSession bool   `json:"continue_session,omitempty"`
+	SessionTTLMs    int64  `json:"session_ttl_ms,omitempty"`
+	SessionScope    string `json:"session_scope,omitempty"`
+	ResumeKey       string `json:"resume_key,omitempty"`
+	ClientTools     bool   `json:"client_tools,omitempty"`
 	// Native tool fields are explicitly forbidden here: OMP owns the tool dialect.
 	Tools             json.RawMessage `json:"tools,omitempty"`
 	Functions         json.RawMessage `json:"functions,omitempty"`
@@ -155,25 +161,29 @@ func decodeChatContent(role string, raw json.RawMessage, imageIndex *int) (strin
 	return builder.String(), files, nil
 }
 
-// buildPrompt converts a validated text-dialect OpenAI chat conversation into a
-// plain Gemini Web prompt plus inline image attachments. It intentionally omits
-// all upstream tool-calling prompts and parsers: OMP owns the XML tool dialect.
-func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
+func validateChatRequest(req chatRequest) error {
 	if isNonEmptyJSON(req.Tools) || isNonEmptyJSON(req.Functions) || isNonEmptyJSON(req.ToolChoice) ||
 		isNonEmptyJSON(req.FunctionCall) || isNonEmptyJSON(req.ParallelToolCalls) {
-		return "", nil, errors.New("native tool fields are not supported; use the OMP client text dialect")
+		return errors.New("native tool fields are not supported; use the OMP client text dialect")
 	}
 	if len(req.Messages) == 0 {
+		return errors.New("messages are required")
+	}
+	return nil
+}
+
+func buildPromptFromMessages(messages []chatMessage) (string, []gemini.FileData, error) {
+	if len(messages) == 0 {
 		return "", nil, errors.New("messages are required")
 	}
 	type turn struct {
 		role string
 		text string
 	}
-	turns := make([]turn, 0, len(req.Messages))
+	turns := make([]turn, 0, len(messages))
 	var files []gemini.FileData
 	imageIndex := 0
-	for _, msg := range req.Messages {
+	for _, msg := range messages {
 		if isNonEmptyJSON(msg.ToolCalls) || isNonEmptyJSON(msg.FunctionCall) || isNonEmptyJSON(msg.ToolCallID) {
 			return "", nil, errors.New("native tool history is not supported; use client-encoded tool history")
 		}
@@ -219,4 +229,14 @@ func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
 	}
 	builder.WriteString("<|im_start|>assistant\n")
 	return builder.String(), files, nil
+}
+
+// buildPrompt converts a validated text-dialect OpenAI chat conversation into a
+// plain Gemini Web prompt plus inline image attachments. It intentionally omits
+// all upstream tool-calling prompts and parsers: OMP owns the XML tool dialect.
+func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
+	if err := validateChatRequest(req); err != nil {
+		return "", nil, err
+	}
+	return buildPromptFromMessages(req.Messages)
 }

@@ -36,6 +36,7 @@ const (
 	defaultAccountConcurrency = 4
 	initTimeout               = 45 * time.Second
 	rotateTimeout             = 45 * time.Second
+	deleteChatTimeout         = 10 * time.Second
 )
 
 // webClient abstracts *gemini.Client so unit tests exercise the full IPC and SSE
@@ -48,6 +49,9 @@ type webClient interface {
 	AcquireRequest(ctx context.Context) (func(), error)
 	Stream(ctx context.Context, request gemini.GenerateRequest, emit func(gemini.Event) error) error
 	Models() []gemini.Model
+	ResolveModel(id string) (gemini.Model, error)
+	TemporaryChats() bool
+	DeleteConversation(ctx context.Context, cid string, mode int, variant string, level gemini.ThinkingLevel) error
 	Email() string
 	Tier() string
 	ContextWindow() int
@@ -256,23 +260,76 @@ func (a *managedAccount) ensureInit(ctx context.Context) error {
 }
 
 type worker struct {
-	mu       sync.Mutex
-	accounts map[string]*managedAccount
-	factory  clientFactory
-	stop     func()
+	mu            sync.Mutex
+	accounts      map[string]*managedAccount
+	factory       clientFactory
+	sessions      *sessionStore
+	cleanupCancel context.CancelFunc
+	cleanupDone   chan struct{}
+	stop          func()
 }
 
 func newWorker(factory clientFactory) *worker {
 	if factory == nil {
 		factory = defaultClientFactory
 	}
-	return &worker{
-		accounts: make(map[string]*managedAccount),
-		factory:  factory,
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &worker{
+		accounts:      make(map[string]*managedAccount),
+		factory:       factory,
+		sessions:      newSessionStore(),
+		cleanupCancel: cancel,
+		cleanupDone:   make(chan struct{}),
+	}
+	go w.runTemporaryCleanup(ctx)
+	return w
+}
+
+func (w *worker) runTemporaryCleanup(ctx context.Context) {
+	defer close(w.cleanupDone)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			w.deleteTemporaryChats(ctx, w.sessions.takeTemporary(now, false), true)
+		}
+	}
+}
+
+func (w *worker) deleteTemporaryChats(ctx context.Context, chats map[string]temporaryChatEntry, retryOnFailure bool) {
+	for cid, chat := range chats {
+		w.mu.Lock()
+		account := w.accounts[chat.accountHandle]
+		w.mu.Unlock()
+		if account == nil || !account.isInitialized() {
+			continue
+		}
+		delCtx, cancel := context.WithTimeout(ctx, deleteChatTimeout)
+		err := account.client.DeleteConversation(delCtx, cid, chat.mode, chat.variant, chat.level)
+		cancel()
+		if err != nil {
+			logging.Warn(chat.accountHandle, "删除网页会话失败", "会话", cid, "错误", err)
+			if retryOnFailure && ctx.Err() == nil {
+				w.sessions.requeueTemporary(cid, chat)
+			}
+			continue
+		}
+		logging.Info(chat.accountHandle, "已删除网页会话", "会话", cid)
 	}
 }
 
 func (w *worker) closeAll() {
+	if w.cleanupCancel != nil {
+		w.cleanupCancel()
+		<-w.cleanupDone
+	}
+	delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	w.deleteTemporaryChats(delCtx, w.sessions.takeTemporary(time.Now(), true), false)
+	cancel()
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for id, account := range w.accounts {
@@ -537,6 +594,29 @@ func (w *worker) handleCookies(rw http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (w *worker) handleBindSession(rw http.ResponseWriter, r *http.Request) {
+	var input struct {
+		TurnID       string `json:"turnId"`
+		Handle       string `json:"handle"`
+		SessionScope string `json:"sessionScope"`
+		Key          string `json:"key"`
+		SessionTTLMs int64  `json:"sessionTtlMs,omitempty"`
+	}
+	if err := readJSONBody(r.Body, 8192, &input); err != nil {
+		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		return
+	}
+	turnID := strings.TrimSpace(input.TurnID)
+	handle := strings.TrimSpace(input.Handle)
+	key := scopedResumeKey(input.SessionScope, handle, input.Key)
+	if turnID == "" || handle == "" || key == "" {
+		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "turnId, handle, and key are required")
+		return
+	}
+	bound := w.sessions.alias(turnID, handle, key, clampSessionTTL(input.SessionTTLMs))
+	writeJSON(rw, http.StatusOK, map[string]any{"bound": bound})
+}
+
 func (w *worker) handleRotate(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Account accountCredentials `json:"account"`
@@ -738,6 +818,8 @@ func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		w.handleRotate(cw, r)
 	case "POST /cookies":
 		w.handleCookies(cw, r)
+	case "POST /bind-session":
+		w.handleBindSession(cw, r)
 	case "POST /chat":
 		w.handleChat(cw, r)
 	default:

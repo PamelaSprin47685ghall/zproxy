@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { recordGatewayUsage } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
-import { encodeInbandToolHistory, renderInbandToolPrompt } from "@oh-my-pi/pi-ai/dialect";
+import { encodeInbandToolHistory, parseInbandToolMessage, renderInbandToolPrompt } from "@oh-my-pi/pi-ai/dialect";
 import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -31,7 +31,9 @@ const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 const SOURCE_ID = "zproxy-gemini-web";
 const DEFAULT_MAX_OUTPUT_TOKENS = 65536;
 const DEFAULT_CONTEXT_WINDOW = 32768;
+const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const INLINE_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 const IMAGE_DETAILS = new Set(["auto", "low", "high"]);
 
@@ -83,6 +85,61 @@ function toWorkerAssistantContent(content) {
     .filter(block => block?.type === "text" && typeof block.text === "string")
     .map(block => block.text)
     .join("\n");
+}
+
+function canonicalizeWorkerMessage(msg) {
+  const role = msg.role === "developer" ? "system" : msg.role;
+  const content = msg.content;
+  if (typeof content === "string") {
+    return { r: role, t: content.trim() };
+  }
+  if (Array.isArray(content)) {
+    const texts = [];
+    const images = [];
+    for (const part of content) {
+      if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+      else if (part?.type === "image_url" && typeof part.image_url?.url === "string") {
+        images.push(createHash("sha256").update(part.image_url.url).digest("hex").slice(0, 32));
+      }
+    }
+    return { r: role, t: texts.join("\n").trim(), ...(images.length ? { i: images } : {}) };
+  }
+  return { r: role, t: "" };
+}
+
+function hashWorkerHistory(messages) {
+  return createHash("sha256")
+    .update(JSON.stringify({ v: 1, m: messages.map(canonicalizeWorkerMessage) }))
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function computeResumeKey(messages) {
+  for (let i = messages.length - 1; i > 0; i--) {
+    if (messages[i].role === "assistant") {
+      return i + 1 < messages.length ? hashWorkerHistory(messages.slice(0, i + 1)) : "";
+    }
+  }
+  return "";
+}
+
+function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
+  const seed = {
+    role: "assistant",
+    content: [{ type: "text", text: rawText }],
+    api: "openai-completions",
+    provider: GEMINI_WEB_PROVIDER,
+    model: modelId,
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: 0,
+  };
+  const parsed = parseInbandToolMessage(seed, "xml", activeTools);
+  const reencoded = encodeInbandToolHistory([parsed], "xml", allTools);
+  return toWorkerAssistantContent(reencoded[0]?.content ?? []);
 }
 
 /**
@@ -168,6 +225,9 @@ export function prepareGeminiWebRequest(body, model) {
     reasoningEffort,
     includeUsage: body.stream !== true || parsed.options.extra?.includeStreamingUsage === true,
     useXmlDecode: activeTools.length > 0,
+    activeTools,
+    allTools,
+    resumeKey: computeResumeKey(workerMessages),
   };
 }
 
@@ -178,26 +238,74 @@ function failureResponse(status, message, { type, retryAfter } = {}) {
   return new Response(JSON.stringify({ error: { type: errorType, message } }), { status, headers });
 }
 
-function guardDialectStream(response) {
+function guardDialectStream(response, onComplete) {
   const guard = createTextDialectGuard();
+  let turnId = "";
+  let captured = "";
+  let captureOverflow = false;
+  let completed = false;
+  const complete = () => {
+    if (completed || !onComplete || !turnId || captureOverflow) return;
+    completed = true;
+    onComplete({ turnId, text: captured });
+  };
   return rebuildResponse(response, transformSseStream(response.body, {
     onFrame(frame, emit) {
       guard.check(frame);
+      if (onComplete && frame.data) {
+        if (frame.isDone) {
+          complete();
+        } else {
+          const value = frame.json();
+          if (value && typeof value === "object") {
+            if (!turnId && typeof value.id === "string") turnId = value.id;
+            const delta = value.choices?.[0]?.delta?.content;
+            if (typeof delta === "string" && delta.length > 0 && !captureOverflow) {
+              if (captured.length + delta.length <= MAX_CAPTURED_REPLY_CHARS) captured += delta;
+              else captureOverflow = true;
+            }
+          }
+        }
+      }
       emit(frame.raw + "\n\n");
     },
-    onFlush() { guard.finish(); },
+    onFlush() {
+      guard.finish();
+      complete();
+    },
   }));
 }
 
 function normalizeGeminiWebConfig(value) {
-  if (value === undefined) return { mode: "auto", proxy: "", binary: defaultGeminiWebBinary() };
+  if (value === undefined) {
+    return {
+      mode: "auto",
+      proxy: "",
+      binary: defaultGeminiWebBinary(),
+      continueSession: true,
+      sessionTtlMs: DEFAULT_SESSION_TTL_MS,
+      saveHistory: false,
+    };
+  }
   if (typeof value === "boolean") {
-    return { mode: value ? "on" : "off", proxy: "", binary: defaultGeminiWebBinary() };
+    return {
+      mode: value ? "on" : "off",
+      proxy: "",
+      binary: defaultGeminiWebBinary(),
+      continueSession: true,
+      sessionTtlMs: DEFAULT_SESSION_TTL_MS,
+      saveHistory: false,
+    };
   }
   return {
     mode: value.enabled === false ? "off" : "on",
     proxy: value.proxy ?? "",
     binary: value.binary ?? defaultGeminiWebBinary(),
+    continueSession: value.continueSession !== false,
+    sessionTtlMs: Number.isInteger(value.sessionTtlMs) && value.sessionTtlMs >= 60_000
+      ? value.sessionTtlMs
+      : DEFAULT_SESSION_TTL_MS,
+    saveHistory: value.saveHistory === true,
   };
 }
 
@@ -331,7 +439,12 @@ export function createRemoteGeminiWeb({
       try {
         const handle = geminiWebHandle(row.credential, row.id);
         const reply = await getWorker().models({
-          account: { handle, ...decoded, proxy: settings.proxy },
+          account: {
+            handle,
+            ...decoded,
+            proxy: settings.proxy,
+            ...(settings.saveHistory ? { saveHistory: true } : {}),
+          },
           refresh: false,
         });
         if (!closed && Number(reply?.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0) && Array.isArray(reply?.cookies) && reply.cookies.length) {
@@ -392,7 +505,12 @@ export function createRemoteGeminiWeb({
         try {
           const handle = geminiWebHandle(row.credential, row.id);
           const reply = await getWorker().models({
-            account: { handle, ...decoded, proxy: settings.proxy },
+            account: {
+              handle,
+              ...decoded,
+              proxy: settings.proxy,
+              ...(settings.saveHistory ? { saveHistory: true } : {}),
+            },
             refresh: config.discovery === "online",
           });
           if (Array.isArray(reply?.models) && reply.models.length > 0) {
@@ -533,16 +651,44 @@ export function createRemoteGeminiWeb({
         try {
           observer.onContact?.(new URL("https://gemini.google.com/"));
           trace?.write("upstream_request", { url: "unix://zproxy-gemini-web/chat", method: "POST", model: model.id });
-          let reply = await getWorker().chat({
-            account: { handle: handleId, ...decoded, proxy: settings.proxy },
+          const currentWorker = getWorker();
+          let reply = await currentWorker.chat({
+            account: {
+              handle: handleId,
+              ...decoded,
+              proxy: settings.proxy,
+              ...(settings.saveHistory ? { saveHistory: true } : {}),
+            },
             model: model.id,
             messages: prepared.messages,
             ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
             include_usage: prepared.includeUsage,
+            ...(settings.continueSession ? {
+              continue_session: true,
+              session_ttl_ms: settings.sessionTtlMs,
+              session_scope: scope.name,
+              ...(prepared.resumeKey ? { resume_key: prepared.resumeKey } : {}),
+            } : {}),
+            ...(prepared.useXmlDecode ? { client_tools: true } : {}),
           }, { signal: controller.signal });
 
           if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
-            if (reply.body) reply = guardDialectStream(reply);
+            const bindAlias = settings.continueSession && prepared.useXmlDecode && typeof currentWorker.bindSession === "function"
+              ? ({ turnId, text }) => {
+                  try {
+                    const canonicalText = canonicalXmlAssistantReply(text, model.id, prepared.activeTools, prepared.allTools);
+                    const canonicalKey = hashWorkerHistory([...prepared.messages, { role: "assistant", content: canonicalText }]);
+                    void currentWorker.bindSession({
+                      turnId,
+                      handle: handleId,
+                      sessionScope: scope.name,
+                      key: canonicalKey,
+                      sessionTtlMs: settings.sessionTtlMs,
+                    }).catch(() => {});
+                  } catch {}
+                }
+              : undefined;
+            if (reply.body) reply = guardDialectStream(reply, bindAlias);
             const checked = await admit(reply, controller.signal, config.headerTimeoutMs, undefined, observer.classifyError);
             if (checked.error) reply = checked.error;
             else reply = checked.response;

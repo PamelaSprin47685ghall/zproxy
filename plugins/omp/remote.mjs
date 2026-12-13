@@ -117,9 +117,16 @@ export function validateConfig(value, base = process.cwd()) {
     }
     const gw = { ...config.geminiWeb };
     for (const key of Object.keys(gw)) {
-      if (!["enabled", "proxy", "binary"].includes(key)) throw new Error(`Unknown geminiWeb configuration field: ${key}`);
+      if (!["enabled", "proxy", "binary", "continueSession", "sessionTtlMs", "saveHistory"].includes(key)) {
+        throw new Error(`Unknown geminiWeb configuration field: ${key}`);
+      }
     }
     if (gw.enabled !== undefined && typeof gw.enabled !== "boolean") throw new Error("Invalid geminiWeb.enabled.");
+    if (gw.continueSession !== undefined && typeof gw.continueSession !== "boolean") throw new Error("Invalid geminiWeb.continueSession.");
+    if (gw.saveHistory !== undefined && typeof gw.saveHistory !== "boolean") throw new Error("Invalid geminiWeb.saveHistory.");
+    if (gw.sessionTtlMs !== undefined && (!Number.isInteger(gw.sessionTtlMs) || gw.sessionTtlMs < 60000 || gw.sessionTtlMs > 86400000)) {
+      throw new Error("Invalid geminiWeb.sessionTtlMs.");
+    }
     if (gw.proxy !== undefined && gw.proxy !== "") plain(gw.proxy, 1024, "geminiWeb.proxy");
     if (gw.binary !== undefined) gw.binary = resolve(base, plain(gw.binary, 4096, "geminiWeb.binary"));
     config.geminiWeb = gw;

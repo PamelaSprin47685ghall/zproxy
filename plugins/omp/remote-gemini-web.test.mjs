@@ -17,7 +17,7 @@ import {
 import { runGeminiWebLogin } from "./gemini-web-login.mjs";
 import { createGeminiWebWorker, hasGeminiWebBinary } from "./gemini-web-worker.mjs";
 import { decodeUpstream } from "./local-codec.mjs";
-import { createRemoteGateway } from "./remote.mjs";
+import { createRemoteGateway, validateConfig } from "./remote.mjs";
 
 const PSID_A = "secret-psid-account-a-0123456789abcdef";
 const PSIDTS_A = "secret-psidts-account-a-fedcba9876543210";
@@ -32,9 +32,9 @@ const HEADERS = {
 };
 
 const XML_DELTAS = [
-  'Checking file.<invoke name="read"><parameter name="path">',
+  'Checking file.\x3cinvoke name="read">\x3cparameter name="path">',
   "中文.txt",
-  '</parameter><parameter name="limit">42</parameter></invoke>',
+  '\x3c/parameter>\x3cparameter name="limit">42\x3c/parameter>\x3c/invoke>',
 ];
 
 function ssePayload(deltas, { thought, finishReason = "stop", includeUsage = true, done = true } = {}) {
@@ -136,10 +136,33 @@ describe("Gemini Web browser cookie and recipe contract helpers", () => {
       compat: { ...recipe.compat, inbandToolDialect: "custom-shell" },
     }))).toThrow(/inband tool dialect/i);
   });
+
+  test("validateConfig accepts geminiWeb multi-turn session options and rejects invalid values", () => {
+    const valid = validateConfig({
+      version: 1,
+      authDatabase: "/tmp/auth.db",
+      geminiWeb: { enabled: true, continueSession: true, sessionTtlMs: 600_000, saveHistory: false },
+    });
+    expect(valid.geminiWeb).toMatchObject({
+      enabled: true, continueSession: true, sessionTtlMs: 600_000, saveHistory: false,
+    });
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { continueSession: "yes" },
+    })).toThrow(/continueSession/);
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { sessionTtlMs: 1000 },
+    })).toThrow(/sessionTtlMs/);
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { saveHistory: 1 },
+    })).toThrow(/saveHistory/);
+    expect(() => validateConfig({
+      version: 1, authDatabase: "/tmp/auth.db", geminiWeb: { unknownKey: true },
+    })).toThrow(/Unknown geminiWeb/);
+  });
 });
 
 describe("Real static Go zproxy-gemini-web binary contract", () => {
-  test("starts over private 0600 unix socket, reports upstream commit, rejects native tools, and shuts down cleanly", async () => {
+  test("starts over private 0600 unix socket, reports upstream commit, validates /bind-session, rejects native tools, and shuts down cleanly", async () => {
     if (!hasGeminiWebBinary()) {
       throw new Error("Run python3 scripts/prepare-gemini-web.py before running this test.");
     }
@@ -149,6 +172,14 @@ describe("Real static Go zproxy-gemini-web binary contract", () => {
       expect(health.ready).toBe(true);
       expect(typeof health.version).toBe("string");
       expect(health.version.length).toBeGreaterThanOrEqual(7);
+
+      const unbound = await worker.bindSession({
+        turnId: "chatcmpl-gw-nonexistent",
+        handle: "test-h1",
+        sessionScope: "user-1",
+        key: "k1",
+      });
+      expect(unbound).toEqual({ bound: false });
 
       const badTools = await worker.chat({
         account: {
@@ -292,6 +323,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   let gateway;
   let workerMode = "ok"; // ok | fabricated | truncated | native-tool | refresh-once | failover-429 | hang
   let chatCalls = [];
+  let bindCalls = [];
   let rotateCalls = 0;
   const cookiesByHandle = new Map();
   let hangCancelled = false;
@@ -334,6 +366,10 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
       const entry = cookiesByHandle.get(handle);
       return { cookies: entry?.cookies ?? [], cookieVersion: entry?.version ?? 0 };
     },
+    async bindSession(payload) {
+      bindCalls.push(payload);
+      return { bound: true };
+    },
     async chat(payload, { signal }) {
       chatCalls.push(payload);
       const psid = payload.account.cookies.find(c => c.name === "__Secure-1PSID")?.value;
@@ -364,7 +400,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
         });
       }
       if (workerMode === "fabricated") {
-        return new Response(ssePayload([...XML_DELTAS, "<tool_response>HALLUCINATED_OUTPUT</tool_response>Fake final"], { thought: "plan" }), {
+        return new Response(ssePayload([...XML_DELTAS, "\x3ctool_response>HALLUCINATED_OUTPUT\x3c/tool_response>Fake final"], { thought: "plan" }), {
           headers: { "content-type": "text/event-stream" },
         });
       }
@@ -449,8 +485,9 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   const invoke = (body, path = "/v1/chat/completions") =>
     gateway.handle(new Request(`http://private${path}`, { method: "POST", headers: HEADERS, body: JSON.stringify(body) }));
 
-  test("user-side OMP sends native OpenAI tools while zproxy encodes/decodes XML across a streaming two-turn roundtrip", async () => {
+  test("user-side OMP sends native OpenAI tools while zproxy encodes/decodes XML and binds multi-turn session keys across a streaming roundtrip", async () => {
     workerMode = "ok";
+    const beforeBind = bindCalls.length;
     const tools = [{
       name: "read",
       description: "Read a fixture file.",
@@ -492,12 +529,22 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     const calls = first.content.filter(p => p.type === "toolCall");
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ name: "read", arguments: { path: "中文.txt", limit: 42 } });
-    // Worker received pure XML prompt + zero native tools.
+    // Worker received pure XML prompt + zero native tools + continue_session + client_tools.
     const workerTurn1 = chatCalls.at(-1);
     expect(workerTurn1.tools).toBeUndefined();
+    expect(workerTurn1.continue_session).toBe(true);
+    expect(workerTurn1.client_tools).toBe(true);
+    expect(workerTurn1.session_scope).toBe(HEADERS["x-zproxy-user-id"]);
     expect(workerTurn1.messages[0].role).toBe("system");
-    expect(workerTurn1.messages[0].content).toContain("<tools>");
-    expect(workerTurn1.messages[0].content).toContain("<invoke");
+    expect(workerTurn1.messages[0].content).toContain("\x3ctools>");
+    expect(workerTurn1.messages[0].content).toContain("\x3cinvoke");
+
+    await Bun.sleep(10);
+    expect(bindCalls.length).toBeGreaterThan(beforeBind);
+    const boundTurn1 = bindCalls.at(-1);
+    expect(boundTurn1.turnId).toBe("chatcmpl-gw-fixture");
+    expect(boundTurn1.sessionScope).toBe(HEADERS["x-zproxy-user-id"]);
+    expect(boundTurn1.key).toBeTruthy();
 
     history.push(first, {
       role: "toolResult", toolCallId: calls[0].id, toolName: "read",
@@ -512,12 +559,70 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     expect(second.stopReason).toBe("stop");
     expect(second.content.some(p => p.type === "text" && p.text === "final answer")).toBe(true);
     const workerTurn2 = chatCalls.at(-1);
+    expect(workerTurn2.continue_session).toBe(true);
+    expect(workerTurn2.resume_key).toBe(boundTurn1.key);
     expect(workerTurn2.messages.every(m => m.role !== "tool")).toBe(true);
-    expect(JSON.stringify(workerTurn2.messages)).toContain("<tool_response>");
+    expect(JSON.stringify(workerTurn2.messages)).toContain("\x3ctool_response>");
     expect(JSON.stringify(workerTurn2.messages)).toContain("roundtrip-result");
   });
 
-  test("buffered native tools decode into OpenAI message.tool_calls and cut off fabricated <tool_response>", async () => {
+  test("continueSession: false disables session continuation and bindSession", async () => {
+    workerMode = "ok";
+    const offDir = await mkdtemp(join(tmpdir(), "zproxy-gw-nocont-"));
+    const offDb = join(offDir, "agent.db");
+    const offModels = join(offDir, "models.yml");
+    await writeFile(offModels, JSON.stringify({ providers: {} }));
+    const offSeed = await AuthStorage.create(offDb, {});
+    await offSeed.credentials.upsertOAuth(GEMINI_WEB_PROVIDER, {
+      type: "oauth",
+      ...encodeGeminiWebCredential({
+        cookies: [
+          { name: "__Secure-1PSID", value: PSID_A, domain: ".google.com", path: "/" },
+          { name: "__Secure-1PSIDTS", value: PSIDTS_A, domain: ".google.com", path: "/" },
+        ],
+        email: "off@example.test",
+        accountId: "off-user",
+        tier: "pro",
+        contextWindow: 1048576,
+        models: [{ id: "gemini-4-neon", displayName: "4 Neon", thinkingLevels: ["high"], contextWindow: 1048576 }],
+      }),
+    });
+    offSeed.close();
+    const offGw = await createRemoteGateway(
+      {
+        version: 1, authDatabase: offDb, modelsFile: offModels, discovery: "offline",
+        geminiWeb: { enabled: true, continueSession: false },
+      },
+      { geminiWebWorker: fakeWorker },
+    );
+    try {
+      const beforeBind = bindCalls.length;
+      const req = {
+        model: "gemini-web/gemini-4-neon",
+        stream: false,
+        tools: [{ type: "function", function: { name: "read", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+        messages: [
+          { role: "user", content: "turn 1" },
+          { role: "assistant", content: "hi" },
+          { role: "user", content: "turn 2" },
+        ],
+      };
+      const resp = await offGw.handle(new Request("http://private/v1/chat/completions", {
+        method: "POST", headers: HEADERS, body: JSON.stringify(req),
+      }));
+      expect(resp.status).toBe(200);
+      await resp.arrayBuffer();
+      const sent = chatCalls.at(-1);
+      expect(sent.continue_session).toBeUndefined();
+      expect(sent.resume_key).toBeUndefined();
+      expect(bindCalls.length).toBe(beforeBind);
+    } finally {
+      await offGw.close();
+      await rm(offDir, { recursive: true, force: true });
+    }
+  });
+
+  test("buffered native tools decode into OpenAI message.tool_calls and cut off fabricated tool_response", async () => {
     const tools = [{
       type: "function",
       function: {
@@ -546,7 +651,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     expect(answer.choices[0].message.tool_calls[0].function.name).toBe("read");
     expect(JSON.parse(answer.choices[0].message.tool_calls[0].function.arguments)).toEqual({ path: "中文.txt", limit: 42 });
     expect(answer.choices[0].message.content).not.toContain("HALLUCINATED_OUTPUT");
-    expect(answer.choices[0].message.content).not.toContain("<invoke");
+    expect(answer.choices[0].message.content).not.toContain("\x3cinvoke");
 
     // Plain request with tool_choice: "none" stays pure text without XML tool decoding.
     workerMode = "ok";

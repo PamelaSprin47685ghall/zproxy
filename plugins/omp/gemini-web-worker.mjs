@@ -299,6 +299,7 @@ export function createGeminiWebWorker({ binary = DEFAULT_BINARY, onExit } = {}) 
     models(payload, options) { return jsonCall("/models", payload, options); },
     rotate(payload, options) { return jsonCall("/rotate", payload, options); },
     cookies(handle, options) { return jsonCall("/cookies", { handle }, options); },
+    bindSession(payload, options) { return jsonCall("/bind-session", payload, options); },
     async chat(payload, { signal } = {}) {
       const address = await start();
       if (stopping || child?.exitCode !== null) throw new Error("The Gemini Web worker is not running.");

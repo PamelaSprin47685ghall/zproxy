@@ -402,6 +402,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length) if length else b"{{}}"
         body = json.loads(raw.decode("utf-8"))
+        if self.path == "/bind-session":
+            out = json.dumps({{"bound": True}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if self.path == "/cookies":
             out = json.dumps({{"cookies": [
                 {{"name": "__Secure-1PSID", "value": expected_psid, "domain": ".google.com", "path": "/"}},

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,35 +17,57 @@ import (
 )
 
 type fakeWebClient struct {
+	mu            sync.Mutex
 	initErr       error
 	models        []gemini.Model
 	email         string
 	tier          string
 	contextWindow int
+	saveHistory   bool
 	streamFn      func(ctx context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error
 	rotateFn      func(ctx context.Context) (time.Duration, error)
 	save          func([]gemini.Cookie) error
 	closed        bool
 	lastReq       gemini.GenerateRequest
+	requests      []gemini.GenerateRequest
+	deletedCIDs   []string
 }
 
-func (f *fakeWebClient) Init(context.Context) error                             { return f.initErr }
-func (f *fakeWebClient) FetchUsage(context.Context) (gemini.UsageInfo, error)   { return gemini.UsageInfo{}, gemini.ErrUsageUnavailable }
-func (f *fakeWebClient) CachedUsage() *gemini.UsageInfo                         { return nil }
-func (f *fakeWebClient) ObserveCatalog()                                        {}
-func (f *fakeWebClient) AcquireRequest(context.Context) (func(), error)         { return func() {}, nil }
+func (f *fakeWebClient) Init(context.Context) error                           { return f.initErr }
+func (f *fakeWebClient) FetchUsage(context.Context) (gemini.UsageInfo, error) { return gemini.UsageInfo{}, gemini.ErrUsageUnavailable }
+func (f *fakeWebClient) CachedUsage() *gemini.UsageInfo                       { return nil }
+func (f *fakeWebClient) ObserveCatalog()                                      {}
+func (f *fakeWebClient) AcquireRequest(context.Context) (func(), error)       { return func() {}, nil }
 func (f *fakeWebClient) Stream(ctx context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
+	f.mu.Lock()
 	f.lastReq = req
+	f.requests = append(f.requests, req)
+	f.mu.Unlock()
 	if f.streamFn != nil {
 		return f.streamFn(ctx, req, emit)
 	}
 	return nil
 }
 func (f *fakeWebClient) Models() []gemini.Model { return f.models }
-func (f *fakeWebClient) Email() string          { return f.email }
-func (f *fakeWebClient) Tier() string           { return f.tier }
-func (f *fakeWebClient) ContextWindow() int     { return f.contextWindow }
-func (f *fakeWebClient) CloseIdleConnections()  { f.closed = true }
+func (f *fakeWebClient) ResolveModel(id string) (gemini.Model, error) {
+	for _, m := range f.models {
+		if m.ID == id {
+			return m, nil
+		}
+	}
+	return gemini.Model{ID: id}, nil
+}
+func (f *fakeWebClient) TemporaryChats() bool { return !f.saveHistory }
+func (f *fakeWebClient) DeleteConversation(_ context.Context, cid string, _ int, _ string, _ gemini.ThinkingLevel) error {
+	f.mu.Lock()
+	f.deletedCIDs = append(f.deletedCIDs, cid)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeWebClient) Email() string         { return f.email }
+func (f *fakeWebClient) Tier() string          { return f.tier }
+func (f *fakeWebClient) ContextWindow() int    { return f.contextWindow }
+func (f *fakeWebClient) CloseIdleConnections() { f.closed = true }
 func (f *fakeWebClient) Rotate(ctx context.Context) (time.Duration, error) {
 	if f.rotateFn != nil {
 		return f.rotateFn(ctx)
@@ -74,6 +97,22 @@ func postJSON(t *testing.T, handler http.Handler, path string, payload any) *htt
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func extractSSEID(t *testing.T, wire string) string {
+	t.Helper()
+	for _, line := range strings.Split(wire, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err == nil {
+			if id, ok := chunk["id"].(string); ok && id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 func TestModelsFilterAndCookieSync(t *testing.T) {
@@ -158,16 +197,18 @@ func TestSSEWriterKeepaliveDuringSilentThinking(t *testing.T) {
 }
 
 func TestChatStreamingXMLDialectThoughtAndUsage(t *testing.T) {
+	const xmlPrefix = "\x3cinvoke name=\"read\">\x3cparameter name=\"path\">"
+	const xmlFull = "\x3cinvoke name=\"read\">\x3cparameter name=\"path\">中文.txt\x3c/parameter>\x3c/invoke>"
 	fake := &fakeWebClient{email: "alice@example.test", contextWindow: 32768}
 	fake.streamFn = func(_ context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
 		if err := emit(gemini.Event{Kind: gemini.EventThought, Operation: gemini.SnapshotAppend, Delta: "thinking..."}); err != nil {
 			return err
 		}
-		if err := emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: `<invoke name="read"><parameter name="path">`}); err != nil {
+		if err := emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: xmlPrefix}); err != nil {
 			return err
 		}
 		// Snapshot replace with overlapping prefix must emit only the new suffix.
-		if err := emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotReplace, Snapshot: `<invoke name="read"><parameter name="path">中文.txt</parameter></invoke>`}); err != nil {
+		if err := emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotReplace, Snapshot: xmlFull}); err != nil {
 			return err
 		}
 		return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
@@ -185,7 +226,7 @@ func TestChatStreamingXMLDialectThoughtAndUsage(t *testing.T) {
 		"reasoning_effort": "high",
 		"include_usage":    true,
 		"messages": []map[string]any{
-			{"role": "system", "content": "<tools>read</tools>"},
+			{"role": "system", "content": "\x3ctools>read\x3c/tools>"},
 			{"role": "user", "content": []map[string]any{
 				{"type": "text", "text": "Inspect this"},
 				{"type": "image_url", "image_url": map[string]any{"url": imgURL}},
@@ -201,7 +242,7 @@ func TestChatStreamingXMLDialectThoughtAndUsage(t *testing.T) {
 	if fake.lastReq.ThinkingLevel != gemini.ThinkingHigh {
 		t.Fatalf("expected ThinkingHigh, got %v", fake.lastReq.ThinkingLevel)
 	}
-	if !strings.Contains(fake.lastReq.Prompt, "<tools>read</tools>") {
+	if !strings.Contains(fake.lastReq.Prompt, "\x3ctools>read\x3c/tools>") {
 		t.Fatalf("expected XML tool catalog verbatim in prompt: %q", fake.lastReq.Prompt)
 	}
 	if len(fake.lastReq.Files) != 1 || !bytes.Equal(fake.lastReq.Files[0].Data, pngBytes) {
@@ -245,7 +286,7 @@ func TestChatStreamingXMLDialectThoughtAndUsage(t *testing.T) {
 	if gotThought != "thinking..." {
 		t.Fatalf("unexpected thought: %q", gotThought)
 	}
-	if gotText != `<invoke name="read"><parameter name="path">中文.txt</parameter></invoke>` {
+	if gotText != xmlFull {
 		t.Fatalf("unexpected text: %q", gotText)
 	}
 	if gotFinish != "stop" {
@@ -408,5 +449,214 @@ func TestPreOutputRegenerationAndRotateDeduplication(t *testing.T) {
 	})
 	if rec3.Code != http.StatusOK || streamCalls != 2 || !strings.Contains(rec3.Body.String(), "RECOVERED") {
 		t.Fatalf("expected pre-output regeneration recovery, got status=%d calls=%d body=%s", rec3.Code, streamCalls, rec3.Body.String())
+	}
+}
+
+func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
+	turn := 0
+	fake := &fakeWebClient{
+		email: "alice@example.test",
+		tier:  "ultra",
+		streamFn: func(_ context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
+			turn++
+			snap := req.Conversation.Snapshot()
+			switch turn {
+			case 1:
+				if snap.CID != "" || req.Branch {
+					t.Errorf("turn 1 must start fresh, got cid=%q branch=%v", snap.CID, req.Branch)
+				}
+				next := gemini.ConversationSnapshot{CID: "c_1", RID: "r_1", RCID: "rc_1", Token: "tok_1", Turns: 1}
+				req.Conversation.Update(next)
+				_ = emit(gemini.Event{Kind: gemini.EventSession, Session: next})
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Hello Alice"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			case 2:
+				if snap.CID != "c_1" || snap.RCID != "rc_1" || snap.Token != "tok_1" || req.Branch {
+					t.Errorf("turn 2 expected linear continuation on c_1/rc_1, got snap=%+v branch=%v", snap, req.Branch)
+				}
+				if req.Prompt != "What is my name?" {
+					t.Errorf("turn 2 expected incremental prompt only, got %q", req.Prompt)
+				}
+				next := gemini.ConversationSnapshot{CID: "c_1", RID: "r_2", RCID: "rc_2", Token: "tok_2", Turns: 2}
+				req.Conversation.Update(next)
+				_ = emit(gemini.Event{Kind: gemini.EventSession, Session: next})
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Alice"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			case 3:
+				// Branching from turn 1 (rc_1 while latest is rc_2) must set Branch=true.
+				if snap.CID != "c_1" || snap.RCID != "rc_1" || !req.Branch {
+					t.Errorf("turn 3 expected Branch=true from rc_1, got snap=%+v branch=%v", snap, req.Branch)
+				}
+				if req.Prompt != "Tell me a joke." {
+					t.Errorf("turn 3 expected incremental branch prompt only, got %q", req.Prompt)
+				}
+				next := gemini.ConversationSnapshot{CID: "c_1", RID: "r_3", RCID: "rc_3", Token: "tok_3", Turns: 2}
+				req.Conversation.Update(next)
+				_ = emit(gemini.Event{Kind: gemini.EventSession, Session: next})
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Joke"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			default:
+				// Different session_scope must NOT inherit user-a's conversation.
+				if snap.CID != "" {
+					t.Errorf("different user scope leaked conversation %+v", snap)
+				}
+				if !strings.Contains(req.Prompt, "My name is Alice") {
+					t.Errorf("different user scope must send full prompt, got %q", req.Prompt)
+				}
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Isolated"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			}
+		},
+	}
+	w := newWorker(func(gemini.AccountSource, string, bool) (webClient, error) { return fake, nil })
+	defer w.closeAll()
+
+	rec1 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
+		"continue_session": true, "session_scope": "user-a", "include_usage": true,
+		"messages": []map[string]any{
+			{"role": "system", "content": "Be concise."},
+			{"role": "user", "content": "My name is Alice."},
+		},
+	})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	rec2 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
+		"continue_session": true, "session_scope": "user-a", "include_usage": true,
+		"messages": []map[string]any{
+			{"role": "system", "content": "Be concise."},
+			{"role": "user", "content": "My name is Alice."},
+			{"role": "assistant", "content": "Hello Alice"},
+			{"role": "user", "content": "What is my name?"},
+		},
+	})
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "Alice") {
+		t.Fatalf("turn 2 failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	rec3 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
+		"continue_session": true, "session_scope": "user-a",
+		"messages": []map[string]any{
+			{"role": "system", "content": "Be concise."},
+			{"role": "user", "content": "My name is Alice."},
+			{"role": "assistant", "content": "Hello Alice"},
+			{"role": "user", "content": "Tell me a joke."},
+		},
+	})
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "Joke") {
+		t.Fatalf("turn 3 branch failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+
+	rec4 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
+		"continue_session": true, "session_scope": "user-b",
+		"messages": []map[string]any{
+			{"role": "system", "content": "Be concise."},
+			{"role": "user", "content": "My name is Alice."},
+			{"role": "assistant", "content": "Hello Alice"},
+			{"role": "user", "content": "What is my name?"},
+		},
+	})
+	if rec4.Code != http.StatusOK || !strings.Contains(rec4.Body.String(), "Isolated") {
+		t.Fatalf("turn 4 isolation failed: %d %s", rec4.Code, rec4.Body.String())
+	}
+}
+
+func TestContinueSessionRebuildsOnLostOrModelMismatchAndDeletesTempToolsChat(t *testing.T) {
+	const xmlCall = "\x3cinvoke name=\"read\">\x3cparameter name=\"path\">a.txt\x3c/parameter>\x3c/invoke>"
+	const toolResult = "\x3ctool_response>tool result\x3c/tool_response>"
+	calls := 0
+	fake := &fakeWebClient{
+		email: "alice@example.test",
+		tier:  "ultra",
+		streamFn: func(_ context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
+			calls++
+			switch calls {
+			case 1:
+				if !req.ClientTools {
+					t.Errorf("turn 1 expected ClientTools=true")
+				}
+				next := gemini.ConversationSnapshot{CID: "c_temp_1", RID: "r_1", RCID: "rc_1", Token: "tok_1", Turns: 1, Saved: true}
+				req.Conversation.Update(next)
+				if req.OnSession != nil {
+					req.OnSession(next)
+				}
+				_ = emit(gemini.Event{Kind: gemini.EventSession, Session: next})
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "```xml\n" + xmlCall + "\n```"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			case 2:
+				// Simulate 1050 model mismatch when continuing c_temp_1 with another model.
+				if req.Conversation.Snapshot().CID != "c_temp_1" {
+					t.Errorf("call 2 expected continuation via bound alias key on c_temp_1, got %+v", req.Conversation.Snapshot())
+				}
+				return &gemini.ProtocolError{HTTPStatus: 400, Code: 1050, Message: "model mismatch (1050)"}
+			case 3:
+				// Transparent fallback must rebuild as fresh conversation with full prompt.
+				if req.Conversation.Snapshot().CID != "" {
+					t.Errorf("call 3 fallback must start fresh CID, got %+v", req.Conversation.Snapshot())
+				}
+				if !strings.Contains(req.Prompt, "Initial user turn") || !strings.Contains(req.Prompt, "tool result") {
+					t.Errorf("call 3 fallback must include full conversation history, got %q", req.Prompt)
+				}
+				next := gemini.ConversationSnapshot{CID: "c_temp_2", RID: "r_2", RCID: "rc_2", Token: "tok_2", Turns: 1, Saved: true}
+				req.Conversation.Update(next)
+				if req.OnSession != nil {
+					req.OnSession(next)
+				}
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "REBUILT_OK"})
+				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
+			default:
+				t.Fatalf("unexpected stream call %d", calls)
+				return nil
+			}
+		},
+	}
+	w := newWorker(func(gemini.AccountSource, string, bool) (webClient, error) { return fake, nil })
+
+	// Turn 1 with ClientTools=true -> creates saved temporary chat c_temp_1.
+	rec1 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
+		"continue_session": true, "session_scope": "u1", "client_tools": true,
+		"messages": []map[string]any{{"role": "user", "content": "Initial user turn"}},
+	})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	turnID := extractSSEID(t, rec1.Body.String())
+	if turnID == "" {
+		t.Fatal("missing response id in SSE")
+	}
+
+	// Bind canonical XML alias key (different from raw fenced markdown emitted on turn 1).
+	bindRec := postJSON(t, w, "/bind-session", map[string]any{
+		"turnId": turnID, "handle": "acct-handle-1", "sessionScope": "u1", "key": "canonical-xml-key-1",
+	})
+	if bindRec.Code != http.StatusOK || !strings.Contains(bindRec.Body.String(), `"bound":true`) {
+		t.Fatalf("bind-session failed: %d %s", bindRec.Code, bindRec.Body.String())
+	}
+
+	// Turn 2 resumes via resume_key, hits 1050, transparently rebuilds full prompt -> REBUILT_OK.
+	rec2 := postJSON(t, w, "/chat", map[string]any{
+		"account": fixtureAccount(), "model": "gemini-4-carbon",
+		"continue_session": true, "session_scope": "u1", "client_tools": true,
+		"resume_key": "canonical-xml-key-1",
+		"messages": []map[string]any{
+			{"role": "user", "content": "Initial user turn"},
+			{"role": "assistant", "content": xmlCall},
+			{"role": "user", "content": toolResult},
+		},
+	})
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "REBUILT_OK") {
+		t.Fatalf("turn 2 rebuild failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Closing the worker must clean up all tracked temporary saved chats.
+	w.closeAll()
+	if len(fake.deletedCIDs) != 2 {
+		t.Fatalf("expected 2 temporary chats deleted on shutdown, got %v", fake.deletedCIDs)
 	}
 }
