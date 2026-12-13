@@ -34,6 +34,7 @@ const DEFAULT_CONTEXT_WINDOW = 32768;
 const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
+const MAX_RESUME_CANDIDATES = 256;
 const INLINE_IMAGE_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 const IMAGE_DETAILS = new Set(["auto", "low", "high"]);
 
@@ -114,13 +115,20 @@ function hashWorkerHistory(messages) {
     .slice(0, 32);
 }
 
-function computeResumeKey(messages) {
-  for (let i = messages.length - 1; i > 0; i--) {
+/**
+ * Build descending prefix candidates across every valid assistant boundary
+ * (index + 1 < messages.length), bounded to the newest 256 turns so the worker
+ * can backtrack to the longest matching prefix and branch cleanly.
+ */
+function computeResumeCandidates(messages) {
+  const out = [];
+  // Index 0 cannot be a valid assistant continuation point (no preceding user turn).
+  for (let i = messages.length - 2; i > 0 && out.length < MAX_RESUME_CANDIDATES; i--) {
     if (messages[i].role === "assistant") {
-      return i + 1 < messages.length ? hashWorkerHistory(messages.slice(0, i + 1)) : "";
+      out.push({ index: i, key: hashWorkerHistory(messages.slice(0, i + 1)) });
     }
   }
-  return "";
+  return out;
 }
 
 function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
@@ -138,7 +146,21 @@ function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
     timestamp: 0,
   };
   const parsed = parseInbandToolMessage(seed, "xml", activeTools);
-  const reencoded = encodeInbandToolHistory([parsed], "xml", allTools);
+  // Mirror OpenAI wire encoding (encodeResponse/encodeStream), which concatenates
+  // all text parts with "" into a single content string before replay.
+  const mergedText = parsed.content
+    .filter(block => block?.type === "text" && typeof block.text === "string")
+    .map(block => block.text)
+    .join("");
+  const toolCalls = parsed.content.filter(block => block?.type === "toolCall");
+  const normalized = {
+    ...parsed,
+    content: [
+      ...(mergedText.length > 0 ? [{ type: "text", text: mergedText }] : []),
+      ...toolCalls,
+    ],
+  };
+  const reencoded = encodeInbandToolHistory([normalized], "xml", allTools);
   return toWorkerAssistantContent(reencoded[0]?.content ?? []);
 }
 
@@ -147,9 +169,9 @@ function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
  * `tool_choice`, `assistant.tool_calls`, and `role: "tool"` turns) and encode
  * tool definitions and history using OMP's official XML dialect.
  *
- * The Go worker receives only plain text and bounded inline images; zproxy's
- * local OMP codec decodes XML `<invoke>` calls back into native OpenAI
- * `tool_calls` before delivering them to the caller.
+ * Per-turn constraints (`tool_choice: "required"` / named tool) are kept out of
+ * the stable system prefix and returned as `turnDirective` so multi-turn prefix
+ * hashing stays invariant when `tool_choice` changes between turns.
  */
 export function prepareGeminiWebRequest(body, model) {
   if (!isRecord(body) || (body.stream !== undefined && typeof body.stream !== "boolean")) {
@@ -184,14 +206,14 @@ export function prepareGeminiWebRequest(body, model) {
   }
 
   const systemParts = [...(parsed.context.systemPrompt ?? [])];
+  let turnDirective = "";
   if (activeTools.length > 0) {
-    let toolPrompt = renderInbandToolPrompt(activeTools, "xml");
+    systemParts.push(renderInbandToolPrompt(activeTools, "xml"));
     if (toolChoice === "required") {
-      toolPrompt += "\n\nYou MUST call at least one available tool in this turn using the <invoke> syntax above.";
+      turnDirective = "You MUST call at least one available tool in this turn using the <invoke> syntax above.";
     } else if (typeof toolChoice === "object" && toolChoice?.name) {
-      toolPrompt += `\n\nYou MUST call the "${toolChoice.name}" tool in this turn using the <invoke> syntax above.`;
+      turnDirective = `You MUST call the "${toolChoice.name}" tool in this turn using the <invoke> syntax above.`;
     }
-    systemParts.push(toolPrompt);
   }
 
   const encodedMessages = encodeInbandToolHistory(parsed.context.messages, "xml", allTools);
@@ -219,6 +241,7 @@ export function prepareGeminiWebRequest(body, model) {
   const reasoningEffort = typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()
     ? body.reasoning_effort.trim()
     : undefined;
+  const resumeCandidates = computeResumeCandidates(workerMessages);
 
   return {
     messages: workerMessages,
@@ -227,7 +250,9 @@ export function prepareGeminiWebRequest(body, model) {
     useXmlDecode: activeTools.length > 0,
     activeTools,
     allTools,
-    resumeKey: computeResumeKey(workerMessages),
+    turnDirective,
+    resumeCandidates,
+    resumeKey: resumeCandidates[0]?.key ?? "",
   };
 }
 
@@ -662,12 +687,14 @@ export function createRemoteGeminiWeb({
             model: model.id,
             messages: prepared.messages,
             ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
+            ...(prepared.turnDirective ? { turn_directive: prepared.turnDirective } : {}),
             include_usage: prepared.includeUsage,
             ...(settings.continueSession ? {
               continue_session: true,
               session_ttl_ms: settings.sessionTtlMs,
               session_scope: scope.name,
               ...(prepared.resumeKey ? { resume_key: prepared.resumeKey } : {}),
+              ...(prepared.resumeCandidates.length > 0 ? { resume_candidates: prepared.resumeCandidates } : {}),
             } : {}),
             ...(prepared.useXmlDecode ? { client_tools: true } : {}),
           }, { signal: controller.signal });

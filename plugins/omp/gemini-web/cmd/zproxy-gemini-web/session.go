@@ -59,12 +59,15 @@ type cidLock struct {
 
 // sessionStore mirrors upstream adapter.conversationRegistry in bounded memory:
 // it maps user- and account-scoped history fingerprints to Gemini Web
-// ConversationSnapshots, serializes concurrent continuations of the same CID,
-// detects conversation branches, and tracks temporary saved chats for cleanup.
+// ConversationSnapshots, resolves longest matching prefixes for tree branching,
+// tracks dirty CID heads after failed/cancelled turns so subsequent requests
+// branch explicitly from the clean parent RCID, serializes concurrent access to
+// the same CID, and tracks temporary saved chats for cleanup.
 type sessionStore struct {
 	mu        sync.Mutex
 	entries   map[string]sessionEntry
 	latest    map[string]string
+	dirtyHead map[string]bool
 	cidLocks  map[string]*cidLock
 	active    map[string]int
 	temporary map[string]temporaryChatEntry
@@ -75,6 +78,7 @@ func newSessionStore() *sessionStore {
 	return &sessionStore{
 		entries:   make(map[string]sessionEntry),
 		latest:    make(map[string]string),
+		dirtyHead: make(map[string]bool),
 		cidLocks:  make(map[string]*cidLock),
 		active:    make(map[string]int),
 		temporary: make(map[string]temporaryChatEntry),
@@ -107,14 +111,43 @@ func (s *sessionStore) lookup(keys []string, accountHandle string, ttl time.Dura
 	return "", sessionEntry{}, false
 }
 
-func (s *sessionStore) isLatest(snapshot gemini.ConversationSnapshot) bool {
-	if snapshot.CID == "" {
-		return true
+// markHeadDirty records that an upstream generation attempt was started on cid.
+// Until a turn completes cleanly and advances latest[cid], any follow-up on cid
+// must branch explicitly from its parent (CID, RID, RCID) rather than assuming
+// linear continuation onto the upstream head.
+func (s *sessionStore) markHeadDirty(cid string) {
+	if cid == "" {
+		return
+	}
+	s.mu.Lock()
+	s.dirtyHead[cid] = true
+	s.mu.Unlock()
+}
+
+// canLinearContinue reports whether snapshot is known to be the clean, current
+// head of its Gemini Web conversation. If any sibling branch or failed/cancelled
+// turn has touched cid, callers must branch explicitly instead.
+func (s *sessionStore) canLinearContinue(snapshot gemini.ConversationSnapshot) bool {
+	if snapshot.CID == "" || snapshot.RCID == "" {
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dirtyHead[snapshot.CID] {
+		return false
+	}
 	latestRCID, ok := s.latest[snapshot.CID]
-	return !ok || latestRCID == "" || latestRCID == snapshot.RCID
+	return ok && latestRCID != "" && latestRCID == snapshot.RCID
+}
+
+// canBranchFrom reports whether snapshot carries the complete (CID, RID, RCID)
+// anchor required by Gemini Web's inner[2]/inner[72]=2 branch payload.
+func canBranchFrom(snapshot gemini.ConversationSnapshot) bool {
+	return snapshot.CID != "" && snapshot.RID != "" && snapshot.RCID != ""
+}
+
+func (s *sessionStore) isLatest(snapshot gemini.ConversationSnapshot) bool {
+	return s.canLinearContinue(snapshot)
 }
 
 func (s *sessionStore) put(entry sessionEntry, ttl time.Duration, keys ...string) {
@@ -128,6 +161,7 @@ func (s *sessionStore) put(entry sessionEntry, ttl time.Duration, keys ...string
 	s.cleanupLocked(now)
 	if entry.snapshot.RCID != "" {
 		s.latest[entry.snapshot.CID] = entry.snapshot.RCID
+		delete(s.dirtyHead, entry.snapshot.CID)
 	}
 	for _, key := range keys {
 		if key != "" {
@@ -301,6 +335,11 @@ func (s *sessionStore) cleanupLocked(now time.Time) {
 			delete(s.latest, cid)
 		}
 	}
+	for cid := range s.dirtyHead {
+		if !liveCIDs[cid] && s.active[cid] == 0 {
+			delete(s.dirtyHead, cid)
+		}
+	}
 	s.lastGC = now
 }
 
@@ -400,6 +439,19 @@ func continuationTail(messages []chatMessage) ([]chatMessage, bool) {
 	return messages[idx+1:], true
 }
 
+// historyPrefixKeyAt hashes the conversation up to and including messages[assistantIdx]
+// when assistantIdx is a valid assistant boundary (index > 0) with a non-empty trailing tail.
+func historyPrefixKeyAt(scope, accountHandle string, messages []chatMessage, assistantIdx int) string {
+	if assistantIdx <= 0 || assistantIdx+1 >= len(messages) || messages[assistantIdx].Role != "assistant" {
+		return ""
+	}
+	items := make([]canonicalHistoryMessage, 0, assistantIdx+1)
+	for _, msg := range messages[:assistantIdx+1] {
+		items = append(items, canonicalizeHistoryMessage(msg))
+	}
+	return hashHistoryMessages(scope, accountHandle, items)
+}
+
 // historyPrefixKey hashes the conversation up to and including the last
 // assistant turn so a follow-up request matches the stored Gemini Web session.
 func historyPrefixKey(scope, accountHandle string, messages []chatMessage) string {
@@ -407,15 +459,11 @@ func historyPrefixKey(scope, accountHandle string, messages []chatMessage) strin
 	if idx < 0 {
 		return ""
 	}
-	items := make([]canonicalHistoryMessage, 0, idx+1)
-	for _, msg := range messages[:idx+1] {
-		items = append(items, canonicalizeHistoryMessage(msg))
-	}
-	return hashHistoryMessages(scope, accountHandle, items)
+	return historyPrefixKeyAt(scope, accountHandle, messages, idx)
 }
 
 // historyFullKey hashes the full request messages plus the completed assistant
-// reply text so the next turn's historyPrefixKey resolves directly to it.
+// reply text so the next turn's historyPrefixKeyAt resolves directly to it.
 func historyFullKey(scope, accountHandle string, messages []chatMessage, replyText string) string {
 	items := make([]canonicalHistoryMessage, 0, len(messages)+1)
 	for _, msg := range messages {
@@ -432,4 +480,49 @@ func scopedResumeKey(scope, accountHandle, rawKey string) string {
 	}
 	sum := sha256.Sum256([]byte("ext\x00" + scope + "\x00" + accountHandle + "\x00" + rawKey))
 	return "ext_" + hex.EncodeToString(sum[:16])
+}
+
+// findLongestPrefixMatch scans assistant boundaries from newest to oldest and
+// returns the deepest stored conversation prefix together with the unsent tail
+// messages[k+1:]. This implements tree-branching semantics whenever middle turns
+// were edited, retried, or interleaved with another provider's replies.
+func (s *sessionStore) findLongestPrefixMatch(
+	scope, accountHandle string,
+	messages []chatMessage,
+	candidates []resumeCandidate,
+	legacyResumeKey string,
+	ttl time.Duration,
+) (string, sessionEntry, []chatMessage, bool) {
+	if len(messages) < 2 {
+		return "", sessionEntry{}, nil, false
+	}
+	candByIndex := make(map[int][]string, len(candidates)+1)
+	for _, c := range candidates {
+		if c.Index <= 0 || c.Index+1 >= len(messages) || messages[c.Index].Role != "assistant" {
+			continue
+		}
+		if ext := scopedResumeKey(scope, accountHandle, c.Key); ext != "" {
+			candByIndex[c.Index] = append(candByIndex[c.Index], ext)
+		}
+	}
+	if lastIdx := lastAssistantIndex(messages); lastIdx > 0 {
+		if ext := scopedResumeKey(scope, accountHandle, legacyResumeKey); ext != "" {
+			candByIndex[lastIdx] = append(candByIndex[lastIdx], ext)
+		}
+	}
+	for i := len(messages) - 2; i > 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		extKeys := candByIndex[i]
+		keys := make([]string, 0, len(extKeys)+1)
+		keys = append(keys, extKeys...)
+		if hist := historyPrefixKeyAt(scope, accountHandle, messages, i); hist != "" {
+			keys = append(keys, hist)
+		}
+		if key, entry, ok := s.lookup(keys, accountHandle, ttl); ok {
+			return key, entry, messages[i+1:], true
+		}
+	}
+	return "", sessionEntry{}, nil, false
 }

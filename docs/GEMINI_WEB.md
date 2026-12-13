@@ -7,7 +7,7 @@ zproxy 通过**薄静态 Go worker** 把 [Mag1cFall/Gemini-Web2API](https://gith
 ## 为什么采用精简库包装而非完整上游二进制
 
 - **零 fork、清清楚楚分离上游与自有代码**：上游源码由 `scripts/prepare-gemini-web.py` 按最新提交快照到 `plugins/omp/vendor/gemini-web2api/`（已 `.gitignore`，不入库，零补丁、零覆盖）。我们自己的包装代码集中在 `plugins/omp/gemini-web/cmd/zproxy-gemini-web/`，构建脚本在临时工作区组合并硬断言绝不覆盖上游文件。上游协议变化时重跑 `prepare-gemini-web.py` 即可跟随更新。
-- **只链接协议库层**：只导入 `internal/gemini`（Chrome TLS 指纹、`openChannel` 流式协议、动态 `bl`/`at`、模型目录与静默降级防护、`CookieRotator`、`ConversationState` 多轮续接与临时会话清理）、`internal/auth`、`internal/chromeauth`（浏览器 Cookie/CDP 导入校验）与 `internal/tokencount`（Gemini 分词器真实 usage）。
+- **只链接协议库层**：只导入 `internal/gemini`（Chrome TLS 指纹、`openChannel` 流式协议、动态 `bl`/`at`、模型目录与静默降级防护、`CookieRotator`、`ConversationState` 多轮分叉续接与临时会话清理）、`internal/auth`、`internal/chromeauth`（浏览器 Cookie/CDP 导入校验）与 `internal/tokencount`（Gemini 分词器真实 usage）。
 - **彻底裁剪冗余组件**：不链接 `internal/adapter`（工具调用桥、多协议适配、音频编解码）、`internal/desktop`（Wails/GTK/WebKit）、`internal/webui`、`internal/admin`、`internal/mcp`、`internal/requestdb`、`gin` 与 `sqlite`。产出 `CGO_ENABLED=0` 静态 Linux ELF `plugins/omp/bin/zproxy-gemini-web`，经私有 `0600` Unix socket 由远端 OMP 进程托管；未启用 Gemini Web 时不会启动该进程。
 
 ## 1. 构建精简静态 worker
@@ -92,7 +92,11 @@ python3 scripts/prepare-gemini-web.py
 }
 ```
 
-- **多轮会话续接（默认开启）**：`continueSession` 默认为 `true`（对应上游 `GEMINI_CONTINUE_SESSION`），按已认证用户与账号隔离记录网页 `ConversationState`（CID/RID/RCID/Token），后续轮次只发送增量消息（含多轮 XML 工具回环与从较早轮次分支续接），`sessionTtlMs` 默认 30 分钟（允许 `60000`–`86400000`）。当上游网页会话失效（409/1097）或切换模型冲突（1050）时，自动回退为携带完整历史的新会话；`saveHistory` 默认为 `false`（普通对话走 Temporary Chat，带客户端工具的临时普通会话在过期或进程退出时自动调用上游 `DeleteConversation` 清理）。如需退回每轮新建会话，设为 `"continueSession": false`。
+- **多轮树状分叉续接（默认开启）**：`continueSession` 默认为 `true`（对应上游 `GEMINI_CONTINUE_SESSION`），按已认证用户与账号隔离记录网页 `ConversationState`（CID/RID/RCID/Token），`sessionTtlMs` 默认 30 分钟（允许 `60000`–`86400000`）：
+  - **最长公共前缀匹配（Longest Matching Prefix）**：每次请求从最新到最早扫描全部 `assistant` 边界（含工具轮通过 `/bind-session` 绑定的规范 XML 键，最多 256 个候选），命中已存的最深公共前缀节点 `k` 后仅发送增量尾部 `messages[k+1:]`；即使中间轮次被编辑、重试或夹入其他模型回复，也能回溯到公共父节点分叉续接。
+  - **脏 HEAD 保护与显式父节点分叉**：对已有 `CID` 发起任意上游生成前即将其 HEAD 置脏，仅当本轮完整结束且产出新 `RCID` 才恢复干净；任何兄弟分叉或前序失败/取消/重生成后的续接均强制走显式父节点分叉（`Branch: true`，`inner[2]` + `inner[72]=2`），若父快照缺失 `RID`/`RCID` 锚点则自动降级按完整历史新建会话；遇 `409/1097`（会话失效）或 `1050`（换模型冲突）时亦自动清键并回退全量重建。
+  - **单轮控制指令剥离**：`tool_choice: "required"` 与指定工具名约束通过独立 `turn_directive` 字段附着到当轮末尾，不修改稳定 `system` 前缀、不参与历史哈希，避免 `required → auto` 切换导致前缀失配。
+  - **会话存储策略**：`saveHistory` 默认为 `false`（普通对话走 Temporary Chat，实测官网原生支持树状分叉与分支回切；带客户端工具的临时普通会话在过期或进程退出时自动调用上游 `DeleteConversation` 清理）。如需退回每轮新建会话，设为 `"continueSession": false`。
 - 不需要在 `models.yml` 中猜测或手写模型名：远端按每个已登录账号从 Gemini Web 实时发现真实可用的对话模型（如 `gemini-web/gemini-4-hydrogen`、`gemini-web/gemini-4-neon`、`gemini-web/gemini-4-carbon`、`gemini-web/gemini-auto`）并按账号订阅层级维护 `accountAccess`。
 - 需要禁用时设为 `"geminiWeb": false`。
 - 多账号：重复运行 `gemini-web-login.mjs` 登录多个 Google 账号即可；`AuthStorage` 按邮箱去重，401 自动调用上游 `CookieRotator` 刷新并回写 `agent.db`，429 按 OMP 标准轮转到同模型的其他健康账号。
@@ -136,7 +140,7 @@ providers:
 
 ```sh
 python3 scripts/prepare-gemini-web.py
-(cd plugins/omp && ./bin/bun test ./remote-gemini-web.test.mjs ./text-dialect.test.mjs ./remote-passthrough.test.mjs --timeout 30000)
+(cd plugins/omp && ./bin/bun test ./remote-gemini-web.test.mjs ./remote-gemini-web-branch.test.mjs ./text-dialect.test.mjs ./remote-passthrough.test.mjs --timeout 30000)
 python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugins/omp
 ```
 
@@ -145,5 +149,5 @@ python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugi
 自动化测试不接触真实 Google 账号。部署前请用本人账号执行：
 
 1. 运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json`（或 `--via root@your-server`），确认浏览器弹出后正常登录并打印真实邮箱与可用模型列表。
-2. 启动 zproxy `server --omp` 与 `client --omp`，确认流式文本、思考增量（`reasoning_content`）、多轮增量续接、原生 OpenAI `tools` → `tool_calls` 多轮回环和取消（Ctrl-C）正常。
+2. 启动 zproxy `server --omp` 与 `client --omp`，确认流式文本、思考增量（`reasoning_content`）、多轮增量续接与部分前缀分叉、原生 OpenAI `tools` → `tool_calls` 多轮回环和取消（Ctrl-C）正常。
 3. 遇到 `401` 表示浏览器会话失效，重新运行 `gemini-web-login.mjs` 刷新登录；遇到 `429` 表示账号配额或模型降级保护触发，等待重置或使用其他已授权账号；如 Google 网页协议变更导致 `502`，重跑 `python3 scripts/prepare-gemini-web.py` 更新上游库并重启远端即可。

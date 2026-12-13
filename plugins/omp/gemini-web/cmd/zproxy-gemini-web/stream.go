@@ -267,7 +267,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
 	}
-	fullPrompt, fullFiles, err := buildPromptFromMessages(input.Messages)
+	fullPrompt, fullFiles, err := buildPromptFromMessagesWithDirective(input.Messages, input.TurnDirective)
 	if err != nil {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
@@ -289,6 +289,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 	prompt := fullPrompt
 	files := fullFiles
 	var conversation *gemini.ConversationState
+	var baseSnapshot gemini.ConversationSnapshot
 	var branch bool
 	var contextTokens int
 	var existingCID string
@@ -298,16 +299,17 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 	defer func() { releaseCID() }()
 
 	if input.ContinueSession {
-		if tail, hasTail := continuationTail(input.Messages); hasTail {
-			candidateKeys := make([]string, 0, 2)
-			if extKey := scopedResumeKey(input.SessionScope, account.handle, input.ResumeKey); extKey != "" {
-				candidateKeys = append(candidateKeys, extKey)
-			}
-			if histKey := historyPrefixKey(input.SessionScope, account.handle, input.Messages); histKey != "" {
-				candidateKeys = append(candidateKeys, histKey)
-			}
-			if key, entry, ok := w.sessions.lookup(candidateKeys, account.handle, sessionTTL); ok {
-				incPrompt, incFiles, incErr := buildPromptFromMessages(tail)
+		if key, entry, tail, ok := w.sessions.findLongestPrefixMatch(
+			input.SessionScope,
+			account.handle,
+			input.Messages,
+			input.ResumeCandidates,
+			input.ResumeKey,
+			sessionTTL,
+		); ok {
+			linear := w.sessions.canLinearContinue(entry.snapshot)
+			if linear || canBranchFrom(entry.snapshot) {
+				incPrompt, incFiles, incErr := buildPromptFromMessagesWithDirective(tail, input.TurnDirective)
 				if incErr == nil {
 					rel, acqErr := w.sessions.acquireCID(r.Context(), entry.snapshot.CID)
 					if acqErr != nil {
@@ -315,15 +317,23 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 						writeErrorJSON(rw, status, errType, code, acqErr.Error())
 						return
 					}
-					releaseCID = rel
-					matchedKey = key
-					existingCID = entry.snapshot.CID
-					conversation = gemini.NewConversationStateFrom(entry.snapshot)
-					branch = !w.sessions.isLatest(entry.snapshot)
-					contextTokens = entry.contextTokens
-					prompt = incPrompt
-					files = incFiles
-					continuing = true
+					// Re-evaluate HEAD cleanliness after acquiring the CID lock in case
+					// a concurrent request advanced or dirtied this conversation.
+					linearNow := w.sessions.canLinearContinue(entry.snapshot)
+					if !linearNow && !canBranchFrom(entry.snapshot) {
+						rel()
+					} else {
+						releaseCID = rel
+						matchedKey = key
+						existingCID = entry.snapshot.CID
+						baseSnapshot = entry.snapshot
+						conversation = gemini.NewConversationStateFrom(entry.snapshot)
+						branch = !linearNow
+						contextTokens = entry.contextTokens
+						prompt = incPrompt
+						files = incFiles
+						continuing = true
+					}
 				}
 			}
 		}
@@ -381,6 +391,19 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		deleteLevel = resolvedModel.ThinkingLevels[0]
 	}
 
+	resetToFreshSession := func() {
+		releaseCID()
+		releaseCID = func() {}
+		continuing = false
+		existingCID = ""
+		baseSnapshot = gemini.ConversationSnapshot{}
+		branch = false
+		contextTokens = 0
+		prompt = fullPrompt
+		files = fullFiles
+		conversation = gemini.NewConversationState()
+	}
+
 	regenerated := 0
 	rebuilt := false
 	for {
@@ -389,6 +412,13 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		var lastEventSession gemini.ConversationSnapshot
 		sawDone = false
 		upstreamUsage = nil
+
+		// Any upstream turn dispatched against an existing CID may advance the
+		// server-side HEAD even if the stream later fails, cancels, or returns a
+		// canned error reply. Mark it dirty upfront; only a complete turn clears it.
+		if continuing && existingCID != "" {
+			w.sessions.markHeadDirty(existingCID)
+		}
 
 		req := gemini.GenerateRequest{
 			Prompt:        prompt,
@@ -498,16 +528,8 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			status, _, _ := classifyUpstreamError(err)
 			reqTrace.AttemptFailed(account.handle, status, err)
 			w.sessions.deleteKey(matchedKey)
-			releaseCID()
-			releaseCID = func() {}
-			continuing = false
 			rebuilt = true
-			existingCID = ""
-			branch = false
-			contextTokens = 0
-			prompt = fullPrompt
-			files = fullFiles
-			conversation = gemini.NewConversationState()
+			resetToFreshSession()
 			reqTrace.RetryLastAttempt()
 			continue
 		}
@@ -517,14 +539,23 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			regenerated++
 			status, _, _ := classifyUpstreamError(err)
 			reqTrace.AttemptFailed(account.handle, status, err)
-			if !continuing && input.ContinueSession {
+			if continuing {
+				// The failed attempt dirtied existingCID's head; retry explicitly
+				// anchored to baseSnapshot, or rebuild fresh if no anchor exists.
+				if canBranchFrom(baseSnapshot) {
+					conversation = gemini.NewConversationStateFrom(baseSnapshot)
+					branch = true
+				} else {
+					resetToFreshSession()
+				}
+			} else if input.ContinueSession {
 				conversation = gemini.NewConversationState()
 			}
 			reqTrace.RetryLastAttempt()
 			continue
 		}
 
-		if err == nil && input.ContinueSession && conversation != nil {
+		if err == nil && sawDone && input.ContinueSession && conversation != nil {
 			if lastEventSession.CID != "" {
 				conversation.Update(lastEventSession)
 			}

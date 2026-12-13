@@ -13,7 +13,13 @@ import (
 const (
 	maxInlineImageBytes = 4 * 1024 * 1024
 	maxInlineImages     = 16
+	maxResumeCandidates = 256
 )
+
+type resumeCandidate struct {
+	Index int    `json:"index"`
+	Key   string `json:"key"`
+}
 
 type chatMessage struct {
 	Role             string          `json:"role"`
@@ -33,11 +39,15 @@ type chatRequest struct {
 	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
 	IncludeUsage    bool               `json:"include_usage,omitempty"`
 	// Multi-turn Gemini Web session continuation (mirrors upstream GEMINI_CONTINUE_SESSION).
-	ContinueSession bool   `json:"continue_session,omitempty"`
-	SessionTTLMs    int64  `json:"session_ttl_ms,omitempty"`
-	SessionScope    string `json:"session_scope,omitempty"`
-	ResumeKey       string `json:"resume_key,omitempty"`
-	ClientTools     bool   `json:"client_tools,omitempty"`
+	ContinueSession  bool              `json:"continue_session,omitempty"`
+	SessionTTLMs     int64             `json:"session_ttl_ms,omitempty"`
+	SessionScope     string            `json:"session_scope,omitempty"`
+	ResumeKey        string            `json:"resume_key,omitempty"`
+	ResumeCandidates []resumeCandidate `json:"resume_candidates,omitempty"`
+	// TurnDirective is an ephemeral single-turn constraint (e.g. tool_choice)
+	// appended only to the outgoing prompt and never hashed into history keys.
+	TurnDirective string `json:"turn_directive,omitempty"`
+	ClientTools   bool   `json:"client_tools,omitempty"`
 	// Native tool fields are explicitly forbidden here: OMP owns the tool dialect.
 	Tools             json.RawMessage `json:"tools,omitempty"`
 	Functions         json.RawMessage `json:"functions,omitempty"`
@@ -169,10 +179,22 @@ func validateChatRequest(req chatRequest) error {
 	if len(req.Messages) == 0 {
 		return errors.New("messages are required")
 	}
+	if len(req.ResumeCandidates) > maxResumeCandidates {
+		return fmt.Errorf("resume_candidates exceeds the %d entry limit", maxResumeCandidates)
+	}
+	for _, c := range req.ResumeCandidates {
+		if c.Index < 0 || c.Index >= len(req.Messages) {
+			return fmt.Errorf("resume_candidates index %d is out of range for %d messages", c.Index, len(req.Messages))
+		}
+	}
 	return nil
 }
 
 func buildPromptFromMessages(messages []chatMessage) (string, []gemini.FileData, error) {
+	return buildPromptFromMessagesWithDirective(messages, "")
+}
+
+func buildPromptFromMessagesWithDirective(messages []chatMessage, turnDirective string) (string, []gemini.FileData, error) {
 	if len(messages) == 0 {
 		return "", nil, errors.New("messages are required")
 	}
@@ -208,8 +230,15 @@ func buildPromptFromMessages(messages []chatMessage) (string, []gemini.FileData,
 		}
 		turns = append(turns, turn{role: role, text: text})
 	}
+	directive := strings.TrimSpace(turnDirective)
 	if len(turns) == 1 && turns[0].role == "user" {
-		return turns[0].text, files, nil
+		if directive == "" {
+			return turns[0].text, files, nil
+		}
+		if strings.TrimSpace(turns[0].text) == "" {
+			return directive, files, nil
+		}
+		return turns[0].text + "\n\n" + directive, files, nil
 	}
 	var builder strings.Builder
 	index := 0
@@ -227,6 +256,11 @@ func buildPromptFromMessages(messages []chatMessage) (string, []gemini.FileData,
 		builder.WriteString(turns[index].text)
 		builder.WriteString("<|im_end|>\n")
 	}
+	if directive != "" {
+		builder.WriteString("<|im_start|>system\n")
+		builder.WriteString(directive)
+		builder.WriteString("\n<|im_end|>\n")
+	}
 	builder.WriteString("<|im_start|>assistant\n")
 	return builder.String(), files, nil
 }
@@ -238,5 +272,5 @@ func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
 	if err := validateChatRequest(req); err != nil {
 		return "", nil, err
 	}
-	return buildPromptFromMessages(req.Messages)
+	return buildPromptFromMessagesWithDirective(req.Messages, req.TurnDirective)
 }
