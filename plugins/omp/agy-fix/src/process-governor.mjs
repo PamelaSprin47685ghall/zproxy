@@ -34,6 +34,10 @@ const DEFAULT_EVICT_WAIT_MS = 1_000;
 const DEFAULT_SMALL_GO_MEM_LIMIT = "140MiB";
 const DEFAULT_SMALL_GO_GC = "50";
 const DEFAULT_GC_MIN_INTERVAL_MS = 5_000;
+const DEFAULT_SMALL_MAX_DISK_BYTES = 512 * MIB;
+const DEFAULT_LARGE_MAX_DISK_BYTES = 1024 * MIB;
+const DEFAULT_SMALL_MIN_FREE_BYTES = 1024 * MIB;
+const DEFAULT_LARGE_MIN_FREE_BYTES = 2048 * MIB;
 
 function parsePositiveInt(raw) {
 	if (raw === undefined || raw === null) return null;
@@ -41,6 +45,14 @@ function parsePositiveInt(raw) {
 	if (!/^\d+$/.test(text)) return null;
 	const value = Number(text);
 	return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function parseNonNegativeInt(raw) {
+	if (raw === undefined || raw === null) return null;
+	const text = String(raw).trim();
+	if (!/^\d+$/.test(text)) return null;
+	const value = Number(text);
+	return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function sleep(ms) {
@@ -59,7 +71,8 @@ function makeAbortError(signal) {
 /**
  * Derive process and memory bounds from total host RAM, allowing explicit
  * environment overrides (`AGY_MAX_ACTIVE`, `AGY_MAX_CONCURRENT`,
- * `AGY_MAX_LIVE`, `AGY_IDLE_STOP_MS`, `AGY_PARKED_STOP_MS`).
+ * `AGY_MAX_LIVE`, `AGY_IDLE_STOP_MS`, `AGY_PARKED_STOP_MS`,
+ * `AGY_MAX_DISK_BYTES`, `AGY_MIN_FREE_BYTES`).
  */
 export function computeProcessBudget({ totalMemBytes = os.totalmem(), env = process.env } = {}) {
 	const totalMiB = Math.max(512, Math.floor(Number(totalMemBytes || 0) / MIB));
@@ -87,6 +100,12 @@ export function computeProcessBudget({ totalMemBytes = os.totalmem(), env = proc
 	const maxTipTextBytes =
 		parsePositiveInt(env?.AGY_MAX_TIP_TEXT_BYTES) ?? (smallHost ? 4 * MIB : 16 * MIB);
 	const maxHostTextBytes = smallHost ? 512 * 1024 : 4 * MIB;
+	const maxDiskBytes =
+		parseNonNegativeInt(env?.AGY_MAX_DISK_BYTES) ??
+		(smallHost ? DEFAULT_SMALL_MAX_DISK_BYTES : DEFAULT_LARGE_MAX_DISK_BYTES);
+	const minFreeBytes =
+		parseNonNegativeInt(env?.AGY_MIN_FREE_BYTES) ??
+		(smallHost ? DEFAULT_SMALL_MIN_FREE_BYTES : DEFAULT_LARGE_MIN_FREE_BYTES);
 
 	// `agy` is a Go binary; on tight-memory hosts (<=4 GiB), soft-capping Go's
 	// heap with GOMEMLIMIT + lower GOGC keeps per-process private RSS lean
@@ -108,6 +127,8 @@ export function computeProcessBudget({ totalMemBytes = os.totalmem(), env = proc
 		parkedStopMs,
 		maxTipTextBytes,
 		maxHostTextBytes,
+		maxDiskBytes,
+		minFreeBytes,
 		agyGoMemLimit,
 		agyGoGc,
 		evictWaitMs: DEFAULT_EVICT_WAIT_MS,

@@ -95,6 +95,8 @@ export default async function activate(pi, options = {}) {
 				env: process.env,
 				log,
 				conversationMaxAgeMs: options?.conversationMaxAgeMs,
+				maxDiskBytes: options?.maxDiskBytes,
+				minFreeBytes: options?.minFreeBytes,
 			},
 		);
 

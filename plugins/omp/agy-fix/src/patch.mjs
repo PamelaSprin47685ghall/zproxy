@@ -574,6 +574,8 @@ export function installAgyFixPatch(
 		evictWaitMs,
 		maxTipTextBytes,
 		conversationMaxAgeMs,
+		maxDiskBytes,
+		minFreeBytes,
 	} = {},
 ) {
 	const {
@@ -635,16 +637,67 @@ export function installAgyFixPatch(
 	const resolveGeminiDir = deps.resolveGeminiDir ?? createGeminiDirResolver({ agyGeminiDir, conversationStorePath });
 	const outerStates = new WeakMap();
 	const writerMeta = new WeakMap();
+	const liveStates = new Set();
+	const inFlightStates = new Set();
+	const inFlightProtectedIds = new Map();
+
+	function retainProtectedId(id) {
+		if (typeof id !== "string" || !id) return;
+		inFlightProtectedIds.set(id, (inFlightProtectedIds.get(id) ?? 0) + 1);
+	}
+
+	function releaseProtectedId(id) {
+		if (typeof id !== "string" || !id) return;
+		const next = (inFlightProtectedIds.get(id) ?? 0) - 1;
+		if (next > 0) inFlightProtectedIds.set(id, next);
+		else inFlightProtectedIds.delete(id);
+	}
+
+	function isConversationActive(id) {
+		if (typeof id !== "string" || !id) return false;
+		if ((inFlightProtectedIds.get(id) ?? 0) > 0) return true;
+		for (const state of inFlightStates) {
+			try {
+				if (origConvIdDesc?.get?.call(state.innerHost) === id) return true;
+			} catch {
+				// Ignore getter errors on closing host.
+			}
+		}
+		for (const state of liveStates) {
+			try {
+				if (origConvIdDesc?.get?.call(state.innerHost) === id) return true;
+			} catch {
+				// Ignore getter errors on closing host.
+			}
+		}
+		return false;
+	}
 
 	const envTtlRaw = env?.AGY_CONVERSATION_TTL_MS;
 	const envTtlMs =
 		envTtlRaw !== undefined && /^\d+$/.test(String(envTtlRaw).trim()) ? Number(String(envTtlRaw).trim()) : null;
 	const resolvedConversationMaxAgeMs =
 		envTtlMs !== null ? envTtlMs : Number.isFinite(conversationMaxAgeMs) ? conversationMaxAgeMs : 0;
+	const resolvedMaxDiskBytes =
+		resolvedConversationMaxAgeMs > 0
+			? Number.isFinite(maxDiskBytes)
+				? maxDiskBytes
+				: budget.maxDiskBytes
+			: 0;
+	const resolvedMinFreeBytes =
+		resolvedConversationMaxAgeMs > 0
+			? Number.isFinite(minFreeBytes)
+				? minFreeBytes
+				: budget.minFreeBytes
+			: 0;
 	const diskGc = startDiskGcScheduler({
 		agyGeminiDir,
 		conversationMaxAgeMs: resolvedConversationMaxAgeMs,
+		maxDiskBytes: resolvedMaxDiskBytes,
+		minFreeBytes: resolvedMinFreeBytes,
+		isConversationActive,
 		isConversationProtected: (id) => tipRegistry.has(id) || tipRegistry.hasCheckpointFor(id),
+		onEvictConversation: (id) => tipRegistry.evictConversation(id),
 		log,
 	});
 
@@ -681,6 +734,7 @@ export function installAgyFixPatch(
 			isParked: () => Boolean(state?.innerHost && origPendingDesc?.get?.call(state.innerHost)),
 			evict: () => {
 				if (!state) return;
+				liveStates.delete(state);
 				state.anchor = null;
 				state.lastTranscript = null;
 				state.lastPendingToolCallId = undefined;
@@ -691,7 +745,9 @@ export function installAgyFixPatch(
 				}
 			},
 			onProcessExited: () => {
-				if (!state || state.busy) return;
+				if (!state) return;
+				liveStates.delete(state);
+				if (state.busy) return;
 				state.anchor = null;
 				state.lastTranscript = null;
 				state.lastPendingToolCallId = undefined;
@@ -720,13 +776,18 @@ export function installAgyFixPatch(
 			lastPendingToolCallId: undefined,
 			busy,
 		};
+		if (!busy) liveStates.add(state);
 		return state;
 	}
 
 	function ensureOuterState(outer, geminiDir) {
 		let state = outerStates.get(outer);
-		if (state && state.geminiDir === geminiDir) return state;
+		if (state && state.geminiDir === geminiDir) {
+			liveStates.add(state);
+			return state;
+		}
 		if (state) {
+			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
 			state.lastPendingToolCallId = undefined;
@@ -842,6 +903,7 @@ export function installAgyFixPatch(
 				meta.outerState.lastPendingToolCallId =
 					reason === "toolUse" ? extractPendingToolCallId(this.output) : undefined;
 			}
+			diskGc.scheduleSoon();
 		}
 
 		return origFinish.call(this, reason, nextPayload);
@@ -870,11 +932,20 @@ export function installAgyFixPatch(
 		const systemText = Array.isArray(context?.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
 		const systemHash = hashSessionScope(context?.systemPrompt, context?.tools, stableStringifyJson);
 
-		const releaseStep = await activeGovernor.acquireStep(options?.signal ?? null);
+		const stepProtectedIds = [];
+		const protectId = (id) => {
+			if (typeof id !== "string" || !id || stepProtectedIds.includes(id)) return;
+			retainProtectedId(id);
+			stepProtectedIds.push(id);
+		};
+		protectId(hintConvId);
+
+		let releaseStep = null;
 		let state = null;
 		let ephemeral = false;
 		let stepSucceeded = false;
 		try {
+			releaseStep = await activeGovernor.acquireStep(options?.signal ?? null);
 			const primaryState = ensureOuterState(this, geminiDir);
 			// Concurrency guard for shared gateway sessions (e.g., a client harness firing
 			// parallel subagent/title requests with the same x-session-id): run the overlapping
@@ -886,6 +957,7 @@ export function installAgyFixPatch(
 				primaryState.busy = true;
 				state = primaryState;
 			}
+			inFlightStates.add(state);
 			activeGovernor.markStepStart(state.ownerHandle);
 			state.controller.setStepSignal(options?.signal ?? null);
 
@@ -984,6 +1056,7 @@ export function installAgyFixPatch(
 				transcriptDigest,
 			});
 			if (nativeRestore) {
+				protectId(nativeRestore.conversationId);
 				const tailPlan = buildReplayChunks(nativeRestore.replay, {
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
@@ -1025,6 +1098,7 @@ export function installAgyFixPatch(
 					statelessCkpt.digest,
 				)
 			) {
+				protectId(statelessCkpt.conversationId);
 				const tail = fullMessages.slice(statelessCkpt.anchorIndex + 1);
 				const tailPlan = buildReplayChunks(tail, {
 					maxChunkBytes: CHUNK_BUDGET,
@@ -1068,6 +1142,7 @@ export function installAgyFixPatch(
 				stableStringifyJson,
 			});
 			const usableTip = tipMatch && tipMatch.anchorIndex < fullMessages.length - 1 ? tipMatch : null;
+			if (usableTip) protectId(usableTip.conversationId);
 
 			let tier1ATried = false;
 			// Prefer Tier 1A when it is at least as recent as the in-RAM tip.
@@ -1145,10 +1220,13 @@ export function installAgyFixPatch(
 			state.controller.armChunks(fullPlan.prefixChunks, fullPlan.finalBlocks);
 			return await runInner([sentinel]);
 		} finally {
+			for (const id of stepProtectedIds) releaseProtectedId(id);
 			if (state) {
+				inFlightStates.delete(state);
 				state.controller.setStepSignal(null);
 				state.controller.clearArmed?.();
 				if (ephemeral) {
+					liveStates.delete(state);
 					// On success, close() terminates the child process immediately while
 					// keeping the on-disk conversation intact for stateless Tier 1A/1B
 					// follow-ups. On failure, dispose() also cleans up unused DB files.
@@ -1170,7 +1248,7 @@ export function installAgyFixPatch(
 					activeGovernor.markStepEnd(state.ownerHandle);
 				}
 			}
-			releaseStep();
+			releaseStep?.();
 		}
 	};
 
@@ -1178,6 +1256,7 @@ export function installAgyFixPatch(
 		if (this[INNER_HOST]) return origClose.call(this);
 		const state = outerStates.get(this);
 		if (state) {
+			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
 			state.lastPendingToolCallId = undefined;
@@ -1191,6 +1270,7 @@ export function installAgyFixPatch(
 		if (this[INNER_HOST]) return origDispose.call(this);
 		const state = outerStates.get(this);
 		if (state) {
+			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
 			state.lastPendingToolCallId = undefined;
@@ -1243,6 +1323,9 @@ export function installAgyFixPatch(
 		uninstall() {
 			if (AgyHost.prototype[PATCH_SLOT] !== handle) return;
 			diskGc.stop();
+			liveStates.clear();
+			inFlightStates.clear();
+			inFlightProtectedIds.clear();
 			if (!governor) activeGovernor.dispose();
 			AgyHost.prototype.step = origStep;
 			AgyHost.prototype.close = origClose;

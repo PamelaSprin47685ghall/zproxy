@@ -1624,4 +1624,87 @@ describe("agy-fix runtime patch integration", () => {
 		patchHandle = null;
 		expect(FakeExtensionRunner.prototype.emitBeforeAgentStart).toBe(origEmit);
 	});
+
+	test("diskGc spares active live conversation and evicts closed conversation + tipRegistry checkpoint under maxDiskBytes", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-diskgc-live-"));
+		const geminiRoot = path.join(tmpDir, "gemini");
+		const acctDir = path.join(geminiRoot, "acct1");
+		fs.mkdirSync(acctDir, { recursive: true });
+
+		let turn = 0;
+		const harness = createFakeAcpHarness({
+			onPromptTurn: async ({ sessionId, emitUpdate }) => {
+				turn += 1;
+				createFakeAgyConversationDb(acctDir, sessionId);
+				emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `REPLY_${turn}` } });
+				return { stopReason: "end_turn" };
+			},
+		});
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => geminiRoot,
+				resolveGeminiDir: () => acctDir,
+				readConversationCheckpoint,
+				matchesShakenText,
+				stableStringifyJson,
+			},
+			{
+				startTransportFactory: harness.startTransportFactory,
+				conversationMaxAgeMs: 24 * 3600_000,
+				maxDiskBytes: 20_000, // ~1 DB fits, 2 DBs exceed budget
+				minFreeBytes: 0,
+			},
+		);
+
+		// Session 1 runs and stays live on host1.
+		const host1 = new AgyHost(acctDir);
+		const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }], timestamp: 1 };
+		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host1.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1], tools: [] }, {}, w1);
+		const id1 = w1.output.providerPayload.conversationId;
+		const db1 = conversationStorePath(acctDir, id1);
+		expect(fs.existsSync(db1)).toBe(true);
+
+		// Session 2 runs on host2 while host1 is STILL live -> total bytes > maxDiskBytes,
+		// so diskGc must spare BOTH active live conversations!
+		const host2 = new AgyHost(acctDir);
+		const u2 = { role: "user", content: [{ type: "text", text: "turn 2" }], timestamp: 2 };
+		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host2.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u2], tools: [] }, {}, w2);
+		const id2 = w2.output.providerPayload.conversationId;
+		const db2 = conversationStorePath(acctDir, id2);
+		expect(fs.existsSync(db2)).toBe(true);
+
+		await patchHandle.diskGc.runOnce();
+		expect(fs.existsSync(db1)).toBe(true);
+		expect(fs.existsSync(db2)).toBe(true);
+
+		// Close host1 (simulating idleStopMs eviction; DB stays on disk for Tier 1A/1B).
+		// Now id1 is inactive -> diskGc MUST evict id1 from disk AND tipRegistry while keeping live id2!
+		host1.close();
+		await patchHandle.diskGc.runOnce();
+		expect(fs.existsSync(db1)).toBe(false);
+		expect(fs.existsSync(db2)).toBe(true);
+		expect(patchHandle.tipRegistry.has(id1)).toBe(false);
+		expect(patchHandle.tipRegistry.hasCheckpointFor(id1)).toBe(false);
+		expect(patchHandle.tipRegistry.has(id2)).toBe(true);
+
+		// Follow-up for evicted id1 falls back cleanly to Tier 2 (newSession) instead of crashing.
+		const statelessA1 = { role: "assistant", content: [{ type: "text", text: "REPLY_1" }], timestamp: 3 };
+		const u1b = { role: "user", content: [{ type: "text", text: "follow up after eviction" }], timestamp: 4 };
+		const host1b = new AgyHost(acctDir);
+		const w1b = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
+		await host1b.step(TEST_MODEL, { systemPrompt: ["SYS"], messages: [u1, statelessA1, u1b], tools: [] }, {}, w1b);
+		expect(w1b.output.stopReason).toBe("stop");
+		expect(harness.calls.loadSession).toHaveLength(0);
+		expect(harness.calls.newSession).toHaveLength(3);
+
+		await Promise.all([host1.dispose(), host2.dispose(), host1b.dispose()]);
+	});
 });

@@ -30,3 +30,5 @@ Once `agy-fix` is linked, remove `PI_AGY_PATH=/usr/local/bin/agy-shim` from `~/.
 - `AGY_MAX_TIP_TEXT_BYTES` — cap raw transcript text bytes retained in `tipRegistry` while keeping all SHA-256 digests intact.
 - `AGY_GOMEMLIMIT` / `AGY_GOGC` — override Go runtime `GOMEMLIMIT` / `GOGC` passed to spawned `agy` children (defaults to `140MiB` / `50` on ≤4 GiB hosts; unset on larger hosts).
 - `AGY_CONVERSATION_TTL_MS` — optional TTL (ms) for background cleanup of expired conversation DBs and superseded `agy` binaries (`0` disables; `zproxy` daemon defaults to 24h).
+- `AGY_MAX_DISK_BYTES` / `AGY_MIN_FREE_BYTES` — when background disk GC is active, cap total `antigravity-cli` conversation/brain/log bytes via LRU eviction (`512 MiB` on ≤4 GiB hosts, `1 GiB` on larger hosts) and enforce a minimum free filesystem space floor (`1 GiB` / `2 GiB`).
+- `AGY_KEEP_FILE_LOGS=1` / `AGY_ENABLE_TELEMETRY=1` — opt back into `agy` ACP server log files or telemetry (`agy-fix` passes `--log-file /dev/null --disable-telemetry` by default).

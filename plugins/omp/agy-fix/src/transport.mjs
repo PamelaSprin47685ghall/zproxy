@@ -711,18 +711,25 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 				...(goMemLimit ? { GOMEMLIMIT: goMemLimit } : {}),
 				...(goGc ? { GOGC: goGc } : {}),
 			};
+			const agyArgs = [
+				binary,
+				"acp",
+				"--agent",
+				AGENT_NAME,
+				"--gemini-dir",
+				options.geminiDir,
+				"--ide-mcp-port",
+				String(bridge.port),
+				"--dangerously-skip-permissions",
+			];
+			if (env?.AGY_ENABLE_TELEMETRY !== "1") {
+				agyArgs.push("--disable-telemetry");
+			}
+			if (process.platform !== "win32" && env?.AGY_KEEP_FILE_LOGS !== "1") {
+				agyArgs.push("--log-file", "/dev/null");
+			}
 			const child = Bun.spawn(
-				[
-					binary,
-					"acp",
-					"--agent",
-					AGENT_NAME,
-					"--gemini-dir",
-					options.geminiDir,
-					"--ide-mcp-port",
-					String(bridge.port),
-					"--dangerously-skip-permissions",
-				],
+				agyArgs,
 				{
 					cwd: options.cwd,
 					stdin: "pipe",

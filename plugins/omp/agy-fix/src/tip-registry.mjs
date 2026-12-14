@@ -412,6 +412,18 @@ export function createTipRegistry({
 			}
 		},
 
+		evictConversation(conversationId) {
+			if (typeof conversationId !== "string" || !conversationId) return;
+			const existing = tips.get(conversationId);
+			if (existing) removeTipDigestKeys(existing);
+			tips.delete(conversationId);
+			for (const [key, rec] of checkpointsByDigest.entries()) {
+				if (rec.conversationId === conversationId) {
+					checkpointsByDigest.delete(key);
+				}
+			}
+		},
+
 		get(conversationId) {
 			return typeof conversationId === "string" ? tips.get(conversationId) ?? null : null;
 		},

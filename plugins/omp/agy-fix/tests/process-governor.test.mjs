@@ -218,6 +218,8 @@ describe("agy-fix memory & process governor", () => {
 		expect(vps2g.parkedStopMs).toBe(60_000);
 		expect(vps2g.maxTipTextBytes).toBe(4 * mib);
 		expect(vps2g.maxHostTextBytes).toBe(512 * 1024);
+		expect(vps2g.maxDiskBytes).toBe(512 * mib);
+		expect(vps2g.minFreeBytes).toBe(1024 * mib);
 		expect(vps2g.agyGoMemLimit).toBe("140MiB");
 		expect(vps2g.agyGoGc).toBe("50");
 
@@ -235,6 +237,8 @@ describe("agy-fix memory & process governor", () => {
 		expect(big.parkedStopMs).toBe(180_000);
 		expect(big.maxTipTextBytes).toBe(16 * mib);
 		expect(big.maxHostTextBytes).toBe(4 * mib);
+		expect(big.maxDiskBytes).toBe(1024 * mib);
+		expect(big.minFreeBytes).toBe(2048 * mib);
 		expect(big.agyGoMemLimit).toBeNull();
 		expect(big.agyGoGc).toBeNull();
 
@@ -246,6 +250,8 @@ describe("agy-fix memory & process governor", () => {
 				AGY_MAX_LIVE: "2",
 				AGY_IDLE_STOP_MS: "15000",
 				AGY_PARKED_STOP_MS: "invalid",
+				AGY_MAX_DISK_BYTES: "268435456",
+				AGY_MIN_FREE_BYTES: "0",
 				AGY_GOMEMLIMIT: "200MiB",
 				AGY_GOGC: "75",
 			},
@@ -254,6 +260,8 @@ describe("agy-fix memory & process governor", () => {
 		expect(overridden.maxLive).toBe(5);
 		expect(overridden.idleStopMs).toBe(15_000);
 		expect(overridden.parkedStopMs).toBe(60_000);
+		expect(overridden.maxDiskBytes).toBe(268_435_456);
+		expect(overridden.minFreeBytes).toBe(0);
 		expect(overridden.agyGoMemLimit).toBe("200MiB");
 		expect(overridden.agyGoGc).toBe("75");
 	});
@@ -819,5 +827,181 @@ describe("agy-fix memory & process governor", () => {
 		expect(fs.existsSync(tokenFile)).toBe(true);
 		expect(fs.existsSync(path.join(binRoot, "1.5.25"))).toBe(false);
 		expect(fs.existsSync(path.join(binRoot, "1.5.30", "agy"))).toBe(true);
+	});
+
+	test("pruneStaleAgyDisk enforces maxDiskBytes and minFreeBytes via LRU while sparing active conversations and syncing tipRegistry", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-disk-budget-"));
+		const geminiRoot = path.join(tmpDir, "gemini");
+		const acctApp = path.join(geminiRoot, "acct1", "antigravity-cli");
+		const convDir = path.join(acctApp, "conversations");
+		const brainDir = path.join(acctApp, "brain");
+		const logDir = path.join(acctApp, "log");
+		const crashesDir = path.join(acctApp, "crashes");
+
+		fs.mkdirSync(convDir, { recursive: true });
+		fs.mkdirSync(brainDir, { recursive: true });
+		fs.mkdirSync(logDir, { recursive: true });
+		fs.mkdirSync(crashesDir, { recursive: true });
+
+		const nowMs = Date.now();
+		const sec = (ageMs) => (nowMs - ageMs) / 1000;
+
+		const idActiveOld = "11111111-1111-4111-8111-111111111111";
+		const idUnprotOld = "22222222-2222-4222-8222-222222222222";
+		const idProtOld = "33333333-3333-4333-8333-333333333333";
+		const idProtNew = "44444444-4444-4444-8444-444444444444";
+
+		const tipReg = createTipRegistry();
+		const msg = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+		const asst = (text) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 2 });
+		for (const [idx, id] of [idProtOld, idProtNew].entries()) {
+			const u = msg(`prompt-${idx}`);
+			const a = asst(`reply-${idx}`);
+			const d = transcriptDigest([u, a]);
+			tipReg.record({
+				conversationId: id,
+				digest: d,
+				noThinkingDigest: d,
+				geminiDir: path.join(geminiRoot, "acct1"),
+				systemHash: "s1",
+				messages: [u, a],
+				transcriptDigest,
+			});
+			tipReg.recordCheckpoint({
+				conversationId: id,
+				digest: d,
+				checkpoint: { steps: 2, generations: 1, executions: 1 },
+				geminiDir: path.join(geminiRoot, "acct1"),
+				systemHash: "s1",
+			});
+		}
+
+		// Create 4 fresh conversations (all < 1h old, so TTL=24h would keep all 4), each 1000 bytes (.db + brain).
+		for (const [id, ageMs] of [
+			[idActiveOld, 300_000],
+			[idUnprotOld, 240_000],
+			[idProtOld, 180_000],
+			[idProtNew, 60_000],
+		]) {
+			const dbPath = path.join(convDir, `${id}.db`);
+			fs.writeFileSync(dbPath, "D".repeat(600));
+			fs.utimesSync(dbPath, sec(ageMs), sec(ageMs));
+			const bDir = path.join(brainDir, id);
+			fs.mkdirSync(bDir, { recursive: true });
+			fs.writeFileSync(path.join(bDir, "transcript.jsonl"), "B".repeat(400));
+			fs.utimesSync(bDir, sec(ageMs), sec(ageMs));
+		}
+
+		// Create stale vs fresh junk (.tmp, acp-server log, crash dump).
+		const staleTmp = path.join(acctApp, "antigravity-oauth-token.123.tmp");
+		const freshTmp = path.join(convDir, "fresh.tmp");
+		const staleLog = path.join(logDir, "acp-server-old.log");
+		const staleCrash = path.join(crashesDir, "dump.dmp");
+		fs.writeFileSync(staleTmp, "T".repeat(100));
+		fs.utimesSync(staleTmp, sec(600_000), sec(600_000));
+		fs.writeFileSync(freshTmp, "F".repeat(50));
+		fs.utimesSync(freshTmp, sec(30_000), sec(30_000));
+		fs.writeFileSync(staleLog, "L".repeat(500));
+		fs.utimesSync(staleLog, sec(600_000), sec(600_000));
+		fs.writeFileSync(staleCrash, "C".repeat(500));
+		fs.utimesSync(staleCrash, sec(600_000), sec(600_000));
+
+		// Cap at 2100 bytes: 4 conversations = 4000 bytes (+50 freshTmp) -> must evict
+		// idUnprotOld (unprotected) and idProtOld (oldest protected inactive) to reach <= 2100 bytes,
+		// while sparing idActiveOld (active) and idProtNew (newest)!
+		const evicted = [];
+		const res = await pruneStaleAgyDisk({
+			geminiRoot,
+			conversationMaxAgeMs: 24 * 3600_000,
+			maxDiskBytes: 2100,
+			minFreeBytes: 1000,
+			statfs: async () => ({ bavail: 10, bsize: 1024 }), // 10 KiB free > 1000
+			isConversationActive: (id) => id === idActiveOld,
+			isConversationProtected: (id) => tipReg.has(id) || tipReg.hasCheckpointFor(id),
+			onEvictConversation: (id) => {
+				evicted.push(id);
+				tipReg.evictConversation(id);
+			},
+			now: () => nowMs,
+		});
+
+		expect(res.conversationsRemoved).toBe(2);
+		expect(evicted).toEqual([idUnprotOld, idProtOld]);
+		expect(fs.existsSync(path.join(convDir, `${idActiveOld}.db`))).toBe(true);
+		expect(fs.existsSync(path.join(convDir, `${idUnprotOld}.db`))).toBe(false);
+		expect(fs.existsSync(path.join(convDir, `${idProtOld}.db`))).toBe(false);
+		expect(fs.existsSync(path.join(convDir, `${idProtNew}.db`))).toBe(true);
+		// Synced tipRegistry: evicted idProtOld tip & checkpoint are gone; idProtNew survives.
+		expect(tipReg.has(idProtOld)).toBe(false);
+		expect(tipReg.hasCheckpointFor(idProtOld)).toBe(false);
+		expect(tipReg.has(idProtNew)).toBe(true);
+		expect(tipReg.hasCheckpointFor(idProtNew)).toBe(true);
+		// Stale junk removed; fresh .tmp spared.
+		expect(fs.existsSync(staleTmp)).toBe(false);
+		expect(fs.existsSync(staleLog)).toBe(false);
+		expect(fs.existsSync(staleCrash)).toBe(false);
+		expect(fs.existsSync(freshTmp)).toBe(true);
+
+		// Now simulate critically low filesystem free space (free=500, minFreeBytes=2000 -> reclaim >= 1500):
+		// Only idProtNew is non-active -> evicts idProtNew even though total bytes <= maxDiskBytes!
+		const resFree = await pruneStaleAgyDisk({
+			geminiRoot,
+			conversationMaxAgeMs: 24 * 3600_000,
+			maxDiskBytes: 10_000,
+			minFreeBytes: 2000,
+			statfs: async () => ({ bavail: 1, bsize: 500 }),
+			isConversationActive: (id) => id === idActiveOld,
+			isConversationProtected: (id) => tipReg.has(id) || tipReg.hasCheckpointFor(id),
+			onEvictConversation: (id) => tipReg.evictConversation(id),
+			now: () => nowMs,
+		});
+		expect(resFree.conversationsRemoved).toBe(1);
+		expect(fs.existsSync(path.join(convDir, `${idProtNew}.db`))).toBe(false);
+		expect(fs.existsSync(path.join(convDir, `${idActiveOld}.db`))).toBe(true);
+	});
+
+	test("createEnhancedStartTransport passes --disable-telemetry and --log-file /dev/null unless opted out", async () => {
+		const { createEnhancedStartTransport } = await import("../src/transport.mjs");
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-transport-args-"));
+		const spawned = [];
+		const origSpawn = Bun.spawn;
+		Bun.spawn = (args, opts) => {
+			spawned.push({ args, opts });
+			throw new Error("stop after capturing args");
+		};
+		try {
+			const makeApi = () => ({
+				resolveAgyBinary: async () => "/usr/local/bin/agy",
+				agyCredentialEnv: () => ({}),
+				McpBridge: class {
+					port = 12345;
+					close() {}
+				},
+				ClientSideConnection: class {},
+				ndJsonStream: () => ({}),
+			});
+			const startDefault = createEnhancedStartTransport(makeApi(), createTransportController(), {});
+			await expect(
+				startDefault({ geminiDir: tmpDir, cwd: tmpDir, tools: [], onCall: async () => ({}), onUpdate: () => {} }),
+			).rejects.toThrow("stop after capturing args");
+			expect(spawned[0].args).toContain("--disable-telemetry");
+			if (process.platform !== "win32") {
+				const idx = spawned[0].args.indexOf("--log-file");
+				expect(idx).toBeGreaterThan(-1);
+				expect(spawned[0].args[idx + 1]).toBe("/dev/null");
+			}
+
+			const startOptOut = createEnhancedStartTransport(makeApi(), createTransportController(), {
+				AGY_ENABLE_TELEMETRY: "1",
+				AGY_KEEP_FILE_LOGS: "1",
+			});
+			await expect(
+				startOptOut({ geminiDir: tmpDir, cwd: tmpDir, tools: [], onCall: async () => ({}), onUpdate: () => {} }),
+			).rejects.toThrow("stop after capturing args");
+			expect(spawned[1].args).not.toContain("--disable-telemetry");
+			expect(spawned[1].args).not.toContain("--log-file");
+		} finally {
+			Bun.spawn = origSpawn;
+		}
 	});
 });

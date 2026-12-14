@@ -10,6 +10,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { indexModelsByRequestId, resolveGatewayModel } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-cli";
+import { setTransports } from "@oh-my-pi/pi-utils/logger";
 import { buildToolIdMap, descriptorFor, normalizeOpenAIRequest, serializeRecipe } from "./contract.mjs";
 import { createRawHandoff } from "./remote-handoff.mjs";
 import { continueGoogle } from "./remote-google.mjs";
@@ -396,6 +397,9 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
 }
 
 async function main() {
+  if (process.env.OMP_LOG_FILE !== "1") {
+    setTransports({ console: false, file: false });
+  }
   // Antigravity CLI (agy) system-prompt demotion, >150 KB zero-garbage chunked
   // ingestion, stateless Tier 1A/1B recovery, and session concurrency isolation
   // are installed in-process by `activateAgyFix()` inside `createRemoteGateway`
@@ -474,4 +478,10 @@ async function main() {
   } catch (error) { await app.close(); throw error; }
 }
 
-if (import.meta.main) main().catch(() => { process.stderr.write("The OMP server could not start. Check its private configuration and pinned bundle.\n"); process.exit(1); });
+if (import.meta.main) {
+  main().catch(error => {
+    const detail = extractErrorText(error instanceof Error ? error.message : String(error ?? ""), 256);
+    process.stderr.write(`The OMP server could not start. Check its private configuration and pinned bundle.${detail ? ` (${detail})` : ""}\n`);
+    process.exit(1);
+  });
+}
