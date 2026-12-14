@@ -891,4 +891,168 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		expect(loadEvents[1]).not.toContain(FALSE_SERVER_RESTART_GUARD);
 		expect(blocksTotalBytes([{ type: "text", text: loadEvents[0] }])).toBeLessThanOrEqual(REPLAY_SAFE_LIMIT);
 	});
+
+	test("Levers 1+2+3: advertised contextWindow=472K/800K, wire usage aligned to gen_metadata 1.9.10.1, and synchronous HTTP 400 context_length_exceeded pre-flight overflow guard", async () => {
+		const { normalizeCatalogModel } = await import("../../provider-adapters.mjs");
+		const { classifyGatewayError } = await import("../../vendor/omp/packages/ai/src/error/gateway.ts");
+		const { requestContextRequirement } = await import("../../router/failures.mjs");
+		const { ProviderHttpError } = await import("@oh-my-pi/pi-ai/error/classes");
+		const routesPreset = JSON.parse(
+			fs.readFileSync(path.resolve(import.meta.dir, "../../presets/routes.json"), "utf8"),
+		);
+
+		// Lever 1: catalog normalization & presets/routes.json alignment
+		expect(normalizeCatalogModel(AGY_NEON_MODEL).contextWindow).toBe(472_000);
+		expect(normalizeCatalogModel(AGY_CLAUDE_MODEL).contextWindow).toBe(800_000);
+		expect(normalizeCatalogModel({ ...AGY_NEON_MODEL, id: "gemini-4-argon" }).contextWindow).toBe(1_048_576);
+		expect(normalizeCatalogModel(ULTRA_NEON_MODEL).contextWindow).toBe(1_048_576);
+		expect(routesPreset.routes["lazy/argon"].contextWindow).toBe(472_000);
+
+		// Setup gateway hook with fake agy harness reporting real Gemini 430,439 vs agy 1.9.10.1 = 495,000!
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zproxy-levers-123-"));
+		const host = new AgyHost(tmpDir);
+		let upstreamCalls = 0;
+		const harness = createFakeAcpHarness({
+			onNewSession: (sessionId) => {
+				createFakeAgySqliteDb(conversationStorePath(tmpDir, sessionId), {
+					steps: [{ idx: 0, stepType: 14, payload: "t1" }],
+					genMetadatas: [{ idx: 0, usedTokens: 495_000, maxTokenLimit: 512_000 }],
+					conversationId: sessionId,
+				});
+			},
+			onPromptTurn: async ({ emitUpdate }) => {
+				upstreamCalls += 1;
+				emitUpdate({ sessionUpdate: "usage_update", used: 430_439, size: 1_048_576 });
+				emitUpdate({
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: '<invoke name="bash"><parameter name="command">echo hi</parameter></invoke>',
+					},
+				});
+				return {
+					stopReason: "end_turn",
+					usage: { inputTokens: 2_057, outputTokens: 120, cachedReadTokens: 428_382 },
+				};
+			},
+		});
+
+		const fakeStreamAntigravityCli = (model, context, options) => {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			void host.step(model, context, options ?? {}, writer).catch((err) => stream.fail(err));
+			return stream;
+		};
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				setProviderHooks,
+				getProviderHooks,
+				streamAntigravityCli: fakeStreamAntigravityCli,
+				renderInbandToolPrompt,
+				encodeInbandToolHistory,
+				parseInbandToolMessage,
+				wrapInbandToolStream,
+				ProviderHttpError,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint: () => {
+					throw new Error("no ckpt");
+				},
+				stableStringifyJson,
+			},
+			{ startTransportFactory: harness.startTransportFactory, env: {} },
+		);
+
+		const hookedStream = getProviderHooks("antigravity-cli").stream;
+
+		// Turn 1: normal request succeeds; Lever 3 aligns wire prompt_tokens (input+cacheRead) to 495,000!
+		const u1 = { role: "user", content: [{ type: "text", text: "check status" }], timestamp: 1 };
+		const r1 = await hookedStream(
+			AGY_NEON_MODEL,
+			{ systemPrompt: [], messages: [u1], tools: SAMPLE_TOOLS },
+			{},
+		).result();
+		expect(upstreamCalls).toBe(1);
+		const wirePromptTokens = r1.usage.input + r1.usage.cacheRead + r1.usage.cacheWrite;
+		expect(wirePromptTokens).toBe(495_000);
+		expect(r1.usage.cacheRead).toBe(428_382);
+		expect(r1.usage.cacheRead).toBeLessThanOrEqual(wirePromptTokens);
+		expect(r1.usage.contextTokens).toBe(495_000);
+
+		// Lever 2A (live-observed prefix): Turn 2 adds a 48 KB tool result (~16K tok) on top of observed 495,000
+		// -> projected ~511,000 >= 512,000 - 4,096 (507,904) -> SYNCHRONOUS HTTP 400 context_length_exceeded!
+		const clientA1 = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } }],
+			timestamp: 2,
+		};
+		const bigTr1 = {
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "bash",
+			isError: false,
+			content: [{ type: "text", text: "z".repeat(48_000) }],
+			timestamp: 3,
+		};
+		let thrown = null;
+		try {
+			hookedStream(
+				AGY_NEON_MODEL,
+				{ systemPrompt: [], messages: [u1, clientA1, bigTr1], tools: SAMPLE_TOOLS },
+				{},
+			);
+		} catch (err) {
+			thrown = err;
+		}
+		expect(thrown).not.toBeNull();
+		expect(thrown.status).toBe(400);
+		expect(thrown.code).toBe("context_length_exceeded");
+		// Zero upstream calls wasted!
+		expect(upstreamCalls).toBe(1);
+		// Verified compatible with auth-gateway `classifyGatewayError` & lazy-router `requestContextRequirement`!
+		const gwClass = classifyGatewayError(thrown);
+		expect(gwClass.status).toBe(400);
+		expect(gwClass.type).toBe("invalid_request_error");
+		expect(requestContextRequirement(gwClass.message)).toBeGreaterThan(507_904);
+
+		// Lever 2B (cold-start huge payload > 1.55 MB): SYNCHRONOUS HTTP 400 without touching upstream!
+		let coldThrown = null;
+		try {
+			hookedStream(
+				AGY_NEON_MODEL,
+				{
+					systemPrompt: [],
+					messages: [{ role: "user", content: [{ type: "text", text: "x".repeat(1_560_000) }], timestamp: 4 }],
+					tools: SAMPLE_TOOLS,
+				},
+				{},
+			);
+		} catch (err) {
+			coldThrown = err;
+		}
+		expect(coldThrown?.status).toBe(400);
+		expect(coldThrown?.message).toContain("context_length_exceeded");
+		expect(upstreamCalls).toBe(1);
+
+		// After downstream compacts to a small summary, the request passes cleanly!
+		const compactedRes = await hookedStream(
+			AGY_NEON_MODEL,
+			{
+				systemPrompt: [],
+				messages: [{ role: "user", content: [{ type: "text", text: "Compacted summary: continue" }], timestamp: 5 }],
+				tools: SAMPLE_TOOLS,
+			},
+			{},
+		).result();
+		expect(upstreamCalls).toBe(2);
+		expect(compactedRes.stopReason).toBe("toolUse");
+
+		await host.dispose();
+	});
 });

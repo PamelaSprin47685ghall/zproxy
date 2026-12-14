@@ -1,6 +1,7 @@
 // Declarative provider-specific catalog normalization, request shaping, and retry policies.
 
 import { INVALID_PROMPT_SAFETY_NOTE } from "./lib/errors.mjs";
+import { getVerifiedAgyCompactionLimit, toOmpCompactionBase } from "./lib/agy-limits-core.mjs";
 
 export const MAX_INVALID_PROMPT_RETRIES = 2;
 
@@ -25,6 +26,17 @@ function clampSmallMaxTokensOrDropLarge(turn) {
 
 /** Declarative per-provider catalog model normalizers. */
 const CATALOG_NORMALIZERS = Object.freeze({
+  "antigravity-cli": (model) => {
+    // Advertise agy's true pre-compaction ceiling (max_token_limit - 40K reserve:
+    // 472K Gemini 4, 800K Claude 5.5) so `/v1/models` consumers and lazy-router
+    // trigger downstream compaction BEFORE hitting agy's internal step_type=23.
+    const verifiedLimit = getVerifiedAgyCompactionLimit(model?.id);
+    const safeWindow = toOmpCompactionBase(verifiedLimit);
+    if (!safeWindow) return model;
+    const current = Number(model?.contextWindow);
+    if (Number.isFinite(current) && current > 0 && current <= safeWindow) return model;
+    return { ...model, contextWindow: safeWindow };
+  },
   "muse-code": (model) => {
     // Muse Code models drop tool arguments frequently under single-underscore tool names
     // like `_bash`/`_read`, whereas `mcp__omp__` preserves arguments and avoids 403s.

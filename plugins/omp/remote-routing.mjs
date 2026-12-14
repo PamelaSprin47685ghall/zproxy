@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createRemoteAccounts } from "./remote-accounts.mjs";
+import { normalizeCatalogModel } from "./provider-adapters.mjs";
 import { packDecodeResponse as packRoutingResponse, unpackDecodeResponse as unpackRoutingResponse } from "./lib/decode-frame.mjs";
 import { quotaWording } from "./lib/errors.mjs";
 import { dropPrivateHeaders, PRIVATE_HEADERS } from "./lib/headers.mjs";
@@ -285,7 +286,11 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
     return unpackRoutingResponse(response);
   }, "private-unix");
   const disabled = new Set(config.disabledProviders ?? []);
-  const hostSnapshot = () => registry.getAll("chat").filter(model => !disabled.has(model.provider));
+  const hostSnapshot = () =>
+    registry
+      .getAll("chat")
+      .filter((model) => !disabled.has(model.provider))
+      .map(normalizeCatalogModel);
   const catalog = new ModelCatalog({ overrides: planData.modelTraits, hostSnapshot,
     agentDbPath: config.authDatabase, isRouteModel: id => policy.routeNames.includes(id) });
   const providers = new Set(hostSnapshot().map(model => model.provider));

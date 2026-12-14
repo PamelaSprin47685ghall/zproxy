@@ -152,6 +152,47 @@ export function installAgyFixPatch(
 	const inFlightStates = new Set();
 	const inFlightProtectedIds = new Map();
 	const retiredConversationIds = new Set();
+	// Bounded LRU tracking agy's live observed `gen_metadata 1.9.10.1` token count
+	// keyed by transcript prefix digest (and optional sessionId) so the pre-flight
+	// 400 overflow guard anchors on agy's exact real counter when resuming.
+	const observedUsageByDigest = new Map();
+	const MAX_OBSERVED_USAGE_ENTRIES = 256;
+
+	function rememberObservedUsage(digests, usedTokens, messageCount) {
+		if (
+			typeof usedTokens !== "number" ||
+			!Number.isSafeInteger(usedTokens) ||
+			usedTokens <= 0 ||
+			!Number.isInteger(messageCount) ||
+			messageCount <= 0
+		) {
+			return;
+		}
+		for (const key of digests) {
+			if (typeof key !== "string" || !key) continue;
+			if (observedUsageByDigest.has(key)) observedUsageByDigest.delete(key);
+			observedUsageByDigest.set(key, { usedTokens, messageCount });
+			while (observedUsageByDigest.size > MAX_OBSERVED_USAGE_ENTRIES) {
+				const oldest = observedUsageByDigest.keys().next().value;
+				if (oldest === undefined) break;
+				observedUsageByDigest.delete(oldest);
+			}
+		}
+	}
+
+	function resolveObservedUsage(_sessionId, messages) {
+		if (observedUsageByDigest.size === 0 || !Array.isArray(messages) || messages.length < 2) return null;
+		// Scan backward for the most recent assistant turn whose prefix digest matches.
+		for (let i = messages.length - 1; i >= 0; i -= 1) {
+			if (messages[i]?.role !== "assistant") continue;
+			const slice = messages.slice(0, i + 1);
+			const hit =
+				observedUsageByDigest.get(transcriptDigest(slice)) ??
+				observedUsageByDigest.get(computeNoThinkingDigest(slice, stableStringifyJson));
+			if (hit) return { usedTokens: hit.usedTokens, messageCount: i + 1 };
+		}
+		return null;
+	}
 
 	function retireConversationId(conversationId) {
 		if (typeof conversationId !== "string" || !conversationId) return;
@@ -175,6 +216,9 @@ export function installAgyFixPatch(
 		renderInbandToolPrompt,
 		encodeInbandToolHistory,
 		wrapInbandToolStream,
+		ProviderHttpError: deps.ProviderHttpError ?? null,
+		filterSystem: demoterEnabled ? filterSystem : null,
+		resolveObservedUsage,
 		env,
 		limitTracker,
 		systemPromptRegistry,
@@ -500,10 +544,31 @@ export function installAgyFixPatch(
 						}
 					}
 					if (typeof dbState?.usedTokens === "number" && dbState.usedTokens > 0 && this.output?.usage) {
-						const currentCtx =
-							typeof this.output.usage.contextTokens === "number" ? this.output.usage.contextTokens : 0;
+						const usage = this.output.usage;
+						const currentCtx = typeof usage.contextTokens === "number" ? usage.contextTokens : 0;
 						if (dbState.usedTokens > currentCtx) {
-							this.output.usage.contextTokens = dbState.usedTokens;
+							usage.contextTokens = dbState.usedTokens;
+						}
+						// Lever 3 (gateway / zproxy wire alignment): OpenAI Chat, OpenAI
+						// Responses, and Anthropic Messages wire encoders serialize
+						// `usage.input + usage.cacheRead + usage.cacheWrite` rather than
+						// `usage.contextTokens`. Reflect agy's true `1.9.10.1` meter in
+						// `usage.input` so downstream clients compact ahead of agy's wall
+						// while preserving `cacheRead <= prompt_tokens` (antigravity cost=0).
+						if (ompHooks.xmlProviderBridgeInstalled) {
+							const realIn = (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+							if (dbState.usedTokens > realIn) {
+								usage.input = (usage.input || 0) + (dbState.usedTokens - realIn);
+								usage.totalTokens =
+									usage.input + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+							}
+						}
+						if (fullTranscript) {
+							rememberObservedUsage(
+								[fullDigest, noThinkingDigest, ...canonicalDigests.map((item) => item?.digest)],
+								dbState.usedTokens,
+								fullTranscript.length,
+							);
 						}
 					}
 				} catch {}
@@ -1038,6 +1103,7 @@ export function installAgyFixPatch(
 			inFlightStates.clear();
 			inFlightProtectedIds.clear();
 			retiredConversationIds.clear();
+			observedUsageByDigest.clear();
 			if (!governor) activeGovernor.dispose();
 			AgyHost.prototype.step = origStep;
 			AgyHost.prototype.close = origClose;

@@ -11,67 +11,39 @@
 
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import {
+	AGY_BUILTIN_OVERHEAD_TOKENS,
+	AGY_CHECKPOINT_STEP_TYPE,
+	AGY_COMPACTION_SAFETY_MARGIN_TOKENS,
+	AGY_ESTIMATOR_BYTES_PER_TOKEN,
+	AGY_IMAGE_ESTIMATE_TOKENS,
+	AGY_OVERFLOW_GUARD_BUFFER_TOKENS,
+	VERIFIED_ANTIGRAVITY_LIMITS,
+	estimateAgyContextTokens,
+	getVerifiedAgyCompactionLimit,
+	isAgyModel,
+	makeAgyContextOverflowError,
+	normalizeAgyModelId,
+	toOmpCompactionBase,
+} from "../../lib/agy-limits-core.mjs";
+
+export {
+	AGY_BUILTIN_OVERHEAD_TOKENS,
+	AGY_CHECKPOINT_STEP_TYPE,
+	AGY_COMPACTION_SAFETY_MARGIN_TOKENS,
+	AGY_ESTIMATOR_BYTES_PER_TOKEN,
+	AGY_IMAGE_ESTIMATE_TOKENS,
+	AGY_OVERFLOW_GUARD_BUFFER_TOKENS,
+	VERIFIED_ANTIGRAVITY_LIMITS,
+	estimateAgyContextTokens,
+	getVerifiedAgyCompactionLimit,
+	isAgyModel,
+	makeAgyContextOverflowError,
+	normalizeAgyModelId,
+	toOmpCompactionBase,
+};
 
 const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
-
-// CORTEX_STEP_TYPE_CHECKPOINT (0x17 = 23) verified in agy 1.5.30 StepToChatMessages
-// and 22 real compacted conversation DBs.
-export const AGY_CHECKPOINT_STEP_TYPE = 23;
-
-/**
- * Safety headroom subtracted from agy's `max_token_limit` when projecting into
- * `omp`'s `compaction.modelThresholds` base. Matches agy's own single-turn
- * reserve (`0x9c40` = 40,000 in `ClampCheckpointConfigForModelInfo`) so `omp`
- * compacts before a single large tool output or post-`/shake` `chars/4`
- * estimate can cross agy's hard `max_token_limit` ceiling.
- */
-export const AGY_COMPACTION_SAFETY_MARGIN_TOKENS = 40_000;
-
-export function toOmpCompactionBase(agyLimit) {
-	if (!Number.isSafeInteger(agyLimit) || agyLimit <= 0) return undefined;
-	return Math.max(64_000, agyLimit - AGY_COMPACTION_SAFETY_MARGIN_TOKENS);
-}
-
-// Verified exact `max_token_limit` values from `agy 1.5.30` `model_profiles` +
-// `models` aliases + `base.checkpoint-variant = "claude-1m_840k"` + live DBs.
-// Models without a verified static mapping (e.g. gemini-4-argon, gemini-3.8-flash,
-// gpt-oss-120b-medium) are deliberately omitted and learned live on Turn 1.
-const VERIFIED_ANTIGRAVITY_LIMITS = Object.freeze({
-	"gemini-4-neon": 512_000,
-	"gemini-4-neon-low": 512_000,
-	"gemini-4-neon-medium": 512_000,
-	"gemini-4-neon-high": 512_000,
-	"gemini-4-neon-xhigh": 512_000,
-	"gemini-4-hydrogen": 512_000,
-	"gemini-4-hydrogen-low": 512_000,
-	"gemini-4-hydrogen-medium": 512_000,
-	"gemini-4-hydrogen-high": 512_000,
-	"gemini-4-hydrogen-xhigh": 512_000,
-	"gemini-4-carbon": 512_000,
-	"gemini-4-carbon-low": 512_000,
-	"gemini-4-carbon-medium": 512_000,
-	"gemini-4-carbon-high": 512_000,
-	"claude-opus-5-5": 840_000,
-	"claude-opus-5-5-low": 840_000,
-	"claude-opus-5-5-medium": 840_000,
-	"claude-opus-5-5-high": 840_000,
-	"claude-sonnet-5-5": 840_000,
-	"claude-sonnet-5-5-low": 840_000,
-	"claude-sonnet-5-5-medium": 840_000,
-	"claude-sonnet-5-5-high": 840_000,
-});
-
-export function isAgyModel(model) {
-	return model?.api === "antigravity-acp";
-}
-
-export function getVerifiedAgyCompactionLimit(modelId) {
-	if (typeof modelId !== "string" || !modelId) return undefined;
-	const normalized = modelId.trim().toLowerCase();
-	return Object.hasOwn(VERIFIED_ANTIGRAVITY_LIMITS, normalized)
-		? VERIFIED_ANTIGRAVITY_LIMITS[normalized]
-		: undefined;
-}
 
 function isSqliteFile(filePath) {
 	let fd;

@@ -7,7 +7,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isAgyModel } from "./agy-limits.mjs";
 import { isXmlDialectDefaultEnabled } from "./checkpoint-verifier.mjs";
-import { createAntigravityXmlProviderStream } from "./xml-bridge.mjs";
+import { createAntigravityXmlProviderStream, isAgyOverflowGuardEnabled } from "./xml-bridge.mjs";
 
 export function installOmpHooks({
 	Agent,
@@ -21,6 +21,9 @@ export function installOmpHooks({
 	renderInbandToolPrompt,
 	encodeInbandToolHistory,
 	wrapInbandToolStream,
+	ProviderHttpError = null,
+	filterSystem = null,
+	resolveObservedUsage = null,
 	env = process.env,
 	limitTracker,
 	systemPromptRegistry,
@@ -123,6 +126,11 @@ export function installOmpHooks({
 			encodeInbandToolHistory,
 			wrapInbandToolStream,
 			isEnabled: () => isXmlDialectDefaultEnabled(env),
+			isOverflowGuardEnabled: () => isAgyOverflowGuardEnabled(env),
+			resolveAgyLimit: (provider, modelId) => limitTracker?.getLimit?.(provider, modelId),
+			resolveObservedUsage,
+			filterSystem,
+			ProviderHttpError,
 			xmlBridgeMeta,
 		});
 		setProviderHooks("antigravity-cli", { ...prevHooks, stream: xmlStream });

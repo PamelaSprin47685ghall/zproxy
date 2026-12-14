@@ -24,6 +24,7 @@
   "routes": {
     "lazy/argon": {
       "displayName": "Lazy Argon · Gemini Fallback",
+      "contextWindow": 472000,
       "graph": {
         "type": "fallback",
         "children": [
