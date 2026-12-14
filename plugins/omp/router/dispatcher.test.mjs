@@ -233,3 +233,26 @@ test("createAttemptLayer defers premature failure on 400 invalid_prompt so inner
   expect(outcome.verdict.ok).toBe(true);
   expect(outcome.response.status).toBe(200);
 });
+
+test("classifies SSE context_length_exceeded error frame as HTTP 400 FAILURE.REQUEST (never dead 'stream undefined')", async () => {
+  const { classifyFailure, FAILURE } = await import("./failures.mjs");
+  const format = formatForPath("/v1/chat/completions");
+  const outcome = await runWith(
+    () =>
+      sseStream([
+        'data: {"id":"chatcmpl-ctx","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n',
+        `data: ${JSON.stringify({
+          error: {
+            message:
+              "context_length_exceeded: This model's maximum context length is 472000 tokens. However, your messages resulted in 541130 tokens.",
+          },
+        })}\n\n`,
+      ]),
+    { format },
+  );
+  expect(outcome.verdict.ok).toBe(false);
+  expect(outcome.verdict.status).toBe(400);
+  expect(outcome.verdict.category).toBe("request");
+  expect(outcome.response).toBeUndefined();
+  expect(classifyFailure(outcome)).toBe(FAILURE.REQUEST);
+});

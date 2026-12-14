@@ -138,3 +138,16 @@ test("a streaming 200 with monthly usage limit wording returns 429 with redacted
   expect(body.error.message).not.toContain("user@example.com");
   expect(body.error.message).not.toContain("no healthy candidate");
 });
+
+test("a streaming 200 with context_length_exceeded error frame returns HTTP 400 invalid_request_error", async () => {
+  const response = await sanitizeDirectResponse(
+    new Response(
+      'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: {"error":{"message":"context_length_exceeded: This model\'s maximum context length is 472000 tokens. However, your messages resulted in 541130 tokens."}}\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  );
+  expect(response.status).toBe(400);
+  const body = await response.json();
+  expect(body.error.type).toBe("invalid_request_error");
+  expect(body.error.message).toContain("context_length_exceeded");
+});

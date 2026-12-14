@@ -5,7 +5,7 @@
 // status and error text while redacting credentials, tokens, emails, and
 // project identifiers so sensitive account secrets never leave the process.
 
-import { extractErrorText, inspectJson200Error, quotaWording, redactErrorText } from "../lib/errors.mjs";
+import { extractErrorText, inspectJson200Error, OVERFLOW_TEXT, quotaWording, redactErrorText } from "../lib/errors.mjs";
 import { isDecodeResponse } from "../lib/headers.mjs";
 import { createSseScanner, parseSseFrame, rebuildResponse, streamingHeaders } from "../lib/sse.mjs";
 import { readBoundedText, replayPrefixedStream } from "../lib/streams.mjs";
@@ -181,6 +181,18 @@ async function sanitizeDirectStream(response, { report }) {
           await reader.cancel().catch(() => {});
           try { reader.releaseLock(); } catch {}
           return safe;
+        }
+        if (
+          Number(error.status) === 400 ||
+          error.type === "invalid_request_error" ||
+          OVERFLOW_TEXT.test(msg)
+        ) {
+          await reader.cancel().catch(() => {});
+          try { reader.releaseLock(); } catch {}
+          return Response.json(
+            { error: { type: "invalid_request_error", message: extractErrorText(msg, 2000) || "context_length_exceeded" } },
+            { status: 400, headers: { "cache-control": "no-store" } },
+          );
         }
         continue;
       }

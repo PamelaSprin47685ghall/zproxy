@@ -11,7 +11,7 @@
 // buffered without limit.
 
 import { readFileSync } from "node:fs";
-import { errorSnippet, extractErrorText, quotaWording, redactErrorText } from "../lib/errors.mjs";
+import { errorSnippet, extractErrorText, OVERFLOW_TEXT, quotaWording, redactErrorText } from "../lib/errors.mjs";
 import { isDecodeResponse } from "../lib/headers.mjs";
 import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../lib/sse.mjs";
 import { withCredentialPin } from "../shim/contracts.mjs";
@@ -21,10 +21,11 @@ import { classifyThrownFailure, FAILURE } from "./failures.mjs";
 import { STREAM_EVENT } from "./formats.mjs";
 
 /** Status to assign when an SSE error event aborts an attempt before output. */
-function streamErrorStatus(data, quota) {
+function streamErrorStatus(data, quota, raw = "") {
   if (quota) return 429;
   const code = Number(data?.error?.status ?? data?.error?.code ?? data?.status ?? data?.code);
-  if (code === 401 || code === 402 || code === 403 || code === 429) return code;
+  if (code === 400 || code === 401 || code === 402 || code === 403 || code === 429) return code;
+  if (data?.error?.type === "invalid_request_error" || OVERFLOW_TEXT.test(raw)) return 400;
   return undefined;
 }
 
@@ -439,12 +440,13 @@ export class GatewayDispatcher {
           const raw = payload !== undefined ? JSON.stringify(payload?.error ?? payload) : frame.data;
           const quota = quotaWording(raw);
           const detail = extractErrorText(payload !== undefined ? (payload?.error ?? payload) : frame.data, 1000);
+          const status = streamErrorStatus(payload, quota, raw);
           return this.#abandon(attempt, controller, pending, {
             ok: false,
-            status: streamErrorStatus(payload, quota),
+            status,
             source: VERDICT_SOURCE.STREAM,
             message: "upstream stream reported an error",
-            category: quota ? "quota" : "stream",
+            category: quota ? "quota" : status === 400 ? "request" : "stream",
             detail,
           });
         }
