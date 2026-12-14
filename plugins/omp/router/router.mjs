@@ -15,7 +15,7 @@
 // probe earns one retry, and a busy probe benches nothing.
 
 import { randomBytes } from "node:crypto";
-import { extractErrorText, redactErrorText } from "../lib/errors.mjs";
+import { extractErrorText, OVERFLOW_TEXT, redactErrorText } from "../lib/errors.mjs";
 import { isEventStream, rebuildResponse } from "../lib/sse.mjs";
 import { createUsageTap } from "../lib/usage.mjs";
 import { PROBE_STATE, report } from "../shim/contracts.mjs";
@@ -63,6 +63,11 @@ const CLIENT_REJECTION_STATUS = new Set([400, 413, 422]);
 function isGatewayRequestRejection(outcome) {
   const { status, message = "", detail = "" } = outcome.verdict;
   if (!CLIENT_REJECTION_STATUS.has(status)) return false;
+  // A pre-flight context-length overflow is a true client request limit
+  // (`FAILURE.REQUEST`), not an adapter bug (`FAILURE.ADAPTER`): preserve it so
+  // `#exhausted()` surfaces HTTP 400 `invalid_request_error` to trigger
+  // downstream auto-compaction instead of returning 503.
+  if (OVERFLOW_TEXT.test(detail || message)) return false;
   if (!outcome.upstreamContacted) return true;
   return /GenerateContentRequest\.contents: contents is not specified/i.test(detail || message);
 }
