@@ -211,7 +211,7 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
     // Only inject while a schedulable account exists, so an account-less provider
     // keeps answering through the gateway (401) instead of the router (503).
     const injected = planWithDirectRoutes(loaded.routes,
-      antigravityAccounts() ? registry.getAll("chat") : []);
+      antigravityAccounts() ? registry.getAll("chat").map(normalizeCatalogModel) : []);
     planData = { ...loaded, routes: injected.routes,
       maxInFlight: { ...loaded.maxInFlight, ...settings.maxInFlight } };
     const fresh = new ComposedPolicy(planData);
