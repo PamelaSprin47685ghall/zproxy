@@ -155,40 +155,33 @@ function fingerprintEntry(message, digestFn, retainTexts = true) {
 	};
 }
 
-function entryMatches(recorded, candidate, digestFn, matchesShakenText) {
+function entryMatches(recorded, candidate, digestFn) {
 	if (!recorded || !candidate || recorded.role !== candidate.role) return false;
 	if (candidate.role === "toolResult") {
 		if (candidate.toolCallId !== recorded.toolCallId) return false;
-		if (candidate.prunedAt !== undefined) return true;
+		if (candidate.prunedAt !== undefined) return false;
 		if (candidate.toolName !== recorded.toolName || candidate.isError !== recorded.isError) return false;
 	}
-	if (digestFn([candidate]) === recorded.digest) return true;
-	if (typeof matchesShakenText !== "function") return false;
-	if (!Array.isArray(recorded.texts)) return false;
-
-	const candTexts = extractTexts(candidate);
-	if (candTexts.length !== recorded.texts.length) return false;
-	for (let i = 0; i < recorded.texts.length; i += 1) {
-		if (!matchesShakenText(recorded.texts[i], candTexts[i])) return false;
-	}
-	return true;
+	return digestFn([candidate]) === recorded.digest;
 }
 
 /**
- * Verify that `candidatePrefix` matches `tip.entries` either exactly, under
- * in-place `/shake` or tool-result pruning, or with paired parked tool calls
- * stripped (e.g. `withoutParkedGoal`), while rejecting arbitrary edits.
+ * Verify that `candidatePrefix` matches `tip.entries` exactly (or with paired
+ * parked tool calls stripped, e.g. `withoutParkedGoal`), while rejecting shaken,
+ * pruned, compacted, or tampered prefixes so omp compaction/shake always opens
+ * a fresh agy session rather than patching an already-bloated agy conversation.
  */
-export function prefixMatchesTip(tip, candidatePrefix, { transcriptDigest, matchesShakenText }) {
+export function prefixMatchesTip(tip, candidatePrefix, { transcriptDigest }) {
 	if (!tip || !Array.isArray(candidatePrefix) || candidatePrefix.length === 0) return false;
 
 	// Fast cryptographic path: exact unshaken transcript digest.
 	if (transcriptDigest(candidatePrefix) === tip.digest) return true;
 
-	// Same-length path: tolerate in-place /shake placeholders and prunedAt toolResults.
+	// Same-length path: reject any modified/shaken/pruned message so omp
+	// compaction or /shake always starts a fresh agy session.
 	if (candidatePrefix.length === tip.entries.length) {
 		for (let i = 0; i < tip.entries.length; i += 1) {
-			if (!entryMatches(tip.entries[i], candidatePrefix[i], transcriptDigest, matchesShakenText)) {
+			if (!entryMatches(tip.entries[i], candidatePrefix[i], transcriptDigest)) {
 				return false;
 			}
 		}
@@ -204,7 +197,7 @@ export function prefixMatchesTip(tip, candidatePrefix, { transcriptDigest, match
 			while (recIdx < tip.entries.length) {
 				const rec = tip.entries[recIdx];
 				recIdx += 1;
-				if (entryMatches(rec, cand, transcriptDigest, matchesShakenText)) {
+				if (entryMatches(rec, cand, transcriptDigest)) {
 					matched = true;
 					break;
 				}
@@ -283,6 +276,7 @@ export function createTipRegistry({
 			conversationId,
 			digest,
 			noThinkingDigest = null,
+			extraDigests = null,
 			geminiDir,
 			systemHash = "",
 			messages,
@@ -303,12 +297,17 @@ export function createTipRegistry({
 			const existing = tips.get(conversationId);
 			if (existing) removeTipDigestKeys(existing);
 
-			const keys = [];
-			const fullKey = digestKey(geminiDir, systemHash, digest);
-			keys.push(fullKey);
+			const keySet = new Set();
+			keySet.add(digestKey(geminiDir, systemHash, digest));
 			if (typeof noThinkingDigest === "string" && noThinkingDigest && noThinkingDigest !== digest) {
-				keys.push(digestKey(geminiDir, systemHash, noThinkingDigest));
+				keySet.add(digestKey(geminiDir, systemHash, noThinkingDigest));
 			}
+			if (Array.isArray(extraDigests)) {
+				for (const d of extraDigests) {
+					if (typeof d === "string" && d) keySet.add(digestKey(geminiDir, systemHash, d));
+				}
+			}
+			const keys = [...keySet];
 
 			// Measure raw text size first so one huge transcript never spikes heap
 			// past `textBudget` (its SHA-256 digests are still indexed in full).
@@ -362,6 +361,7 @@ export function createTipRegistry({
 			noThinkingDigest = null,
 			checkpoint,
 			noThinkingCheckpoint = null,
+			extraCheckpoints = null,
 			geminiDir,
 			systemHash = "",
 		}) {
@@ -400,6 +400,23 @@ export function createTipRegistry({
 					},
 					maxCheckpoints,
 				);
+			}
+			if (Array.isArray(extraCheckpoints)) {
+				for (const item of extraCheckpoints) {
+					if (typeof item?.digest !== "string" || !item.digest || !item.checkpoint) continue;
+					putLru(
+						checkpointsByDigest,
+						digestKey(geminiDir, systemHash, item.digest),
+						{
+							conversationId,
+							digest: item.digest,
+							checkpoint: item.checkpoint,
+							geminiDir,
+							stripThinking: Boolean(item.stripThinking),
+						},
+						maxCheckpoints,
+					);
+				}
 			}
 			return true;
 		},
@@ -470,7 +487,7 @@ export function createTipRegistry({
 				if (geminiDir && tip.geminiDir !== geminiDir) continue;
 				if (tip.digest !== payload.digest) continue;
 				const prefix = messages.slice(0, idx + 1);
-				if (!prefixMatchesTip(tip, prefix, { transcriptDigest, matchesShakenText })) continue;
+				if (!prefixMatchesTip(tip, prefix, { transcriptDigest })) continue;
 				return {
 					anchorIndex: idx,
 					conversationId: tip.conversationId,

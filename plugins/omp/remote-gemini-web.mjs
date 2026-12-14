@@ -11,6 +11,7 @@ import { encodeInbandToolHistory, parseInbandToolMessage, renderInbandToolPrompt
 import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { buildXmlDialectContext, canonicalizeXmlAssistantMessage } from "./agy-fix/src/xml-bridge.mjs";
 import { descriptorFor, normalizeOpenAIRequest, serializeRecipe } from "./contract.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
 import {
@@ -151,23 +152,11 @@ function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
     stopReason: "stop",
     timestamp: 0,
   };
-  const parsed = parseInbandToolMessage(seed, "xml", activeTools);
-  // Mirror OpenAI wire encoding (encodeResponse/encodeStream), which concatenates
-  // all text parts with "" into a single content string before replay.
-  const mergedText = parsed.content
-    .filter(block => block?.type === "text" && typeof block.text === "string")
-    .map(block => block.text)
-    .join("");
-  const toolCalls = parsed.content.filter(block => block?.type === "toolCall");
-  const normalized = {
-    ...parsed,
-    content: [
-      ...(mergedText.length > 0 ? [{ type: "text", text: mergedText }] : []),
-      ...toolCalls,
-    ],
-  };
-  const reencoded = encodeInbandToolHistory([normalized], "xml", allTools);
-  return toWorkerAssistantContent(reencoded[0]?.content ?? []);
+  const canonical = canonicalizeXmlAssistantMessage(seed, activeTools, allTools, {
+    parseInbandToolMessage,
+    encodeInbandToolHistory,
+  });
+  return toWorkerAssistantContent(canonical?.content ?? []);
 }
 
 /**
@@ -201,28 +190,17 @@ export function prepareGeminiWebRequest(body, model) {
   validateInlineImages(body.messages, allowImages);
 
   const parsed = parseRequest(normalizeOpenAIRequest("/v1/chat/completions", body));
-  const allTools = parsed.context.tools ?? [];
-  const toolChoice = parsed.options.toolChoice;
-  const activeTools = toolChoice === "none" ? [] : allTools;
-
-  if (typeof toolChoice === "object" && toolChoice?.name) {
-    if (!activeTools.some(tool => tool.name === toolChoice.name)) {
-      throw new Error(`Requested tool_choice "${toolChoice.name}" is not listed in tools.`);
-    }
-  }
-
-  const systemParts = [...(parsed.context.systemPrompt ?? [])];
-  let turnDirective = "";
-  if (activeTools.length > 0) {
-    systemParts.push(renderInbandToolPrompt(activeTools, "xml"));
-    if (toolChoice === "required") {
-      turnDirective = "You MUST call at least one available tool in this turn using the <invoke> syntax above.";
-    } else if (typeof toolChoice === "object" && toolChoice?.name) {
-      turnDirective = `You MUST call the "${toolChoice.name}" tool in this turn using the <invoke> syntax above.`;
-    }
-  }
-
-  const encodedMessages = encodeInbandToolHistory(parsed.context.messages, "xml", allTools);
+  const {
+    systemPrompt: systemParts,
+    messages: encodedMessages,
+    allTools,
+    activeTools,
+    turnDirective,
+    useXmlDecode,
+  } = buildXmlDialectContext(parsed.context, parsed.options.toolChoice, {
+    renderInbandToolPrompt,
+    encodeInbandToolHistory,
+  });
   const workerMessages = [];
   for (const text of systemParts) {
     if (typeof text === "string" && text.length > 0) {
@@ -253,7 +231,7 @@ export function prepareGeminiWebRequest(body, model) {
     messages: workerMessages,
     reasoningEffort,
     includeUsage: body.stream !== true || parsed.options.extra?.includeStreamingUsage === true,
-    useXmlDecode: activeTools.length > 0,
+    useXmlDecode,
     activeTools,
     allTools,
     turnDirective,

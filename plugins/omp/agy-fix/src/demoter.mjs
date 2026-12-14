@@ -34,6 +34,40 @@ const OMP_CRITICAL_CLOSE = "</critical>";
 const HERDCHESTRA_BLOCK_RE =
 	/<!--\s*herdchestra:system-prompt\b[^>]*-->[\s\S]*?<!--\s*\/herdchestra:system-prompt\s*-->/g;
 
+// Exact omp in-band tool prompt rendered by `@oh-my-pi/pi-ai/dialect`
+// (`prompt-template.md`). Appended by `agent-loop.ts` (or `xml-bridge.mjs`)
+// AFTER `before_agent_start`, so stripping it out before `systemPromptRegistry`
+// lookup keeps `byFinalHash` 100% accurate and guarantees XML `<tools>`
+// definitions survive even for custom SYSTEM.md / third-party zproxy clients
+// whose harness prompts are stripped.
+const INBAND_TOOL_PROMPT_HEADER =
+	"# Tools\n\nYou may call one or more functions to assist with the user query.\nTool calls are emitted as text using the exact syntax below, not as native provider tool messages.";
+
+export function splitInbandToolPrompt(text) {
+	if (typeof text !== "string" || text.length === 0) {
+		return { baseSystem: "", inbandTools: undefined };
+	}
+	const idx = text.lastIndexOf(INBAND_TOOL_PROMPT_HEADER);
+	if (idx === -1) {
+		return { baseSystem: text, inbandTools: undefined };
+	}
+	const tail = text.slice(idx);
+	if (!tail.includes("<tools>") || !tail.includes("</tools>")) {
+		return { baseSystem: text, inbandTools: undefined };
+	}
+	const before = text.slice(0, idx).trim();
+	const inbandTools = tail.trim();
+	return { baseSystem: before, inbandTools: inbandTools || undefined };
+}
+
+export function extractInbandToolPrompt(text) {
+	return splitInbandToolPrompt(text).inbandTools;
+}
+
+export function hasInbandToolPrompt(text) {
+	return extractInbandToolPrompt(text) !== undefined;
+}
+
 // Known omp built-in prelude sections appended by coding-agent after the main
 // system prompt and before `<project-context>`.
 const OMP_EVAL_PRELUDE_RE =
@@ -159,6 +193,17 @@ export function stripSystemPrompt(params) {
  *   system prompt and return `undefined`.
  */
 export function extractOmpPluginSystemPrompt(text) {
+	if (typeof text !== "string") return undefined;
+	const trimmed = text.trim();
+	if (!trimmed) return undefined;
+
+	const { baseSystem, inbandTools } = splitInbandToolPrompt(trimmed);
+	const strippedBase = extractOmpPluginBaseSystemPrompt(baseSystem);
+	const combined = [strippedBase, inbandTools].filter(Boolean).join("\n\n").trim();
+	return combined || undefined;
+}
+
+function extractOmpPluginBaseSystemPrompt(text) {
 	if (typeof text !== "string") return undefined;
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
@@ -378,15 +423,20 @@ export function createSystemPromptRegistry() {
 			if (!trimmed) return undefined;
 			if (!onlyOmpPlugin) return systemText;
 
-			const entry = byFinalHash.get(sha256(trimmed));
-			if (entry) {
-				return entry.delta ? entry.delta : undefined;
+			const { baseSystem, inbandTools } = splitInbandToolPrompt(trimmed);
+
+			let pluginDelta;
+			if (baseSystem) {
+				const entry = byFinalHash.get(sha256(baseSystem));
+				if (entry) {
+					pluginDelta = entry.delta ? entry.delta : undefined;
+				} else {
+					pluginDelta = extractOmpPluginBaseSystemPrompt(baseSystem);
+				}
 			}
 
-			// Fallback for stateless gateways (e.g. zproxy without ExtensionRunner):
-			// drop all non-omp harnesses unconditionally; for omp clients, strip omp's
-			// built-in prompt and keep only plugin additions.
-			return extractOmpPluginSystemPrompt(trimmed);
+			const parts = [pluginDelta, inbandTools].filter(Boolean);
+			return parts.length > 0 ? parts.join("\n\n") : undefined;
 		},
 
 		clear() {
@@ -461,6 +511,12 @@ export function createDemoter({ enabled = true, filterSystem = null, onLog = nul
 				log(`${method} system stripped (${stripped.system.length} chars)`);
 			}
 			return stripped.params;
+		},
+
+		filterRawSystem(rawSystem) {
+			if (!enabled || typeof rawSystem !== "string" || rawSystem.length === 0) return undefined;
+			const filtered = typeof filterSystem === "function" ? filterSystem(rawSystem) : rawSystem;
+			return typeof filtered === "string" && filtered.trim().length > 0 ? filtered : undefined;
 		},
 
 		peekArmedBytes(sessionId) {

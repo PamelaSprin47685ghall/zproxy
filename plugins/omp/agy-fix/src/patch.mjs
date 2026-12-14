@@ -5,10 +5,16 @@
 // AgyHost.prototype.{step, close, dispose, replayedDigests, conversationId,
 // hasPendingTurn} cleanly with full fail-open behavior.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	createAgyCompactionLimitTracker,
+	isAgyModel,
+	readAgyConversationState,
+} from "./agy-limits.mjs";
 import {
 	CHUNK_BUDGET,
 	REPLAY_SAFE_LIMIT,
@@ -36,6 +42,11 @@ import {
 	createEnhancedStartTransport,
 	createTransportController,
 } from "./transport.mjs";
+import {
+	canonicalizeXmlAssistantMessage,
+	createAntigravityXmlProviderStream,
+	createCanonicalAssistantMap,
+} from "./xml-bridge.mjs";
 
 const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 
@@ -44,6 +55,21 @@ const INNER_HOST = Symbol("agy-fix.inner-host");
 const REMOTE_REFRESH_SENTINEL = "remote-oauth-refresh";
 const TOKEN_REL_PATH = path.join("antigravity-cli", "antigravity-oauth-token");
 const FINGERPRINT_PREFIX = "v2:";
+
+export function isXmlDialectDefaultEnabled(env = process.env) {
+	if (!env) return true;
+	const flag = env.AGY_FIX_XML_DIALECT;
+	if (typeof flag === "string") {
+		const norm = flag.trim().toLowerCase();
+		if (norm === "0" || norm === "false" || norm === "off" || norm === "native") return false;
+	}
+	const piDialect = env.PI_DIALECT;
+	if (typeof piDialect === "string") {
+		const norm = piDialect.trim().toLowerCase();
+		if (norm !== "" && norm !== "auto") return false;
+	}
+	return true;
+}
 
 function sha256Json(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -335,15 +361,40 @@ function stripStaleCheckpointsAfter(messages, anchorIndex) {
 	return changed ? out : messages;
 }
 
+function hasMutatedLivePrefix(fullMessages, lastTranscript, { transcriptDigest, stableStringifyJson }) {
+	if (!Array.isArray(lastTranscript) || lastTranscript.length === 0 || !Array.isArray(fullMessages)) return false;
+	const checkLen = Math.min(lastTranscript.length, fullMessages.length);
+	for (let i = 0; i < checkLen; i += 1) {
+		const prev = lastTranscript[i];
+		const curr = fullMessages[i];
+		if (!curr || curr.role !== prev.role) return true;
+		if (curr.role === "toolResult" && (curr.toolCallId !== prev.toolCallId || curr.prunedAt !== undefined)) {
+			return true;
+		}
+		if (transcriptDigest([curr]) === prev.digest) continue;
+		if (
+			curr.role === "assistant" &&
+			!hasThinkingBlock(curr) &&
+			prev.noThinkingDigest &&
+			computeNoThinkingDigest([curr], stableStringifyJson) === prev.noThinkingDigest
+		) {
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
+
 function findValidNativeRestore(
 	fullMessages,
-	{ geminiDir, conversationStorePath, transcriptDigest },
+	{ geminiDir, conversationStorePath, transcriptDigest, retiredConversationIds },
 ) {
 	for (let index = fullMessages.length - 1; index >= 0; index -= 1) {
 		const message = fullMessages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
+		if (retiredConversationIds?.has(payload.conversationId)) continue;
 		if (transcriptDigest(fullMessages.slice(0, index + 1)) !== payload.digest) continue;
 		if (
 			!hasNativeCheckpoint(
@@ -383,7 +434,7 @@ function extractPendingToolCallId(assistantMessage) {
 	return call?.id;
 }
 
-function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matchesShakenText, stableStringifyJson }) {
+function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, stableStringifyJson }) {
 	if (!anchor || !Array.isArray(candidateMessages) || candidateMessages.length <= anchor.anchorLength) {
 		return false;
 	}
@@ -395,7 +446,7 @@ function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matc
 		if (!cand || cand.role !== rec.role) return false;
 		if (cand.role === "toolResult") {
 			if (cand.toolCallId !== rec.toolCallId) return false;
-			if (cand.prunedAt !== undefined) continue;
+			if (cand.prunedAt !== undefined) return false;
 		}
 		if (transcriptDigest([cand]) === rec.digest) continue;
 		if (
@@ -406,18 +457,7 @@ function prefixMatchesAnchor(anchor, candidateMessages, { transcriptDigest, matc
 		) {
 			continue;
 		}
-		if (typeof matchesShakenText !== "function") return false;
-		if (!Array.isArray(rec.texts)) return false;
-		const candTexts =
-			typeof cand.content === "string"
-				? [cand.content]
-				: Array.isArray(cand.content)
-					? cand.content.filter((p) => p?.type === "text").map((p) => p.text)
-					: [];
-		if (candTexts.length !== rec.texts.length) return false;
-		for (let j = 0; j < rec.texts.length; j += 1) {
-			if (!matchesShakenText(rec.texts[j], candTexts[j])) return false;
-		}
+		return false;
 	}
 	return true;
 }
@@ -491,7 +531,7 @@ function canResumeMapped(
 	mappedMessages,
 	lastTranscript,
 	pendingToolCallId,
-	{ transcriptDigest, matchesShakenText, stableStringifyJson },
+	{ transcriptDigest, stableStringifyJson },
 ) {
 	if (!Array.isArray(lastTranscript) || mappedMessages.length <= lastTranscript.length) return false;
 	for (let i = 0; i < lastTranscript.length; i += 1) {
@@ -500,7 +540,7 @@ function canResumeMapped(
 		if (!curr || curr.role !== prev.role) return false;
 		if (curr.role === "toolResult") {
 			if (curr.toolCallId !== prev.toolCallId) return false;
-			if (curr.prunedAt !== undefined) continue;
+			if (curr.prunedAt !== undefined) return false;
 		}
 		if (transcriptDigest([curr]) === prev.digest) continue;
 		// Mirror reconcile.ts#matchesParts: stateless OpenAI clients frequently drop
@@ -513,18 +553,7 @@ function canResumeMapped(
 		) {
 			continue;
 		}
-		if (typeof matchesShakenText !== "function") return false;
-		if (!Array.isArray(prev.texts)) return false;
-		const currTexts =
-			typeof curr.content === "string"
-				? [curr.content]
-				: Array.isArray(curr.content)
-					? curr.content.filter((p) => p?.type === "text").map((p) => p.text)
-					: [];
-		if (currTexts.length !== prev.texts.length) return false;
-		for (let j = 0; j < prev.texts.length; j += 1) {
-			if (!matchesShakenText(prev.texts[j], currTexts[j])) return false;
-		}
+		return false;
 	}
 	const tail = mappedMessages.slice(lastTranscript.length);
 	const first = tail[0];
@@ -582,12 +611,22 @@ export function installAgyFixPatch(
 		AgyHost,
 		StepWriter,
 		ExtensionRunner,
+		Agent,
+		SessionTools,
+		cfgToolsFormat,
+		cfgCompactionModelThresholds,
+		setProviderHooks,
+		getProviderHooks,
+		streamAntigravityCli,
+		renderInbandToolPrompt,
+		encodeInbandToolHistory,
+		parseInbandToolMessage,
+		wrapInbandToolStream,
 		planTurn,
 		transcriptDigest,
 		readConversationCheckpoint,
 		conversationStorePath,
 		agyGeminiDir,
-		matchesShakenText,
 		stableStringifyJson,
 	} = deps;
 
@@ -634,12 +673,145 @@ export function installAgyFixPatch(
 	const tipRegistry = createTipRegistry({
 		maxTextBytes: maxTipTextBytes ?? budget.maxTipTextBytes,
 	});
+	const limitTracker = createAgyCompactionLimitTracker();
 	const resolveGeminiDir = deps.resolveGeminiDir ?? createGeminiDirResolver({ agyGeminiDir, conversationStorePath });
 	const outerStates = new WeakMap();
 	const writerMeta = new WeakMap();
+	const xmlBridgeMeta = new WeakMap();
 	const liveStates = new Set();
 	const inFlightStates = new Set();
 	const inFlightProtectedIds = new Map();
+	const retiredConversationIds = new Set();
+
+	function retireConversationId(conversationId) {
+		if (typeof conversationId !== "string" || !conversationId) return;
+		retiredConversationIds.add(conversationId);
+		while (retiredConversationIds.size > 512) {
+			const oldest = retiredConversationIds.values().next().value;
+			if (oldest === undefined) break;
+			retiredConversationIds.delete(oldest);
+		}
+	}
+
+	const activeDialectModelStorage = new AsyncLocalStorage();
+	const restoredCallbacks = [];
+
+	function patchMethod(target, key, wrapperFactory) {
+		if (!target || typeof target[key] !== "function") return;
+		const hasOwn = Object.prototype.hasOwnProperty.call(target, key);
+		const origDesc = hasOwn ? Object.getOwnPropertyDescriptor(target, key) : null;
+		const orig = target[key];
+		target[key] = wrapperFactory(orig);
+		restoredCallbacks.push(() => {
+			if (hasOwn && origDesc) {
+				Object.defineProperty(target, key, origDesc);
+			} else if (!hasOwn) {
+				delete target[key];
+			} else {
+				target[key] = orig;
+			}
+		});
+	}
+
+	// 1. In-process omp CLI: default `tools.format="auto"` -> `"xml"` ONLY for
+	//    `antigravity-acp` requests via AsyncLocalStorage (zero cross-agent leak).
+	if (typeof Agent === "function" && Agent.prototype && cfgToolsFormat && typeof cfgToolsFormat.get === "function") {
+		patchMethod(Agent.prototype, "prompt", (orig) => function patchedAgentPrompt(...args) {
+			return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+		});
+		patchMethod(Agent.prototype, "continue", (orig) => function patchedAgentContinue(...args) {
+			return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+		});
+		patchMethod(
+			Agent.prototype,
+			"buildSideRequestContext",
+			(orig) => function patchedBuildSideRequestContext(...args) {
+				return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+			},
+		);
+		patchMethod(
+			Agent.prototype,
+			"prunesToolDescriptions",
+			(orig) => function patchedPrunesToolDescriptions(model) {
+				return activeDialectModelStorage.run(() => model ?? this.state?.model, () => orig.call(this, model));
+			},
+		);
+		patchMethod(Agent.prototype, "normalizedTools", (orig) => function patchedNormalizedTools() {
+			return activeDialectModelStorage.run(() => this.state?.model, () => orig.call(this));
+		});
+		if (typeof SessionTools === "function" && SessionTools.prototype) {
+			patchMethod(
+				SessionTools.prototype,
+				"refreshBaseSystemPrompt",
+				(orig) => function patchedRefreshBaseSystemPrompt(...args) {
+					return activeDialectModelStorage.run(null, () => orig.apply(this, args));
+				},
+			);
+		}
+		patchMethod(cfgToolsFormat, "get", (orig) => function patchedToolsFormatGet(scope) {
+			const raw = orig.call(this, scope);
+			if (raw !== "auto") return raw;
+			if (!isXmlDialectDefaultEnabled(env)) return raw;
+			const getter = activeDialectModelStorage.getStore();
+			const activeModel = typeof getter === "function" ? getter() : null;
+			return isAgyModel(activeModel) ? "xml" : raw;
+		});
+	}
+
+	// 2. zproxy / direct `streamSimple` bridge: downstream sends standard OpenAI
+	//    or Anthropic `tools[]`, upstream `omp -> agy` runs in XML mode, and
+	//    `wrapInbandToolStream` emits standard `toolCall` events back downstream.
+	let xmlProviderBridgeInstalled = false;
+	if (
+		typeof setProviderHooks === "function" &&
+		typeof streamAntigravityCli === "function" &&
+		typeof renderInbandToolPrompt === "function" &&
+		typeof encodeInbandToolHistory === "function" &&
+		typeof wrapInbandToolStream === "function"
+	) {
+		const prevHooks = typeof getProviderHooks === "function" ? getProviderHooks("antigravity-cli") : undefined;
+		const baseStream = prevHooks?.stream ?? streamAntigravityCli;
+		const xmlStream = createAntigravityXmlProviderStream({
+			streamAntigravityCli: baseStream,
+			renderInbandToolPrompt,
+			encodeInbandToolHistory,
+			wrapInbandToolStream,
+			isEnabled: () => isXmlDialectDefaultEnabled(env),
+			xmlBridgeMeta,
+		});
+		setProviderHooks("antigravity-cli", { ...prevHooks, stream: xmlStream });
+		xmlProviderBridgeInstalled = true;
+		restoredCallbacks.push(() => {
+			setProviderHooks("antigravity-cli", prevHooks);
+		});
+	}
+
+	// 3. Coordinate omp compaction thresholds with agy's exact `max_token_limit`.
+	if (cfgCompactionModelThresholds && typeof cfgCompactionModelThresholds.get === "function") {
+		let suppressedThresholdKey = null;
+		patchMethod(cfgCompactionModelThresholds, "get", (orig) => function patchedThresholdsGet(scope) {
+			const suppressed = suppressedThresholdKey;
+			suppressedThresholdKey = null;
+			const configured = orig.call(this, scope);
+			return limitTracker.mergeThresholds(configured, suppressed);
+		});
+		if (typeof cfgCompactionModelThresholds.setEntry === "function") {
+			patchMethod(
+				cfgCompactionModelThresholds,
+				"setEntry",
+				(orig) => function patchedThresholdsSetEntry(scope, key, value) {
+					const res = orig.call(this, scope, key, value);
+					if (value === undefined && typeof key === "string") {
+						suppressedThresholdKey = key;
+						queueMicrotask(() => {
+							if (suppressedThresholdKey === key) suppressedThresholdKey = null;
+						});
+					}
+					return res;
+				},
+			);
+		}
+	}
 
 	function retainProtectedId(id) {
 		if (typeof id !== "string" || !id) return;
@@ -728,7 +900,17 @@ export function installAgyFixPatch(
 
 	function createHostState(geminiDir, { busy = false } = {}) {
 		const demoter = createDemoter({ enabled: demoterEnabled, filterSystem, onLog: log });
-		const controller = createTransportController({ demoter, tipRegistry, log });
+		const resolveStorePath =
+			typeof conversationStorePath === "function"
+				? (sessionId) => conversationStorePath(geminiDir, sessionId)
+				: null;
+		const controller = createTransportController({
+			demoter,
+			tipRegistry,
+			log,
+			resolveStorePath,
+			resolveModelLimit: (provider, modelId) => limitTracker.getLimit(provider, modelId),
+		});
 		let state = null;
 		const ownerHandle = {
 			isParked: () => Boolean(state?.innerHost && origPendingDesc?.get?.call(state.innerHost)),
@@ -737,6 +919,7 @@ export function installAgyFixPatch(
 				liveStates.delete(state);
 				state.anchor = null;
 				state.lastTranscript = null;
+				state.lastFullTranscript = null;
 				state.lastPendingToolCallId = undefined;
 				try {
 					origClose.call(state.innerHost);
@@ -750,6 +933,7 @@ export function installAgyFixPatch(
 				if (state.busy) return;
 				state.anchor = null;
 				state.lastTranscript = null;
+				state.lastFullTranscript = null;
 				state.lastPendingToolCallId = undefined;
 			},
 		};
@@ -773,7 +957,10 @@ export function installAgyFixPatch(
 			ownerHandle,
 			anchor: null,
 			lastTranscript: null,
+			lastFullTranscript: null,
 			lastPendingToolCallId: undefined,
+			lastConversationId: null,
+			canonicalToRaw: createCanonicalAssistantMap({ maxBytes: budget.maxHostTextBytes }),
 			busy,
 		};
 		if (!busy) liveStates.add(state);
@@ -790,7 +977,10 @@ export function installAgyFixPatch(
 			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
+			state.lastFullTranscript = null;
 			state.lastPendingToolCallId = undefined;
+			state.lastConversationId = null;
+			state.canonicalToRaw?.clear();
 			activeGovernor.onOwnerClosed(state.ownerHandle);
 			try {
 				origClose.call(state.innerHost);
@@ -801,6 +991,32 @@ export function installAgyFixPatch(
 		state = createHostState(geminiDir);
 		outerStates.set(outer, state);
 		return state;
+	}
+
+	function onOmpCompaction() {
+		tipRegistry.clear();
+		for (const state of [...liveStates, ...inFlightStates]) {
+			const activeConvId = origConvIdDesc?.get ? origConvIdDesc.get.call(state.innerHost) : undefined;
+			if (activeConvId) retireConversationId(activeConvId);
+			if (state.lastConversationId) retireConversationId(state.lastConversationId);
+			state.anchor = null;
+			state.lastTranscript = null;
+			state.lastFullTranscript = null;
+			state.lastPendingToolCallId = undefined;
+			state.lastConversationId = null;
+			state.canonicalToRaw?.clear();
+			state.controller.reset();
+			if (!state.busy) {
+				liveStates.delete(state);
+				activeGovernor.onOwnerClosed(state.ownerHandle);
+				try {
+					origClose.call(state.innerHost);
+				} catch {
+					// Best-effort close; next step will open a fresh session/new.
+				}
+			}
+		}
+		log?.("omp compaction committed; reset active agy sessions to force fresh session/new");
 	}
 
 	// 1. Dense checkpoint + tip recording on EVERY StepWriter.finish (#park toolUse + end_turn)
@@ -816,6 +1032,7 @@ export function installAgyFixPatch(
 		) {
 			const convId = providerPayload.conversationId;
 			const fullMessages = meta?.fullMessages;
+			const rawInputMessages = meta?.rawInputMessages ?? fullMessages;
 			const geminiDir = meta?.geminiDir;
 			const systemHash = meta?.systemHash ?? "";
 			const fullTranscript = Array.isArray(fullMessages) && this.output ? [...fullMessages, this.output] : null;
@@ -823,6 +1040,35 @@ export function installAgyFixPatch(
 			const noThinkingDigest = fullTranscript
 				? computeNoThinkingDigest(fullTranscript, stableStringifyJson)
 				: null;
+
+			// When serving a downstream standard-tools client over the XML bridge
+			// (zproxy), also compute the canonical XML-reencoded assistant message so
+			// Turn N+1 (which re-encodes OpenAI `tool_calls` into canonical `<invoke>`)
+			// hits live resume / Tier 1A / Tier 1B + KV cache even when agy wrapped
+			// calls in `<tool_calls>` or added extra whitespace/thinking.
+			let canonicalOutput = null;
+			let canonicalDigest = null;
+			let canonicalNoThinkingDigest = null;
+			if (meta?.xmlBridge && this.output && Array.isArray(rawInputMessages)) {
+				canonicalOutput = canonicalizeXmlAssistantMessage(
+					this.output,
+					meta.xmlBridge.activeTools,
+					meta.xmlBridge.allTools,
+					{ parseInbandToolMessage, encodeInbandToolHistory, requireToolCall: true },
+				);
+				if (canonicalOutput) {
+					const canonicalSingle = transcriptDigest([canonicalOutput]);
+					const rawSingle = transcriptDigest([this.output]);
+					if (canonicalSingle !== rawSingle) {
+						meta?.outerState?.canonicalToRaw?.remember(canonicalSingle, this.output);
+					}
+				}
+				if (canonicalOutput || rawInputMessages !== fullMessages) {
+					const canonicalTranscript = [...rawInputMessages, canonicalOutput ?? this.output];
+					canonicalDigest = transcriptDigest(canonicalTranscript);
+					canonicalNoThinkingDigest = computeNoThinkingDigest(canonicalTranscript, stableStringifyJson);
+				}
+			}
 
 			const digestChanged = fullDigest !== providerPayload.digest;
 			nextPayload = { ...providerPayload, digest: fullDigest };
@@ -853,7 +1099,7 @@ export function installAgyFixPatch(
 			}
 
 			// Index durable end_turn checkpoint for stateless gateway clients (OpenAI/Anthropic
-			// wires with no providerPayload), including thinking-stripped digest when thinking blocks exist.
+			// wires with no providerPayload), including thinking-stripped & XML-canonical digests.
 			if (reason !== "toolUse" && nextPayload.checkpoint && geminiDir) {
 				let noThinkingCheckpoint = null;
 				if (
@@ -867,12 +1113,33 @@ export function installAgyFixPatch(
 						noThinkingCheckpoint = null;
 					}
 				}
+				const extraCheckpoints = [];
+				const seenCkptDigests = new Set([fullDigest, noThinkingDigest]);
+				for (const [candDigest, stripThinking] of [
+					[canonicalDigest, false],
+					[canonicalNoThinkingDigest, true],
+				]) {
+					if (
+						candDigest &&
+						!seenCkptDigests.has(candDigest) &&
+						typeof readConversationCheckpoint === "function"
+					) {
+						seenCkptDigests.add(candDigest);
+						try {
+							const ck = readConversationCheckpoint(geminiDir, convId, candDigest);
+							if (ck) extraCheckpoints.push({ digest: candDigest, checkpoint: ck, stripThinking });
+						} catch {
+							// Ignore unavailable sidecar write.
+						}
+					}
+				}
 				tipRegistry.recordCheckpoint({
 					conversationId: convId,
 					digest: fullDigest,
 					noThinkingDigest,
 					checkpoint: nextPayload.checkpoint,
 					noThinkingCheckpoint,
+					extraCheckpoints,
 					geminiDir,
 					systemHash,
 				});
@@ -880,15 +1147,41 @@ export function installAgyFixPatch(
 
 			// Happy Path 1B: record in-RAM conversation tip for official ACP session/fork.
 			if (fullTranscript && geminiDir) {
+				const extraDigests = [canonicalDigest, canonicalNoThinkingDigest].filter(Boolean);
 				tipRegistry.record({
 					conversationId: convId,
 					digest: fullDigest,
 					noThinkingDigest,
+					extraDigests,
 					geminiDir,
 					systemHash,
 					messages: fullTranscript,
 					transcriptDigest,
 				});
+			}
+
+			// Read live server-resolved `max_token_limit` from `agy`'s own `gen_metadata`
+			// SQLite row (read-only) so both omp compaction and proactive XML tool
+			// protection stay 100% exact across upstream updates and new models.
+			if (geminiDir && typeof conversationStorePath === "function") {
+				try {
+					const dbState = readAgyConversationState(conversationStorePath(geminiDir, convId));
+					if (dbState?.maxTokenLimit) {
+						const changed = limitTracker.observe(
+							this.output?.provider,
+							this.output?.model,
+							dbState.maxTokenLimit,
+						);
+						meta?.controller?.noteSessionLimit?.(convId, dbState.maxTokenLimit);
+						if (changed) {
+							log?.(
+								`observed live agy max_token_limit=${dbState.maxTokenLimit} for ${this.output?.provider}/${this.output?.model}`,
+							);
+						}
+					}
+				} catch {
+					// Best-effort read-only telemetry.
+				}
 			}
 
 			// Update outer state's live resume tracker (skipped for detached ephemeral hosts).
@@ -900,8 +1193,12 @@ export function installAgyFixPatch(
 					stableStringifyJson,
 					budget.maxHostTextBytes,
 				);
+				meta.outerState.lastFullTranscript = fullTranscript
+					? snapshotTranscript(fullTranscript, transcriptDigest, stableStringifyJson, budget.maxHostTextBytes)
+					: null;
 				meta.outerState.lastPendingToolCallId =
 					reason === "toolUse" ? extractPendingToolCallId(this.output) : undefined;
+				meta.outerState.lastConversationId = convId;
 			}
 			diskGc.scheduleSoon();
 		}
@@ -915,8 +1212,9 @@ export function installAgyFixPatch(
 			return origStep.call(this, model, context, options, writer);
 		}
 
-		const fullMessages = Array.isArray(context?.messages) ? context.messages : [];
-		const hintConvId = findLastAgyConversationId(fullMessages);
+		const rawInputMessages = Array.isArray(context?.messages) ? context.messages : [];
+		const xmlBridge = context ? xmlBridgeMeta.get(context) ?? null : null;
+		const hintConvId = findLastAgyConversationId(rawInputMessages);
 		let geminiDir = resolveGeminiDir(options?.credentialVersion, hintConvId);
 		if (!geminiDir && typeof agyGeminiDir === "function") {
 			try {
@@ -960,16 +1258,31 @@ export function installAgyFixPatch(
 			inFlightStates.add(state);
 			activeGovernor.markStepStart(state.ownerHandle);
 			state.controller.setStepSignal(options?.signal ?? null);
+			state.controller.setStepContext?.({
+				rawSystem: systemText,
+				model,
+				turnDirective: xmlBridge?.turnDirective ?? "",
+			});
+
+			// Rehydrate canonicalized XML assistant messages back to agy's verbatim
+			// Turn-N raw XML so live resume & planTurn match byte-for-byte.
+			const fullMessages =
+				!ephemeral && xmlBridge && state.canonicalToRaw
+					? state.canonicalToRaw.rehydrateMessages(rawInputMessages, transcriptDigest)
+					: rawInputMessages;
 
 			const runInner = async (sentMessages) => {
 				writerMeta.set(writer, {
 					fullMessages,
+					rawInputMessages,
 					sentMessages,
 					geminiDir,
 					systemHash,
+					xmlBridge,
+					controller: state.controller,
 					outerState: ephemeral ? null : state,
 				});
-				const nextContext = sentMessages === fullMessages ? context : { ...context, messages: sentMessages };
+				const nextContext = sentMessages === context?.messages ? context : { ...context, messages: sentMessages };
 				const res = await origStep.call(state.innerHost, model, nextContext, options, writer);
 				stepSucceeded = true;
 				return res;
@@ -984,7 +1297,6 @@ export function installAgyFixPatch(
 				} else if (
 					prefixMatchesAnchor(state.anchor, fullMessages, {
 						transcriptDigest,
-						matchesShakenText,
 						stableStringifyJson,
 					})
 				) {
@@ -999,7 +1311,6 @@ export function installAgyFixPatch(
 					mappedMessages &&
 					canResumeMapped(mappedMessages, state.lastTranscript, state.lastPendingToolCallId, {
 						transcriptDigest,
-						matchesShakenText,
 						stableStringifyJson,
 					})
 				) {
@@ -1024,6 +1335,7 @@ export function installAgyFixPatch(
 			const resetForFallback = () => {
 				state.anchor = null;
 				state.lastTranscript = null;
+				state.lastFullTranscript = null;
 				state.lastPendingToolCallId = undefined;
 				state.controller.reset();
 				try {
@@ -1033,9 +1345,28 @@ export function installAgyFixPatch(
 				}
 			};
 
+			if (
+				!ephemeral &&
+				state.lastFullTranscript &&
+				hasMutatedLivePrefix(fullMessages, state.lastFullTranscript, {
+					transcriptDigest,
+					stableStringifyJson,
+				})
+			) {
+				if (state.lastConversationId) {
+					retireConversationId(state.lastConversationId);
+					tipRegistry.invalidate(state.lastConversationId);
+				}
+				if (hintConvId) {
+					retireConversationId(hintConvId);
+					tipRegistry.invalidate(hintConvId);
+				}
+			}
+
 			// Not resumable on the live innerHost: run the 3-tier decision ladder.
 			state.anchor = null;
 			state.lastTranscript = null;
+			state.lastFullTranscript = null;
 			state.lastPendingToolCallId = undefined;
 			state.controller.reset();
 
@@ -1054,6 +1385,7 @@ export function installAgyFixPatch(
 				geminiDir,
 				conversationStorePath,
 				transcriptDigest,
+				retiredConversationIds,
 			});
 			if (nativeRestore) {
 				protectId(nativeRestore.conversationId);
@@ -1081,13 +1413,22 @@ export function installAgyFixPatch(
 				};
 			}
 
-			const statelessCkpt = tipRegistry.findRestorableCheckpoint(fullMessages, {
-				geminiDir,
-				systemHash,
-				stableStringifyJson,
-			});
+			const statelessCkpt =
+				tipRegistry.findRestorableCheckpoint(fullMessages, {
+					geminiDir,
+					systemHash,
+					stableStringifyJson,
+				}) ??
+				(rawInputMessages !== fullMessages
+					? tipRegistry.findRestorableCheckpoint(rawInputMessages, {
+							geminiDir,
+							systemHash,
+							stableStringifyJson,
+						})
+					: null);
 			if (
 				statelessCkpt &&
+				!retiredConversationIds.has(statelessCkpt.conversationId) &&
 				statelessCkpt.anchorIndex < fullMessages.length - 1 &&
 				(!tier1A || statelessCkpt.anchorIndex > tier1A.anchorIndex) &&
 				hasNativeCheckpoint(
@@ -1099,7 +1440,16 @@ export function installAgyFixPatch(
 				)
 			) {
 				protectId(statelessCkpt.conversationId);
-				const tail = fullMessages.slice(statelessCkpt.anchorIndex + 1);
+				const statelessSource =
+					rawInputMessages !== fullMessages &&
+					transcriptDigest(
+						statelessCkpt.stripThinking
+							? stripThinkingMessages(rawInputMessages.slice(0, statelessCkpt.anchorIndex + 1))
+							: rawInputMessages.slice(0, statelessCkpt.anchorIndex + 1),
+					) === statelessCkpt.digest
+						? rawInputMessages
+						: fullMessages;
+				const tail = statelessSource.slice(statelessCkpt.anchorIndex + 1);
 				const tailPlan = buildReplayChunks(tail, {
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
@@ -1110,8 +1460,8 @@ export function installAgyFixPatch(
 					anchorIndex: statelessCkpt.anchorIndex,
 					run: async () => {
 						const prefixBase = statelessCkpt.stripThinking
-							? stripThinkingMessages(fullMessages.slice(0, statelessCkpt.anchorIndex + 1))
-							: fullMessages.slice(0, statelessCkpt.anchorIndex + 1);
+							? stripThinkingMessages(statelessSource.slice(0, statelessCkpt.anchorIndex + 1))
+							: statelessSource.slice(0, statelessCkpt.anchorIndex + 1);
 						prefixBase[statelessCkpt.anchorIndex] = {
 							...prefixBase[statelessCkpt.anchorIndex],
 							providerPayload: {
@@ -1127,21 +1477,34 @@ export function installAgyFixPatch(
 						}
 						const sentinel = makeSentinelMessage(state.controller);
 						const leading = [...prefixBase, sentinel];
-						state.anchor = createAnchor(fullMessages, sentinel, transcriptDigest, stableStringifyJson, leading, budget.maxHostTextBytes);
+						state.anchor = createAnchor(statelessSource, sentinel, transcriptDigest, stableStringifyJson, leading, budget.maxHostTextBytes);
 						state.controller.armChunks(tailPlan.prefixChunks, tailPlan.finalBlocks);
 						return await runInner(leading);
 					},
 				};
 			}
 
-			const tipMatch = tipRegistry.findRestorableTip(fullMessages, {
-				geminiDir,
-				systemHash,
-				transcriptDigest,
-				matchesShakenText,
-				stableStringifyJson,
-			});
-			const usableTip = tipMatch && tipMatch.anchorIndex < fullMessages.length - 1 ? tipMatch : null;
+			const tipMatch =
+				tipRegistry.findRestorableTip(fullMessages, {
+					geminiDir,
+					systemHash,
+					transcriptDigest,
+					stableStringifyJson,
+				}) ??
+				(rawInputMessages !== fullMessages
+					? tipRegistry.findRestorableTip(rawInputMessages, {
+							geminiDir,
+							systemHash,
+							transcriptDigest,
+							stableStringifyJson,
+						})
+					: null);
+			const usableTip =
+				tipMatch &&
+				!retiredConversationIds.has(tipMatch.conversationId) &&
+				tipMatch.anchorIndex < fullMessages.length - 1
+					? tipMatch
+					: null;
 			if (usableTip) protectId(usableTip.conversationId);
 
 			let tier1ATried = false;
@@ -1224,6 +1587,7 @@ export function installAgyFixPatch(
 			if (state) {
 				inFlightStates.delete(state);
 				state.controller.setStepSignal(null);
+				state.controller.setStepContext?.({ rawSystem: "", model: null });
 				state.controller.clearArmed?.();
 				if (ephemeral) {
 					liveStates.delete(state);
@@ -1259,6 +1623,7 @@ export function installAgyFixPatch(
 			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
+			state.lastFullTranscript = null;
 			state.lastPendingToolCallId = undefined;
 			activeGovernor.onOwnerClosed(state.ownerHandle);
 			origClose.call(state.innerHost);
@@ -1273,7 +1638,9 @@ export function installAgyFixPatch(
 			liveStates.delete(state);
 			state.anchor = null;
 			state.lastTranscript = null;
+			state.lastFullTranscript = null;
 			state.lastPendingToolCallId = undefined;
+			state.canonicalToRaw?.clear();
 			await activeGovernor.closeAndAwaitExit(state.ownerHandle, () => origDispose.call(state.innerHost));
 		}
 		return origDispose.call(this);
@@ -1318,14 +1685,18 @@ export function installAgyFixPatch(
 	const handle = {
 		tipRegistry,
 		systemPromptRegistry,
+		limitTracker,
 		governor: activeGovernor,
 		diskGc,
+		xmlProviderBridgeInstalled,
+		onOmpCompaction,
 		uninstall() {
 			if (AgyHost.prototype[PATCH_SLOT] !== handle) return;
 			diskGc.stop();
 			liveStates.clear();
 			inFlightStates.clear();
 			inFlightProtectedIds.clear();
+			retiredConversationIds.clear();
 			if (!governor) activeGovernor.dispose();
 			AgyHost.prototype.step = origStep;
 			AgyHost.prototype.close = origClose;
@@ -1337,6 +1708,14 @@ export function installAgyFixPatch(
 			if (origEmitBeforeAgentStart) {
 				ExtensionRunner.prototype.emitBeforeAgentStart = origEmitBeforeAgentStart;
 			}
+			for (let i = restoredCallbacks.length - 1; i >= 0; i -= 1) {
+				try {
+					restoredCallbacks[i]();
+				} catch {
+					// Ignore restore failure.
+				}
+			}
+			restoredCallbacks.length = 0;
 			delete AgyHost.prototype[PATCH_SLOT];
 		},
 	};

@@ -52,9 +52,14 @@ export default async function activate(pi, options = {}) {
 			mcpMod,
 			acpMod,
 			utilsMod,
-			shakeMod,
 			errorClassesMod,
 			extensionRunnerMod,
+			agentCoreMod,
+			contextSettingsMod,
+			sessionToolsMod,
+			providerHooksMod,
+			registerBuiltinsMod,
+			dialectMod,
 		] = await Promise.all([
 			import("@oh-my-pi/pi-ai/providers/antigravity-cli/host"),
 			import("@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer"),
@@ -65,9 +70,14 @@ export default async function activate(pi, options = {}) {
 			import("@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge"),
 			import("@oh-my-pi/pi-utils/acp"),
 			import("@oh-my-pi/pi-utils"),
-			import("@oh-my-pi/pi-utils/shake-text"),
 			import("@oh-my-pi/pi-ai/error/classes").catch(() => ({})),
 			import("@oh-my-pi/pi-coding-agent/extensibility/extensions/runner").catch(() => ({})),
+			import("@oh-my-pi/pi-agent-core").catch(() => ({})),
+			import("@oh-my-pi/pi-coding-agent/session/context-settings").catch(() => ({})),
+			import("@oh-my-pi/pi-coding-agent/session/session-tools").catch(() => ({})),
+			import("@oh-my-pi/pi-ai/provider-hooks").catch(() => ({})),
+			import("@oh-my-pi/pi-ai/providers/register-builtins").catch(() => ({})),
+			import("@oh-my-pi/pi-ai/dialect").catch(() => ({})),
 		]);
 
 		const handle = installAgyFixPatch(
@@ -75,6 +85,17 @@ export default async function activate(pi, options = {}) {
 				AgyHost: hostMod.AgyHost,
 				StepWriter: stepWriterMod.StepWriter,
 				ExtensionRunner: extensionRunnerMod.ExtensionRunner,
+				Agent: agentCoreMod.Agent,
+				SessionTools: sessionToolsMod.SessionTools,
+				cfgToolsFormat: contextSettingsMod.cfgToolsFormat,
+				cfgCompactionModelThresholds: contextSettingsMod.cfgCompactionModelThresholds,
+				setProviderHooks: providerHooksMod.setProviderHooks,
+				getProviderHooks: providerHooksMod.getProviderHooks,
+				streamAntigravityCli: registerBuiltinsMod.streamAntigravityCli,
+				renderInbandToolPrompt: dialectMod.renderInbandToolPrompt,
+				encodeInbandToolHistory: dialectMod.encodeInbandToolHistory,
+				parseInbandToolMessage: dialectMod.parseInbandToolMessage,
+				wrapInbandToolStream: dialectMod.wrapInbandToolStream,
 				readConversationCheckpoint: storeMod.readConversationCheckpoint,
 				conversationStorePath: storeMod.conversationStorePath,
 				planTurn: reconcileMod.planTurn,
@@ -88,7 +109,6 @@ export default async function activate(pi, options = {}) {
 				ndJsonStream: acpMod.ndJsonStream,
 				which: utilsMod.$which,
 				stableStringifyJson: utilsMod.stableStringifyJson,
-				matchesShakenText: shakeMod.matchesShakenText,
 				ProviderHttpError: errorClassesMod.ProviderHttpError,
 			},
 			{
@@ -100,9 +120,22 @@ export default async function activate(pi, options = {}) {
 			},
 		);
 
+		try {
+			pi?.on?.("session_compact", () => {
+				handle.onOmpCompaction();
+			});
+			pi?.on?.("auto_compaction_end", (event) => {
+				if (!event?.aborted && event?.result) {
+					handle.onOmpCompaction();
+				}
+			});
+		} catch {
+			// Ignore if host API omits event subscription (e.g. zproxy).
+		}
+
 		globalThis[ACTIVATION_SLOT] = handle;
 		log?.(
-			`installed agy-fix runtime patch (maxActive=${handle.governor.maxActive}, maxLive=${handle.governor.maxLive}, idleStopMs=${handle.governor.idleStopMs}, parkedStopMs=${handle.governor.parkedStopMs})`,
+			`installed agy-fix runtime patch (maxActive=${handle.governor.maxActive}, maxLive=${handle.governor.maxLive}, idleStopMs=${handle.governor.idleStopMs}, parkedStopMs=${handle.governor.parkedStopMs}, xmlBridge=${handle.xmlProviderBridgeInstalled})`,
 		);
 	} catch (error) {
 		// Fail-open: never block omp startup if a future omp version changes internal module paths.

@@ -8,10 +8,21 @@
 //   2. Official public ACP `session/fork` (`unstable_forkSession`) on Happy Path 1B.
 //   3. Zero-garbage `prompt + tight retry-cancel` chunked ingestion on Fallback 2.
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readAgyConversationState } from "./agy-limits.mjs";
 import { CHUNK_BUDGET, REPLAY_SAFE_LIMIT, blocksTotalBytes, splitPromptBlocks } from "./chunker.mjs";
-import { createDemoter, injectSystemPrompt, isDemoterEnabled, systemBlockBytes, wrapSystemPrompt } from "./demoter.mjs";
+import {
+	createDemoter,
+	extractInbandToolPrompt,
+	hasInbandToolPrompt,
+	injectSystemPrompt,
+	isDemoterEnabled,
+	stripSystemPrompt,
+	systemBlockBytes,
+	wrapSystemPrompt,
+} from "./demoter.mjs";
 
 const AGENT_NAME = "bridge";
 const BRIDGE_AGENT_MD = `---
@@ -215,15 +226,33 @@ export async function sendIngestChunk(
 }
 
 const MAX_KNOWN_SENTINELS = 64;
+const PROACTIVE_REINJECT_MARGIN_TOKENS = 8_192;
+const USAGE_DROP_MIN_PREVIOUS_TOKENS = 100_000;
+const USAGE_DROP_RATIO = 0.5;
 
-export function createTransportController({ demoter = null, tipRegistry = null, log = null } = {}) {
+function sha256Text(text) {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+export function createTransportController({
+	demoter = null,
+	tipRegistry = null,
+	log = null,
+	resolveStorePath = null,
+	resolveModelLimit = null,
+} = {}) {
 	// Step-level armed intent: survives old subprocess shutdown (`#stopProcess`)
 	// while `innerHost.step` restarts a fresh agy process for the current step.
 	let forkSourceId = null;
 	let expectRestore = false;
 	let chunkedSend = null;
 	let activeStepSignal = null;
+	let activeStepRawSystem = "";
+	let activeStepModel = null;
+	let activeStepTurnDirective = "";
 	const knownSentinels = new Set();
+
+	const sessionToolsState = new Map();
 
 	// Per-transport runtime state: scoped to the active subprocess so closing
 	// a retiring process never wipes armed step intent or a newer process.
@@ -238,6 +267,41 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 
 	const activeDemoter = demoter ?? createDemoter({ enabled: isDemoterEnabled() });
 
+	function ensureSessionToolsRecord(sessionId) {
+		if (typeof sessionId !== "string" || !sessionId) return null;
+		let rec = sessionToolsState.get(sessionId);
+		if (!rec) {
+			rec = {
+				system: null,
+				hasInbandTools: false,
+				toolsHash: null,
+				lastInjectedToolsHash: null,
+				lastInjectedStepIdx: 0,
+				lastContextTokens: 0,
+				maxTokenLimit: undefined,
+				usageDropped: false,
+				proactiveInjectedAtTokens: 0,
+			};
+			sessionToolsState.set(sessionId, rec);
+			while (sessionToolsState.size > MAX_KNOWN_SENTINELS) {
+				const oldest = sessionToolsState.keys().next().value;
+				if (oldest === undefined) break;
+				sessionToolsState.delete(oldest);
+			}
+		}
+		return rec;
+	}
+
+	function readStoreState(sessionId) {
+		if (typeof resolveStorePath !== "function" || typeof sessionId !== "string" || !sessionId) return null;
+		try {
+			const storePath = resolveStorePath(sessionId);
+			return storePath ? readAgyConversationState(storePath) : null;
+		} catch {
+			return null;
+		}
+	}
+
 	return {
 		demoter: activeDemoter,
 		tipRegistry,
@@ -245,6 +309,133 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 
 		setStepSignal(signal) {
 			activeStepSignal = signal ?? null;
+		},
+
+		setStepContext({ rawSystem = "", model = null, turnDirective = "" } = {}) {
+			activeStepRawSystem = typeof rawSystem === "string" ? rawSystem : "";
+			activeStepModel = model ?? null;
+			activeStepTurnDirective = typeof turnDirective === "string" ? turnDirective : "";
+		},
+
+		consumeTurnDirective() {
+			const directive = activeStepTurnDirective;
+			activeStepTurnDirective = "";
+			return directive || null;
+		},
+
+		recordSessionSystem(sessionId, filteredSystem, { injectedNow = false } = {}) {
+			const rec = ensureSessionToolsRecord(sessionId);
+			if (!rec) return;
+			if (typeof filteredSystem === "string" && filteredSystem.trim().length > 0) {
+				rec.system = filteredSystem;
+				const toolsBlock = extractInbandToolPrompt(filteredSystem);
+				rec.hasInbandTools = toolsBlock !== undefined;
+				rec.toolsHash = toolsBlock !== undefined ? sha256Text(toolsBlock) : null;
+			} else if (injectedNow) {
+				rec.system = null;
+				rec.hasInbandTools = false;
+				rec.toolsHash = null;
+			}
+			if (injectedNow) {
+				rec.lastInjectedToolsHash = rec.toolsHash;
+				rec.lastInjectedStepIdx = 0;
+				rec.lastContextTokens = 0;
+				rec.usageDropped = false;
+				rec.proactiveInjectedAtTokens = 0;
+			} else if (rec.lastInjectedToolsHash === null && rec.toolsHash !== null) {
+				rec.lastInjectedToolsHash = rec.toolsHash;
+			}
+		},
+
+		noteSessionLimit(sessionId, maxTokenLimit) {
+			if (typeof maxTokenLimit !== "number" || !Number.isSafeInteger(maxTokenLimit) || maxTokenLimit <= 0) return;
+			const rec = ensureSessionToolsRecord(sessionId);
+			if (rec) rec.maxTokenLimit = maxTokenLimit;
+		},
+
+		consumeReinjectSystem(sessionId, promptBlocks) {
+			if (!activeDemoter.enabled || typeof sessionId !== "string" || !sessionId) return null;
+			const rec = ensureSessionToolsRecord(sessionId);
+			if (!rec) return null;
+
+			if (activeStepRawSystem) {
+				const refreshed = activeDemoter.filterRawSystem?.(activeStepRawSystem);
+				const toolsBlock = typeof refreshed === "string" ? extractInbandToolPrompt(refreshed) : undefined;
+				if (toolsBlock !== undefined) {
+					rec.system = refreshed;
+					rec.hasInbandTools = true;
+					rec.toolsHash = sha256Text(toolsBlock);
+				}
+			}
+			if (!rec.hasInbandTools || !rec.system) return null;
+
+			const dbState = readStoreState(sessionId);
+			if (dbState?.maxTokenLimit) {
+				rec.maxTokenLimit = dbState.maxTokenLimit;
+			}
+
+			// 0. Dynamic toolset change mid-session (e.g. MCP mount/unmount or client updated tools[]).
+			if (rec.toolsHash && rec.lastInjectedToolsHash && rec.toolsHash !== rec.lastInjectedToolsHash) {
+				rec.lastInjectedToolsHash = rec.toolsHash;
+				if (dbState && typeof dbState.maxStepIdx === "number" && dbState.maxStepIdx >= 0) {
+					rec.lastInjectedStepIdx = Math.max(rec.lastInjectedStepIdx, dbState.maxStepIdx + 1);
+				}
+				rec.usageDropped = false;
+				log?.(`session/prompt re-injected <developer> XML tools after toolset update (session=${sessionId})`);
+				return rec.system;
+			}
+
+			// 1. Authoritative SQLite detection: agy inserted CORTEX_STEP_TYPE_CHECKPOINT (step_type = 23).
+			if (
+				dbState &&
+				typeof dbState.maxCheckpointStepIdx === "number" &&
+				dbState.maxCheckpointStepIdx >= rec.lastInjectedStepIdx
+			) {
+				rec.lastInjectedStepIdx = Math.max(dbState.maxStepIdx, dbState.maxCheckpointStepIdx) + 1;
+				rec.lastInjectedToolsHash = rec.toolsHash;
+				rec.usageDropped = false;
+				rec.proactiveInjectedAtTokens = 0;
+				log?.(
+					`session/prompt re-injected <developer> XML tools after agy checkpoint (session=${sessionId}, ckptIdx=${dbState.maxCheckpointStepIdx})`,
+				);
+				return rec.system;
+			}
+
+			// 2. Fallback ACP usage_update drop detection (for mocked / non-SQLite stores).
+			if (rec.usageDropped) {
+				rec.usageDropped = false;
+				rec.proactiveInjectedAtTokens = 0;
+				rec.lastInjectedToolsHash = rec.toolsHash;
+				log?.(`session/prompt re-injected <developer> XML tools after usage drop (session=${sessionId})`);
+				return rec.system;
+			}
+
+			// 3. Proactive same-turn protection near agy's exact `max_token_limit`.
+			const limit =
+				rec.maxTokenLimit ??
+				(typeof resolveModelLimit === "function" && activeStepModel
+					? resolveModelLimit(activeStepModel.provider, activeStepModel.id)
+					: undefined);
+			const currentTokens = Math.max(rec.lastContextTokens, dbState?.usedTokens ?? 0);
+			if (typeof limit === "number" && limit > 0 && currentTokens > 0) {
+				const estPromptTokens = Math.ceil(blocksTotalBytes(promptBlocks) / 3);
+				if (
+					currentTokens + estPromptTokens >= limit - PROACTIVE_REINJECT_MARGIN_TOKENS &&
+					rec.proactiveInjectedAtTokens < currentTokens
+				) {
+					rec.proactiveInjectedAtTokens = currentTokens;
+					rec.lastInjectedToolsHash = rec.toolsHash;
+					if (dbState && typeof dbState.maxStepIdx === "number" && dbState.maxStepIdx >= 0) {
+						rec.lastInjectedStepIdx = Math.max(rec.lastInjectedStepIdx, dbState.maxStepIdx + 1);
+					}
+					log?.(
+						`session/prompt proactively embedded <developer> XML tools near agy limit (session=${sessionId}, tokens=${currentTokens}+~${estPromptTokens}, limit=${limit})`,
+					);
+					return rec.system;
+				}
+			}
+
+			return null;
 		},
 
 		getStepSignal() {
@@ -358,8 +549,23 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 		 * chunk (even if reasoning/thinking chunks preceded it) so they surface
 		 * as HTTP 403 instead of leaking as HTTP 200 chat output.
 		 */
-		noteTurnUpdate(update) {
+		noteTurnUpdate(update, sessionId = null) {
 			const kind = update?.sessionUpdate;
+			if (kind === "usage_update" && typeof update?.used === "number" && Number.isFinite(update.used)) {
+				const rec = ensureSessionToolsRecord(sessionId);
+				if (rec) {
+					if (
+						rec.lastContextTokens >= USAGE_DROP_MIN_PREVIOUS_TOKENS &&
+						update.used > 0 &&
+						update.used < rec.lastContextTokens * USAGE_DROP_RATIO
+					) {
+						rec.usageDropped = true;
+						rec.proactiveInjectedAtTokens = 0;
+					}
+					rec.lastContextTokens = update.used;
+				}
+				return false;
+			}
 			if (kind === "tool_call") {
 				sawVisibleOutput = true;
 				return false;
@@ -415,6 +621,7 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			if (ownedSessionIds) {
 				for (const sessionId of ownedSessionIds) {
 					activeDemoter.onCloseSession(sessionId);
+					sessionToolsState.delete(sessionId);
 				}
 			}
 			if (transportId === null || activeIngestTransport === transportId) {
@@ -431,6 +638,10 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			}
 		},
 
+		onCloseSession(sessionId) {
+			if (typeof sessionId === "string") sessionToolsState.delete(sessionId);
+		},
+
 		reset() {
 			forkSourceId = null;
 			expectRestore = false;
@@ -443,6 +654,7 @@ export function createTransportController({ demoter = null, tipRegistry = null, 
 			activePromptTransport = null;
 			sawVisibleOutput = false;
 			disabledAccountNotice = null;
+			sessionToolsState.clear();
 		},
 	};
 }
@@ -537,6 +749,7 @@ export function wrapAcpConnection(
 			}
 			const forkSourceId = controller.consumeForkTarget();
 			if (forkSourceId) {
+				const rawSystem = stripSystemPrompt(params).system;
 				const cleaned = demoter.beforeExistingSession("session/fork", params);
 				try {
 					const forked = await rawConnection.unstable_forkSession({
@@ -547,6 +760,8 @@ export function wrapAcpConnection(
 					});
 					if (typeof forked?.sessionId === "string" && forked.sessionId) {
 						ownedSessionIds.add(forked.sessionId);
+						const filtered = rawSystem ? demoter.filterRawSystem?.(rawSystem) : undefined;
+						controller.recordSessionSystem?.(forked.sessionId, filtered);
 					}
 					return forked;
 				} catch (error) {
@@ -561,20 +776,31 @@ export function wrapAcpConnection(
 			const created = await rawConnection.newSession(cleaned);
 			if (typeof created?.sessionId === "string" && created.sessionId) {
 				ownedSessionIds.add(created.sessionId);
+				controller.recordSessionSystem?.(created.sessionId, system, { injectedNow: true });
 			}
 			demoter.afterNewSession(created?.sessionId, system);
 			return created;
 		},
 
 		async loadSession(params) {
+			const rawSystem = stripSystemPrompt(params).system;
 			const cleaned = demoter.beforeExistingSession("session/load", params);
 			const loaded = await rawConnection.loadSession(cleaned);
 			controller.consumeRestoreGuard();
+			if (typeof params?.sessionId === "string" && params.sessionId) {
+				const filtered = rawSystem ? demoter.filterRawSystem?.(rawSystem) : undefined;
+				controller.recordSessionSystem?.(params.sessionId, filtered);
+			}
 			return loaded;
 		},
 
 		resumeSession(params) {
+			const rawSystem = stripSystemPrompt(params).system;
 			const cleaned = demoter.beforeExistingSession("session/resume", params);
+			if (typeof params?.sessionId === "string" && params.sessionId) {
+				const filtered = rawSystem ? demoter.filterRawSystem?.(rawSystem) : undefined;
+				controller.recordSessionSystem?.(params.sessionId, filtered);
+			}
 			return rawConnection.resumeSession(cleaned);
 		},
 
@@ -587,6 +813,7 @@ export function wrapAcpConnection(
 			if (typeof params?.sessionId === "string") {
 				lastConfigBySession.delete(params.sessionId);
 				ownedSessionIds.delete(params.sessionId);
+				controller.onCloseSession?.(params.sessionId);
 			}
 			demoter.onCloseSession(params?.sessionId);
 			return rawConnection.closeSession(params);
@@ -609,6 +836,13 @@ export function wrapAcpConnection(
 			const systemText = demoter.consumeSystem(sessionId);
 			const chunked = controller.consumeChunkedSend();
 			const stepSignal = controller.getStepSignal();
+			const turnDirective = controller.consumeTurnDirective?.() ?? null;
+			const appendTurnDirective = (blocks) => {
+				if (!turnDirective) return blocks;
+				const list = Array.isArray(blocks) ? blocks.slice() : [];
+				list.push({ type: "text", text: `\n\n${turnDirective}` });
+				return list;
+			};
 
 			if (chunked) {
 				const prefixChunks = mergeSystemIntoChunks(chunked.prefixChunks, systemText);
@@ -622,7 +856,7 @@ export function wrapAcpConnection(
 					});
 				}
 				await drainAfterIngest(sessionId);
-				return await runFinalPrompt(params, chunked.finalBlocks);
+				return await runFinalPrompt(params, appendTurnDirective(chunked.finalBlocks));
 			}
 
 			const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
@@ -634,7 +868,13 @@ export function wrapAcpConnection(
 				);
 			}
 
-			const combined = systemText ? injectSystemPrompt(promptBlocks, systemText) : promptBlocks;
+			const reinjectText =
+				systemText || controller.hasInFlightPrompt()
+					? null
+					: controller.consumeReinjectSystem?.(sessionId, promptBlocks) ?? null;
+			const effectiveSystem = systemText || reinjectText;
+			const withSystem = effectiveSystem ? injectSystemPrompt(promptBlocks, effectiveSystem) : promptBlocks;
+			const combined = appendTurnDirective(withSystem);
 
 			// Safety net: if a fresh/idle prompt (including demoted system prompt)
 			// exceeds REPLAY_SAFE_LIMIT, chunk it cleanly without touching parked steers.
@@ -764,7 +1004,7 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 						requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
 						sessionUpdate: (notification) => {
 							if (controller.noteIngestUpdate(notification?.update)) return;
-							if (controller.noteTurnUpdate(notification?.update)) return;
+							if (controller.noteTurnUpdate(notification?.update, notification?.sessionId)) return;
 							options.onUpdate(notification);
 						},
 					}),

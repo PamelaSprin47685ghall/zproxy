@@ -306,11 +306,7 @@ describe("agy-fix runtime patch integration", () => {
 		host.close();
 		expect(host.replayedDigests()).toBeUndefined();
 
-		// Turn 2: user sends follow-up after Esc abort, WITH message 0 shaken in place!
-		const shakenU1 = {
-			...u1,
-			content: [{ type: "text", text: "[shaken ~100 tokens — recover: local://9.log (region 1)]" }],
-		};
+		// Turn 2: user sends follow-up after Esc abort (unshaken exact prefix -> official ACP session/fork).
 		const tr1 = {
 			role: "toolResult",
 			toolCallId: w1.output.content.find((c) => c.type === "toolCall").id,
@@ -324,7 +320,7 @@ describe("agy-fix runtime patch integration", () => {
 		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
 		await host.step(
 			TEST_MODEL,
-			{ systemPrompt: ["TOP SECRET SYSTEM RULES"], messages: [shakenU1, w1.output, tr1, u2], tools },
+			{ systemPrompt: ["TOP SECRET SYSTEM RULES"], messages: [u1, w1.output, tr1, u2], tools },
 			{},
 			w2,
 		);
@@ -338,8 +334,8 @@ describe("agy-fix runtime patch integration", () => {
 		expect(harness.calls.newSession).toHaveLength(1);
 		const turn2PromptText = harness.calls.prompts[1].prompt.map((b) => b.text).join("\n");
 		expect(turn2PromptText).not.toContain(SYSTEM_OPEN);
-		// Verify checkpoint was re-recorded under the FULL digest (including shakenU1..w2.output).
-		expect(w2.output.providerPayload.digest).toBe(transcriptDigest([shakenU1, w1.output, tr1, u2, w2.output]));
+		// Verify checkpoint was re-recorded under the FULL digest (including u1..w2.output).
+		expect(w2.output.providerPayload.digest).toBe(transcriptDigest([u1, w1.output, tr1, u2, w2.output]));
 		expect(recordedCheckpoints.some((r) => r.digest === w2.output.providerPayload.digest)).toBe(true);
 
 		await host.dispose();

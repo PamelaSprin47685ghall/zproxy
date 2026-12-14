@@ -78,15 +78,22 @@ describe("tip-registry (in-RAM official ACP session/fork matcher)", () => {
 			geminiDir: "/g/acctA",
 		});
 
-		// 2. Shaken + prunedAt match.
+		// 2. Shaken or prunedAt prefixes MUST be rejected so omp compaction/shake
+		//    always starts a fresh agy session rather than patching an old bloated one.
 		const shakenM0 = { role: "user", content: [{ type: "text", text: "[shaken ~200 tokens — recover: local://9.log (region 1)]" }] };
 		const prunedM2 = { ...m2, prunedAt: 12345, content: [{ type: "text", text: "[pruned]" }] };
-		const shaken = reg.findRestorableTip([shakenM0, m1, prunedM2, m3, followUp], {
-			geminiDir: "/g/acctA",
-			transcriptDigest: fakeDigest,
-			matchesShakenText: fakeMatchesShaken,
-		});
-		expect(shaken?.anchorIndex).toBe(3);
+		expect(
+			reg.findRestorableTip([shakenM0, m1, m2, m3, followUp], {
+				geminiDir: "/g/acctA",
+				transcriptDigest: fakeDigest,
+			}),
+		).toBeNull();
+		expect(
+			reg.findRestorableTip([m0, m1, prunedM2, m3, followUp], {
+				geminiDir: "/g/acctA",
+				transcriptDigest: fakeDigest,
+			}),
+		).toBeNull();
 
 		// 3. Different account geminiDir is rejected.
 		expect(
