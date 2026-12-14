@@ -13,23 +13,24 @@ import { createDemoter, injectSystemPrompt, isDemoterEnabled, stripSystemPrompt 
 import {
 	ACCOUNT_DISABLED_NOTICE,
 	AGENT_NAME,
+	attachSystemToFinalBlocks,
 	CANCEL_RETRY_MS,
 	ChunkIngestError,
 	ensureBridgeAgentDefinition,
 	ForkFallbackError,
 	INITIAL_CANCEL_DELAY_MS,
 	makeAccountDisabledError,
-	mergeSystemIntoChunks,
 	POST_INGEST_DRAIN_MS,
 	resolveRealAgyBinary,
 	RestoreFallbackError,
 	sendIngestChunk,
 	sleep,
 } from "./ingest.mjs";
-import { createSessionToolsTracker, MAX_KNOWN_SENTINELS } from "./session-tools-tracker.mjs";
+import { createSessionToolsTracker, FALSE_SERVER_RESTART_GUARD, MAX_KNOWN_SENTINELS } from "./session-tools-tracker.mjs";
 
 export {
 	ChunkIngestError,
+	FALSE_SERVER_RESTART_GUARD,
 	ForkFallbackError,
 	resolveRealAgyBinary,
 	RestoreFallbackError,
@@ -100,6 +101,18 @@ export function createTransportController({
 
 		noteSessionLimit(sessionId, maxTokenLimit) {
 			toolsTracker.noteSessionLimit(sessionId, maxTokenLimit);
+		},
+
+		noteSessionLoadedFromDisk(sessionId) {
+			toolsTracker.noteSessionLoadedFromDisk(sessionId);
+		},
+
+		consumeReloadGuard(sessionId) {
+			return toolsTracker.consumeReloadGuard(sessionId);
+		},
+
+		noteSessionInjected(sessionId, minStepIdx = 0) {
+			toolsTracker.noteSessionInjected(sessionId, minStepIdx);
 		},
 
 		consumeReinjectSystem(sessionId, promptBlocks) {
@@ -421,6 +434,7 @@ export function wrapAcpConnection(
 			if (typeof params?.sessionId === "string" && params.sessionId) {
 				const filtered = rawSystem ? demoter.filterRawSystem?.(rawSystem) : undefined;
 				controller.recordSessionSystem?.(params.sessionId, filtered);
+				controller.noteSessionLoadedFromDisk?.(params.sessionId);
 			}
 			return loaded;
 		},
@@ -475,8 +489,20 @@ export function wrapAcpConnection(
 				return list;
 			};
 
+			const reloadGuard =
+				controller.hasInFlightPrompt() ? null : controller.consumeReloadGuard?.(sessionId) ?? null;
+			const mergeDeveloperParts = (...parts) => {
+				const valid = parts.filter((p) => typeof p === "string" && p.trim().length > 0);
+				return valid.length > 0 ? valid.join("\n\n") : null;
+			};
+
 			if (chunked) {
-				const prefixChunks = mergeSystemIntoChunks(chunked.prefixChunks, systemText);
+				const chunkSystem = mergeDeveloperParts(systemText, reloadGuard);
+				const { prefixChunks, finalBlocks } = attachSystemToFinalBlocks(
+					chunked.prefixChunks,
+					appendTurnDirective(chunked.finalBlocks),
+					chunkSystem,
+				);
 				for (const chunk of prefixChunks) {
 					await sendIngestChunk(rawConnection, sessionId, chunk, controller, {
 						initialDelayMs,
@@ -487,7 +513,10 @@ export function wrapAcpConnection(
 					});
 				}
 				await drainAfterIngest(sessionId);
-				return await runFinalPrompt(params, appendTurnDirective(chunked.finalBlocks));
+				if (chunkSystem) {
+					controller.noteSessionInjected?.(sessionId, prefixChunks.length);
+				}
+				return await runFinalPrompt(params, finalBlocks);
 			}
 
 			const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
@@ -503,14 +532,21 @@ export function wrapAcpConnection(
 				systemText || controller.hasInFlightPrompt()
 					? null
 					: controller.consumeReinjectSystem?.(sessionId, promptBlocks) ?? null;
-			const effectiveSystem = systemText || reinjectText;
-			const withSystem = effectiveSystem ? injectSystemPrompt(promptBlocks, effectiveSystem) : promptBlocks;
-			const combined = appendTurnDirective(withSystem);
+			const effectiveSystem = mergeDeveloperParts(systemText || reinjectText, reloadGuard);
+			const basePromptWithDirective = appendTurnDirective(promptBlocks);
+			const combined = effectiveSystem
+				? injectSystemPrompt(basePromptWithDirective, effectiveSystem)
+				: basePromptWithDirective;
 
 			if (!controller.hasInFlightPrompt() && blocksTotalBytes(combined) > REPLAY_SAFE_LIMIT) {
-				const split = splitPromptBlocks(combined, CHUNK_BUDGET);
-				if (split.chunked) {
-					for (const chunk of split.prefixChunks) {
+				const split = splitPromptBlocks(basePromptWithDirective, CHUNK_BUDGET);
+				const { prefixChunks, finalBlocks } = attachSystemToFinalBlocks(
+					split.prefixChunks,
+					split.finalBlocks,
+					effectiveSystem,
+				);
+				if (prefixChunks.length > 0) {
+					for (const chunk of prefixChunks) {
 						await sendIngestChunk(rawConnection, sessionId, chunk, controller, {
 							initialDelayMs,
 							retryMs,
@@ -520,8 +556,12 @@ export function wrapAcpConnection(
 						});
 					}
 					await drainAfterIngest(sessionId);
-					return await runFinalPrompt(params, split.finalBlocks);
+					if (effectiveSystem) {
+						controller.noteSessionInjected?.(sessionId, prefixChunks.length);
+					}
+					return await runFinalPrompt(params, finalBlocks);
 				}
+				return await runFinalPrompt(params, finalBlocks);
 			}
 
 			return await runFinalPrompt(params, combined);

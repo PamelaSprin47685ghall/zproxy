@@ -50,27 +50,42 @@ export function installOmpHooks({
 	//    antigravity requests via AsyncLocalStorage (zero cross-agent leak).
 	if (typeof Agent === "function" && Agent.prototype && cfgToolsFormat && typeof cfgToolsFormat.get === "function") {
 		patchMethod(Agent.prototype, "prompt", (orig) => function patchedAgentPrompt(...args) {
-			return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+			return activeDialectModelStorage.run(
+				{ getModel: () => this.state?.model, getTools: () => this.state?.tools },
+				() => orig.apply(this, args),
+			);
 		});
 		patchMethod(Agent.prototype, "continue", (orig) => function patchedAgentContinue(...args) {
-			return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+			return activeDialectModelStorage.run(
+				{ getModel: () => this.state?.model, getTools: () => this.state?.tools },
+				() => orig.apply(this, args),
+			);
 		});
 		patchMethod(
 			Agent.prototype,
 			"buildSideRequestContext",
 			(orig) => function patchedBuildSideRequestContext(...args) {
-				return activeDialectModelStorage.run(() => this.state?.model, () => orig.apply(this, args));
+				return activeDialectModelStorage.run(
+					{ getModel: () => this.state?.model, getTools: () => this.state?.tools },
+					() => orig.apply(this, args),
+				);
 			},
 		);
 		patchMethod(
 			Agent.prototype,
 			"prunesToolDescriptions",
 			(orig) => function patchedPrunesToolDescriptions(model) {
-				return activeDialectModelStorage.run(() => model ?? this.state?.model, () => orig.call(this, model));
+				return activeDialectModelStorage.run(
+					{ getModel: () => model ?? this.state?.model, getTools: () => this.state?.tools },
+					() => orig.call(this, model),
+				);
 			},
 		);
 		patchMethod(Agent.prototype, "normalizedTools", (orig) => function patchedNormalizedTools() {
-			return activeDialectModelStorage.run(() => this.state?.model, () => orig.call(this));
+			return activeDialectModelStorage.run(
+				{ getModel: () => this.state?.model, getTools: () => this.state?.tools },
+				() => orig.call(this),
+			);
 		});
 		if (typeof SessionTools === "function" && SessionTools.prototype) {
 			patchMethod(
@@ -85,8 +100,8 @@ export function installOmpHooks({
 			const raw = orig.call(this, scope);
 			if (raw !== "auto") return raw;
 			if (!isXmlDialectDefaultEnabled(env)) return raw;
-			const getter = activeDialectModelStorage.getStore();
-			const activeModel = typeof getter === "function" ? getter() : null;
+			const store = activeDialectModelStorage.getStore();
+			const activeModel = typeof store?.getModel === "function" ? store.getModel() : null;
 			return isAgyModel(activeModel) ? "xml" : raw;
 		});
 	}
@@ -172,6 +187,10 @@ export function installOmpHooks({
 
 	return {
 		xmlProviderBridgeInstalled,
+		getActiveTools() {
+			const store = activeDialectModelStorage.getStore();
+			return typeof store?.getTools === "function" ? store.getTools() : null;
+		},
 		restore() {
 			for (let i = restoredCallbacks.length - 1; i >= 0; i -= 1) {
 				try {

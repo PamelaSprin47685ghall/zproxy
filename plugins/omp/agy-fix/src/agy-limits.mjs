@@ -18,6 +18,20 @@ const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 // and 22 real compacted conversation DBs.
 export const AGY_CHECKPOINT_STEP_TYPE = 23;
 
+/**
+ * Safety headroom subtracted from agy's `max_token_limit` when projecting into
+ * `omp`'s `compaction.modelThresholds` base. Matches agy's own single-turn
+ * reserve (`0x9c40` = 40,000 in `ClampCheckpointConfigForModelInfo`) so `omp`
+ * compacts before a single large tool output or post-`/shake` `chars/4`
+ * estimate can cross agy's hard `max_token_limit` ceiling.
+ */
+export const AGY_COMPACTION_SAFETY_MARGIN_TOKENS = 40_000;
+
+export function toOmpCompactionBase(agyLimit) {
+	if (!Number.isSafeInteger(agyLimit) || agyLimit <= 0) return undefined;
+	return Math.max(64_000, agyLimit - AGY_COMPACTION_SAFETY_MARGIN_TOKENS);
+}
+
 // Verified exact `max_token_limit` values from `agy 1.5.30` `model_profiles` +
 // `models` aliases + `base.checkpoint-variant = "claude-1m_840k"` + live DBs.
 // Models without a verified static mapping (e.g. gemini-4-argon, gemini-3.8-flash,
@@ -259,12 +273,14 @@ export function createAgyCompactionLimitTracker() {
 			for (const [key, limit] of staticEntries) {
 				if (key === suppressedKey) continue;
 				if (selectorMatchesWildcard(key, base)) continue;
-				merged[key] = limit;
+				const ompBase = toOmpCompactionBase(limit);
+				if (ompBase) merged[key] = ompBase;
 			}
 			for (const [key, limit] of liveLimits.entries()) {
 				if (key === suppressedKey) continue;
 				if (selectorMatchesWildcard(key, base)) continue;
-				merged[key] = limit;
+				const ompBase = toOmpCompactionBase(limit);
+				if (ompBase) merged[key] = ompBase;
 			}
 			for (const [key, value] of Object.entries(base)) {
 				merged[key] = value;

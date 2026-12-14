@@ -31,6 +31,7 @@ import { CHUNK_BUDGET, REPLAY_SAFE_LIMIT, buildReplayChunks } from "./chunker.mj
 import {
 	createDemoter,
 	createSystemPromptRegistry,
+	hasInbandToolPrompt,
 	isDemoterEnabled,
 	shouldFilterToOmpPluginOnly,
 	systemBlockBytes,
@@ -49,8 +50,9 @@ import {
 	createTransportController,
 } from "./transport.mjs";
 import {
-	canonicalizeXmlAssistantMessage,
+	canonicalizeXmlAssistantVariants,
 	createCanonicalAssistantMap,
+	extractInbandToolsFromSystem,
 } from "./xml-bridge.mjs";
 
 export { hasNativeCheckpoint, isXmlDialectDefaultEnabled };
@@ -295,6 +297,7 @@ export function installAgyFixPatch(
 			lastFullTranscript: null,
 			lastPendingToolCallId: undefined,
 			lastConversationId: null,
+			pinnedInnerSystemPrompt: null,
 			canonicalToRaw: createCanonicalAssistantMap({ maxBytes: budget.maxHostTextBytes }),
 			busy,
 		};
@@ -337,6 +340,7 @@ export function installAgyFixPatch(
 			state.lastFullTranscript = null;
 			state.lastPendingToolCallId = undefined;
 			state.lastConversationId = null;
+			state.pinnedInnerSystemPrompt = null;
 			state.canonicalToRaw?.clear();
 			state.controller.reset();
 			if (!state.busy) {
@@ -372,27 +376,33 @@ export function installAgyFixPatch(
 				? computeNoThinkingDigest(fullTranscript, stableStringifyJson)
 				: null;
 
-			let canonicalOutput = null;
-			let canonicalDigest = null;
-			let canonicalNoThinkingDigest = null;
-			if (meta?.xmlBridge && this.output && Array.isArray(rawInputMessages)) {
-				canonicalOutput = canonicalizeXmlAssistantMessage(
-					this.output,
-					meta.xmlBridge.activeTools,
-					meta.xmlBridge.allTools,
-					{ parseInbandToolMessage, encodeInbandToolHistory, requireToolCall: true },
-				);
-				if (canonicalOutput) {
-					const canonicalSingle = transcriptDigest([canonicalOutput]);
-					const rawSingle = transcriptDigest([this.output]);
+			const canonicalDigests = [];
+			if ((meta?.xmlBridge || meta?.xmlMode) && this.output && Array.isArray(rawInputMessages)) {
+				const decodeTools = meta.xmlBridge?.activeTools ?? meta.xmlTools ?? [];
+				const encodeTools = meta.xmlBridge?.allTools ?? meta.xmlTools ?? [];
+				const variants = canonicalizeXmlAssistantVariants(this.output, decodeTools, encodeTools, {
+					parseInbandToolMessage,
+					encodeInbandToolHistory,
+					requireToolCall: true,
+				});
+				const rawSingle = transcriptDigest([this.output]);
+				for (const variant of variants) {
+					const canonicalSingle = transcriptDigest([variant]);
 					if (canonicalSingle !== rawSingle) {
 						meta?.outerState?.canonicalToRaw?.remember(canonicalSingle, this.output);
 					}
+					const canonicalTranscript = [...rawInputMessages, variant];
+					canonicalDigests.push(
+						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false },
+						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true },
+					);
 				}
-				if (canonicalOutput || rawInputMessages !== fullMessages) {
-					const canonicalTranscript = [...rawInputMessages, canonicalOutput ?? this.output];
-					canonicalDigest = transcriptDigest(canonicalTranscript);
-					canonicalNoThinkingDigest = computeNoThinkingDigest(canonicalTranscript, stableStringifyJson);
+				if (variants.length === 0 && rawInputMessages !== fullMessages) {
+					const canonicalTranscript = [...rawInputMessages, this.output];
+					canonicalDigests.push(
+						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false },
+						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true },
+					);
 				}
 			}
 
@@ -433,21 +443,19 @@ export function installAgyFixPatch(
 				}
 				const extraCheckpoints = [];
 				const seenCkptDigests = new Set([fullDigest, noThinkingDigest]);
-				for (const [candDigest, stripThinking] of [
-					[canonicalDigest, false],
-					[canonicalNoThinkingDigest, true],
-				]) {
+				for (const item of canonicalDigests) {
 					if (
-						candDigest &&
-						!seenCkptDigests.has(candDigest) &&
-						typeof readConversationCheckpoint === "function"
+						!item?.digest ||
+						seenCkptDigests.has(item.digest) ||
+						typeof readConversationCheckpoint !== "function"
 					) {
-						seenCkptDigests.add(candDigest);
-						try {
-							const ck = readConversationCheckpoint(geminiDir, convId, candDigest);
-							if (ck) extraCheckpoints.push({ digest: candDigest, checkpoint: ck, stripThinking });
-						} catch {}
+						continue;
 					}
+					seenCkptDigests.add(item.digest);
+					try {
+						const ck = readConversationCheckpoint(geminiDir, convId, item.digest);
+						if (ck) extraCheckpoints.push({ digest: item.digest, checkpoint: ck, stripThinking: item.stripThinking });
+					} catch {}
 				}
 				tipRegistry.recordCheckpoint({
 					conversationId: convId,
@@ -462,7 +470,7 @@ export function installAgyFixPatch(
 			}
 
 			if (fullTranscript && geminiDir) {
-				const extraDigests = [canonicalDigest, canonicalNoThinkingDigest].filter(Boolean);
+				const extraDigests = canonicalDigests.map((item) => item?.digest).filter(Boolean);
 				tipRegistry.record({
 					conversationId: convId,
 					digest: fullDigest,
@@ -489,6 +497,13 @@ export function installAgyFixPatch(
 							log?.(
 								`observed live agy max_token_limit=${dbState.maxTokenLimit} for ${this.output?.provider}/${this.output?.model}`,
 							);
+						}
+					}
+					if (typeof dbState?.usedTokens === "number" && dbState.usedTokens > 0 && this.output?.usage) {
+						const currentCtx =
+							typeof this.output.usage.contextTokens === "number" ? this.output.usage.contextTokens : 0;
+						if (dbState.usedTokens > currentCtx) {
+							this.output.usage.contextTokens = dbState.usedTokens;
 						}
 					}
 				} catch {}
@@ -537,6 +552,16 @@ export function installAgyFixPatch(
 		}
 
 		const systemText = Array.isArray(context?.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
+		const xmlMode = Boolean(xmlBridge) || hasInbandToolPrompt(systemText);
+		const activeStoreTools = xmlMode && !xmlBridge ? ompHooks.getActiveTools?.() : null;
+		const xmlTools =
+			!xmlMode || xmlBridge
+				? []
+				: Array.isArray(activeStoreTools) && activeStoreTools.length > 0
+					? activeStoreTools
+					: Array.isArray(context?.tools) && context.tools.length > 0
+						? context.tools
+						: extractInbandToolsFromSystem(systemText);
 		const systemHash = hashSessionScope(context?.systemPrompt, context?.tools, stableStringifyJson);
 
 		const stepProtectedIds = [];
@@ -571,11 +596,11 @@ export function installAgyFixPatch(
 			});
 
 			const fullMessages =
-				!ephemeral && xmlBridge && state.canonicalToRaw
+				!ephemeral && xmlMode && state.canonicalToRaw
 					? state.canonicalToRaw.rehydrateMessages(rawInputMessages, transcriptDigest)
 					: rawInputMessages;
 
-			const runInner = async (sentMessages) => {
+			const runInner = async (sentMessages, { pinSystemPrompt = false } = {}) => {
 				writerMeta.set(writer, {
 					fullMessages,
 					rawInputMessages,
@@ -583,10 +608,22 @@ export function installAgyFixPatch(
 					geminiDir,
 					systemHash,
 					xmlBridge,
+					xmlMode,
+					xmlTools,
 					controller: state.controller,
 					outerState: ephemeral ? null : state,
 				});
-				const nextContext = sentMessages === context?.messages ? context : { ...context, messages: sentMessages };
+				const effectiveSystemPrompt =
+					pinSystemPrompt && state.pinnedInnerSystemPrompt !== null
+						? state.pinnedInnerSystemPrompt
+						: context?.systemPrompt;
+				if (!pinSystemPrompt && !ephemeral) {
+					state.pinnedInnerSystemPrompt = context?.systemPrompt ?? null;
+				}
+				const nextContext =
+					sentMessages === context?.messages && effectiveSystemPrompt === context?.systemPrompt
+						? context
+						: { ...context, messages: sentMessages, systemPrompt: effectiveSystemPrompt };
 				const res = await origStep.call(state.innerHost, model, nextContext, options, writer);
 				stepSucceeded = true;
 				return res;
@@ -621,7 +658,7 @@ export function installAgyFixPatch(
 					const guardedResume = state.anchor !== null;
 					if (guardedResume) state.controller.armRestore();
 					try {
-						return await runInner(mappedMessages);
+						return await runInner(mappedMessages, { pinSystemPrompt: true });
 					} catch (error) {
 						if (!isFallbackableReplayError(error) || writer?.done) throw error;
 						log?.(`live resume degraded (${error.message}); falling through to 3-tier ladder`);

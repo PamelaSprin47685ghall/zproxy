@@ -4,6 +4,42 @@
 
 const MAX_CANONICAL_ENTRIES = 64;
 
+/**
+ * Parse `omp`'s rendered `<tools>\n{...}\n</tools>` JSONL catalog directly from
+ * `systemText` so XML canonicalization always has exact `{ name, parameters }`
+ * schemas even when `AgyHost.step` runs outside an `Agent` context.
+ */
+export function extractInbandToolsFromSystem(systemText) {
+  if (typeof systemText !== "string" || !systemText) return [];
+  const openIdx = systemText.lastIndexOf("<tools>");
+  if (openIdx === -1) return [];
+  const bodyStart = openIdx + "<tools>".length;
+  const closeIdx = systemText.indexOf("</tools>", bodyStart);
+  if (closeIdx === -1) return [];
+  const tools = [];
+  for (const line of systemText.slice(bodyStart, closeIdx).split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== "{") continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      const fn = parsed?.function ?? parsed;
+      if (typeof fn?.name === "string" && fn.name) {
+        tools.push({
+          name: fn.name,
+          description: typeof fn.description === "string" ? fn.description : "",
+          parameters:
+            fn.parameters && typeof fn.parameters === "object"
+              ? fn.parameters
+              : { type: "object", properties: {} },
+        });
+      }
+    } catch {
+      // Skip malformed lines.
+    }
+  }
+  return tools;
+}
+
 function isOnlyRawArgs(args) {
   for (const key in args) {
     if (key !== "__raw") return false;
@@ -244,6 +280,57 @@ export function canonicalizeXmlAssistantMessage(
     return encoded?.[0] ?? null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Compute all canonical XML-reencoded assistant message forms that Turn N+1
+ * may replay (both `omp` native `join("\n")` and OpenAI-wire `join("")`).
+ */
+export function canonicalizeXmlAssistantVariants(
+  rawAssistantMessage,
+  activeTools,
+  allTools,
+  { parseInbandToolMessage, encodeInbandToolHistory, requireToolCall = true } = {},
+) {
+  if (
+    !rawAssistantMessage ||
+    rawAssistantMessage.role !== "assistant" ||
+    typeof parseInbandToolMessage !== "function" ||
+    typeof encodeInbandToolHistory !== "function"
+  ) {
+    return [];
+  }
+  const decodeTools = Array.isArray(activeTools) ? activeTools : [];
+  const encodeTools = Array.isArray(allTools) ? allTools : decodeTools;
+  try {
+    const parsed = parseInbandToolMessage(rawAssistantMessage, "xml", decodeTools);
+    const toolCalls = Array.isArray(parsed?.content)
+      ? parsed.content.filter((block) => block?.type === "toolCall")
+      : [];
+    if (requireToolCall && toolCalls.length === 0) return [];
+
+    const variants = [];
+    const seen = new Set();
+    const push = (encoded) => {
+      if (!encoded) return;
+      const key = JSON.stringify(encoded.content);
+      if (seen.has(key)) return;
+      seen.add(key);
+      variants.push(encoded);
+    };
+
+    push(encodeInbandToolHistory([parsed], "xml", encodeTools)?.[0]);
+    push(
+      canonicalizeXmlAssistantMessage(rawAssistantMessage, decodeTools, encodeTools, {
+        parseInbandToolMessage,
+        encodeInbandToolHistory,
+        requireToolCall,
+      }),
+    );
+    return variants;
+  } catch {
+    return [];
   }
 }
 

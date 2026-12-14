@@ -3,7 +3,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CHUNK_BUDGET, blocksTotalBytes, splitPromptBlocks } from "./chunker.mjs";
+import { CHUNK_BUDGET, REPLAY_SAFE_LIMIT, blocksTotalBytes, splitPromptBlocks } from "./chunker.mjs";
 import { injectSystemPrompt, isDemoterEnabled, systemBlockBytes, wrapSystemPrompt } from "./demoter.mjs";
 
 export const AGENT_NAME = "bridge";
@@ -202,18 +202,125 @@ export async function sendIngestChunk(
 	}
 }
 
-/** Prepend demoted `<developer>` system text into chunked prefix ingestion within budget. */
-export function mergeSystemIntoChunks(prefixChunks, systemText, maxChunkBytes = CHUNK_BUDGET) {
-	if (!systemText) return prefixChunks;
+function sliceUtf8Tail(text, maxTailBytes) {
+	if (typeof text !== "string" || maxTailBytes <= 0) return { head: text ?? "", tail: "" };
+	const totalBytes = Buffer.byteLength(text, "utf8");
+	if (totalBytes <= maxTailBytes) return { head: "", tail: text };
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = Math.floor((lo + hi) / 2);
+		const tailBytes = Buffer.byteLength(text.slice(mid), "utf8");
+		if (tailBytes > maxTailBytes) lo = mid + 1;
+		else hi = mid;
+	}
+	let splitIdx = lo;
+	if (splitIdx > 0 && splitIdx < text.length) {
+		const code = text.charCodeAt(splitIdx);
+		if (code >= 0xdc00 && code <= 0xdfff) splitIdx += 1;
+	}
+	const nlIdx = text.indexOf("\n", splitIdx);
+	if (nlIdx !== -1 && nlIdx < text.length - 1 && nlIdx - splitIdx <= Math.floor((text.length - splitIdx) * 0.25)) {
+		splitIdx = nlIdx + 1;
+	}
+	return { head: text.slice(0, splitIdx), tail: text.slice(splitIdx) };
+}
+
+/**
+ * Attach the demoted `<developer>` payload (`[pluginDelta, <tools>]`) onto the
+ * FINAL active prompt (`finalBlocks`) rather than burying it in `prefixChunks[0]`.
+ *
+ * Guarantees recency attention against agy's native `manage_task` schema AND
+ * Turn-1 survival through `step_type=23` (`include_last_user_message: true`),
+ * while keeping every chunk strictly <= `REPLAY_SAFE_LIMIT` with zero duplication.
+ */
+export function attachSystemToFinalBlocks(
+	prefixChunks,
+	finalBlocks,
+	systemText,
+	maxChunkBytes = CHUNK_BUDGET,
+	safeSingleLimit = REPLAY_SAFE_LIMIT,
+) {
+	const basePrefix = Array.isArray(prefixChunks) ? prefixChunks.slice() : [];
+	const baseFinal = Array.isArray(finalBlocks) ? finalBlocks.slice() : [];
+	if (!systemText) {
+		return { prefixChunks: basePrefix, finalBlocks: baseFinal };
+	}
+
 	const sysBytes = systemBlockBytes(systemText);
-	if (Array.isArray(prefixChunks) && prefixChunks.length > 0) {
-		const firstBytes = blocksTotalBytes(prefixChunks[0]);
-		if (sysBytes + firstBytes <= maxChunkBytes) {
-			return [injectSystemPrompt(prefixChunks[0], systemText), ...prefixChunks.slice(1)];
+	const finalBytes = blocksTotalBytes(baseFinal);
+	if (sysBytes + finalBytes <= safeSingleLimit) {
+		return {
+			prefixChunks: basePrefix,
+			finalBlocks: injectSystemPrompt(baseFinal, systemText),
+		};
+	}
+
+	const roomForFinal = safeSingleLimit - sysBytes;
+	if (roomForFinal >= 1024 && baseFinal.length > 0) {
+		const keptFinal = [];
+		let keptBytes = 0;
+		let splitAt = baseFinal.length;
+		for (let i = baseFinal.length - 1; i >= 0; i -= 1) {
+			const block = baseFinal[i];
+			const bBytes = blocksTotalBytes([block]);
+			if (keptBytes + bBytes <= roomForFinal) {
+				keptFinal.unshift(block);
+				keptBytes += bBytes;
+				splitAt = i;
+			} else if (keptFinal.length === 0 && block?.type === "text" && typeof block.text === "string") {
+				const { head, tail } = sliceUtf8Tail(block.text, roomForFinal);
+				if (tail) {
+					keptFinal.unshift({ type: "text", text: tail });
+					if (head) {
+						const overflow = [...baseFinal.slice(0, i), { type: "text", text: head }];
+						const ovSplit = splitPromptBlocks(overflow, maxChunkBytes);
+						if (ovSplit.chunked) {
+							basePrefix.push(...ovSplit.prefixChunks, ovSplit.finalBlocks);
+						} else if (ovSplit.finalBlocks.length > 0) {
+							basePrefix.push(ovSplit.finalBlocks);
+						}
+						return {
+							prefixChunks: basePrefix,
+							finalBlocks: injectSystemPrompt(keptFinal, systemText),
+						};
+					}
+				}
+				splitAt = i;
+				break;
+			} else {
+				break;
+			}
+		}
+
+		if (keptFinal.length > 0) {
+			const overflow = baseFinal.slice(0, splitAt);
+			if (overflow.length > 0) {
+				const ovSplit = splitPromptBlocks(overflow, maxChunkBytes);
+				if (ovSplit.chunked) {
+					basePrefix.push(...ovSplit.prefixChunks, ovSplit.finalBlocks);
+				} else if (ovSplit.finalBlocks.length > 0) {
+					basePrefix.push(ovSplit.finalBlocks);
+				}
+			}
+			return {
+				prefixChunks: basePrefix,
+				finalBlocks: injectSystemPrompt(keptFinal, systemText),
+			};
 		}
 	}
-	const sysBlock = { type: "text", text: wrapSystemPrompt(systemText) };
-	const sysSplit = splitPromptBlocks([sysBlock], maxChunkBytes);
+
+	const sysSplit = splitPromptBlocks([{ type: "text", text: wrapSystemPrompt(systemText) }], maxChunkBytes);
 	const sysChunks = sysSplit.chunked ? [...sysSplit.prefixChunks, sysSplit.finalBlocks] : [sysSplit.finalBlocks];
-	return Array.isArray(prefixChunks) && prefixChunks.length > 0 ? [...sysChunks, ...prefixChunks] : sysChunks;
+	const finSplit = splitPromptBlocks(baseFinal, maxChunkBytes);
+	const finChunks = finSplit.chunked
+		? [...finSplit.prefixChunks, finSplit.finalBlocks]
+		: finSplit.finalBlocks.length > 0
+			? [finSplit.finalBlocks]
+			: [];
+	const all = [...basePrefix, ...finChunks, ...sysChunks];
+	return {
+		prefixChunks: all.slice(0, -1),
+		finalBlocks: all[all.length - 1] ?? [],
+	};
 }

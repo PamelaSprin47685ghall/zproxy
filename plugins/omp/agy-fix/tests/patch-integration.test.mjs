@@ -418,10 +418,11 @@ describe("agy-fix runtime patch integration", () => {
 		expect(harness.calls.prompts.length).toBeGreaterThanOrEqual(3); // >= 2 pre-chunks + 1 final chunk
 		// FIFO RPC barrier: setSessionConfigOption called both on initial configure and after prefix ingestion!
 		expect(harness.calls.configOptions.length).toBeGreaterThanOrEqual(2);
-		// Demoted omp plugin prompt was prepended ONLY to Chunk 0 (with omp base stripped)!
-		expect(harness.calls.prompts[0].prompt[0].text).toContain(SYSTEM_OPEN);
-		expect(harness.calls.prompts[0].prompt[0].text).toContain("PLUGIN_RULES");
-		expect(harness.calls.prompts[0].prompt[0].text).not.toContain("You are omp");
+		// Demoted omp plugin prompt was placed on the FINAL active chunk (with omp base stripped)!
+		expect(harness.calls.prompts[0].prompt[0].text).not.toContain(SYSTEM_OPEN);
+		expect(harness.calls.prompts.at(-1).prompt[0].text).toContain(SYSTEM_OPEN);
+		expect(harness.calls.prompts.at(-1).prompt[0].text).toContain("PLUGIN_RULES");
+		expect(harness.calls.prompts.at(-1).prompt[0].text).not.toContain("You are omp");
 		expect(w1.output.providerPayload.digest).toBe(transcriptDigest([...history, w1.output]));
 
 		const promptCountBeforeTurn2 = harness.calls.prompts.length;

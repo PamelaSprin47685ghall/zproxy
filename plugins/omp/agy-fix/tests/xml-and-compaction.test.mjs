@@ -18,7 +18,8 @@ import {
 	splitInbandToolPrompt,
 } from "../src/demoter.mjs";
 import { installAgyFixPatch, isXmlDialectDefaultEnabled } from "../src/patch.mjs";
-import { wrapAcpConnection } from "../src/transport.mjs";
+import { FALSE_SERVER_RESTART_GUARD, createTransportController, wrapAcpConnection } from "../src/transport.mjs";
+import { REPLAY_SAFE_LIMIT, blocksTotalBytes } from "../src/chunker.mjs";
 import { buildXmlDialectContext, canonicalizeXmlAssistantMessage } from "../src/xml-bridge.mjs";
 
 const [
@@ -602,20 +603,20 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 			{ env: {} },
 		);
 		expect(resolveThresholdTokens(AGY_NEON_MODEL.contextWindow, resolveModelCompactionSettings(settings, AGY_NEON_MODEL))).toBe(
-			486_400,
+			448_400,
 		);
 		expect(resolveThresholdTokens(AGY_CLAUDE_MODEL.contextWindow, resolveModelCompactionSettings(settings, AGY_CLAUDE_MODEL))).toBe(
-			798_000,
+			760_000,
 		);
 		expect(resolveThresholdTokens(ULTRA_NEON_MODEL.contextWindow, resolveModelCompactionSettings(settings, ULTRA_NEON_MODEL))).toBe(
 			996_147,
 		);
-		expect(() => setModelCompactionPoint(settings, AGY_NEON_MODEL, "450k")).not.toThrow();
+		expect(() => setModelCompactionPoint(settings, AGY_NEON_MODEL, "420k")).not.toThrow();
 		expect(resolveThresholdTokens(AGY_NEON_MODEL.contextWindow, resolveModelCompactionSettings(settings, AGY_NEON_MODEL))).toBe(
-			427_500,
+			399_000,
 		);
 		expect(() => setModelCompactionPoint(settings, AGY_NEON_MODEL, "")).not.toThrow();
-		expect(shouldCompact(486_401, AGY_NEON_MODEL.contextWindow, resolveModelCompactionSettings(settings, AGY_NEON_MODEL))).toBe(
+		expect(shouldCompact(448_401, AGY_NEON_MODEL.contextWindow, resolveModelCompactionSettings(settings, AGY_NEON_MODEL))).toBe(
 			true,
 		);
 		const tracker = createAgyCompactionLimitTracker();
@@ -863,5 +864,31 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		expect(brokenCall?.name).toBe("read");
 		expect(brokenCall?.arguments?.__parseError).toContain("Incomplete in-band tool call");
 		expect(() => validateToolArguments(WIRE_TOOLS[2], brokenCall)).toThrow(/Incomplete in-band tool call/);
+	});
+
+	test("loadSession injects FALSE_SERVER_RESTART_GUARD once on the next prompt and not on subsequent live turns", async () => {
+		const loadEvents = [];
+		const mockRawConn = {
+			signal: new AbortController().signal,
+			async initialize() {
+				return { protocolVersion: 1 };
+			},
+			async loadSession() {
+				return { configOptions: [] };
+			},
+			async prompt(params) {
+				loadEvents.push(params.prompt.map((b) => b.text ?? "").join(""));
+				return { stopReason: "end_turn" };
+			},
+		};
+		const ctrl = createTransportController();
+		const wrapped = wrapAcpConnection(mockRawConn, ctrl);
+		await wrapped.loadSession({ sessionId: "sess-reloaded", cwd: os.tmpdir(), mcpServers: [] });
+		await wrapped.prompt({ sessionId: "sess-reloaded", prompt: [{ type: "text", text: "after reload" }] });
+		await wrapped.prompt({ sessionId: "sess-reloaded", prompt: [{ type: "text", text: "normal next turn" }] });
+		expect(loadEvents[0]).toContain(FALSE_SERVER_RESTART_GUARD);
+		expect(loadEvents[0]).toContain("after reload");
+		expect(loadEvents[1]).not.toContain(FALSE_SERVER_RESTART_GUARD);
+		expect(blocksTotalBytes([{ type: "text", text: loadEvents[0] }])).toBeLessThanOrEqual(REPLAY_SAFE_LIMIT);
 	});
 });

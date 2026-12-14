@@ -42,9 +42,9 @@ import {
 	ChunkIngestError,
 	ForkFallbackError,
 	RestoreFallbackError,
+	attachSystemToFinalBlocks,
 	ensureBridgeAgentDefinition,
 	makeAccountDisabledError,
-	mergeSystemIntoChunks,
 	resolveRealAgyBinary,
 	sendIngestChunk,
 } from "../src/ingest.mjs";
@@ -211,49 +211,49 @@ describe("Wave 4 agy-fix: ingest.mjs", () => {
 		expect(ACCOUNT_DISABLED_NOTICE.test("Normal response discussing Terms of Service")).toBe(false);
 	});
 
-	test("mergeSystemIntoChunks obeys exact byte boundary, preserves immutability, and splits oversized system prompts", () => {
+	test("attachSystemToFinalBlocks places <developer> on finalBlocks within byte limit, preserves immutability, and splits overflow into prefixChunks", () => {
 		const budget = 10_000;
 		const smallSystem = "plugin-rule-alpha";
 		const sysBytes = systemBlockBytes(smallSystem);
-		const exactFirstText = "x".repeat(budget - sysBytes - 2);
-		const overflowFirstText = "x".repeat(budget - sysBytes - 1);
+		const exactFinalText = "x".repeat(budget - sysBytes - 2);
+		const overflowFinalText = "x".repeat(budget - sysBytes + 200);
 
-		const exactPrefix = [[{ type: "text", text: exactFirstText }], [{ type: "text", text: "second" }]];
-		const exactSnapshot = structuredClone(exactPrefix);
-		const mergedExact = mergeSystemIntoChunks(exactPrefix, smallSystem, budget);
-		// Exact fit (sysBytes + firstBytes === budget): merged into chunk 0 without growing chunk count or mutating input.
-		expect(exactPrefix).toEqual(exactSnapshot);
-		expect(mergedExact).toHaveLength(2);
-		expect(mergedExact[0][0].text).toBe(`${SYSTEM_OPEN}\n${smallSystem}\n${SYSTEM_CLOSE}${SYSTEM_SEP}${exactFirstText}`);
-		expect(blocksTotalBytes(mergedExact[0])).toBeLessThanOrEqual(budget);
+		const prefix = [[{ type: "text", text: "history-chunk-0" }]];
+		const exactFinal = [{ type: "text", text: exactFinalText }];
+		const prefixSnap = structuredClone(prefix);
+		const mergedExact = attachSystemToFinalBlocks(prefix, exactFinal, smallSystem, budget, budget);
+		// Exact fit: `<developer>` goes onto `finalBlocks` (NOT prefixChunks[0]), without mutating inputs.
+		expect(prefix).toEqual(prefixSnap);
+		expect(mergedExact.prefixChunks).toHaveLength(1);
+		expect(mergedExact.prefixChunks[0][0].text).toBe("history-chunk-0");
+		expect(mergedExact.finalBlocks[0].text).toBe(
+			`${SYSTEM_OPEN}\n${smallSystem}\n${SYSTEM_CLOSE}${SYSTEM_SEP}${exactFinalText}`,
+		);
+		expect(blocksTotalBytes(mergedExact.finalBlocks)).toBeLessThanOrEqual(budget);
 
-		// Off-by-one overflow (sysBytes + firstBytes === budget + 1): system prompt prepended as separate chunk.
-		const overflowPrefix = [[{ type: "text", text: overflowFirstText }], [{ type: "text", text: "tail" }]];
-		const separated = mergeSystemIntoChunks(overflowPrefix, smallSystem, budget);
-		expect(separated).toHaveLength(3);
-		expect(separated[0][0].text).toBe(`${SYSTEM_OPEN}\n${smallSystem}\n${SYSTEM_CLOSE}`);
-		expect(separated[1]).toBe(overflowPrefix[0]);
-		expect(separated[2]).toBe(overflowPrefix[1]);
+		// Overflow: splits leading portion of `finalBlocks` into `prefixChunks` so `<developer>` STILL lands on `finalBlocks` <= budget!
+		const overflowFinal = [{ type: "text", text: overflowFinalText }];
+		const separated = attachSystemToFinalBlocks(prefix, overflowFinal, smallSystem, budget, budget);
+		expect(separated.prefixChunks.length).toBeGreaterThanOrEqual(2);
+		expect(separated.prefixChunks[0][0].text).toBe("history-chunk-0");
+		expect(separated.finalBlocks[0].text).toContain(`${SYSTEM_OPEN}\n${smallSystem}\n${SYSTEM_CLOSE}`);
+		expect(blocksTotalBytes(separated.finalBlocks)).toBeLessThanOrEqual(budget);
+		for (const c of separated.prefixChunks) {
+			expect(blocksTotalBytes(c)).toBeLessThanOrEqual(budget);
+		}
 
-		// Oversized system prompt (> budget) splits into multiple chunks without truncation or budget violation.
+		// Oversized system prompt (> budget) splits cleanly without exceeding budget.
 		const hugeSystem = Array.from({ length: 400 }, (_, i) => `line-${String(i).padStart(4, "0")}-${"z".repeat(40)}`).join("\n");
-		const hugeChunks = mergeSystemIntoChunks([[{ type: "text", text: "payload" }]], hugeSystem, budget);
-		expect(hugeChunks.length).toBeGreaterThan(2);
-		for (const chunk of hugeChunks) {
+		const hugeRes = attachSystemToFinalBlocks(prefix, [{ type: "text", text: "payload" }], hugeSystem, budget, budget);
+		expect(hugeRes.prefixChunks.length).toBeGreaterThan(2);
+		for (const chunk of [...hugeRes.prefixChunks, hugeRes.finalBlocks]) {
 			expect(blocksTotalBytes(chunk)).toBeLessThanOrEqual(budget);
 		}
-		const reconstructedSystem = hugeChunks
-			.slice(0, -1)
-			.flatMap((c) => c.map((b) => b.text))
-			.join("");
-		expect(reconstructedSystem).toBe(`${SYSTEM_OPEN}\n${hugeSystem}\n${SYSTEM_CLOSE}`);
-		expect(hugeChunks.at(-1)[0].text).toBe("payload");
 
-		// Degenerate inputs: empty systemText returns prefixChunks unchanged; empty prefixChunks emits system chunks only.
-		expect(mergeSystemIntoChunks(exactPrefix, "", budget)).toBe(exactPrefix);
-		const sysOnly = mergeSystemIntoChunks([], smallSystem, budget);
-		expect(sysOnly).toHaveLength(1);
-		expect(sysOnly[0][0].text).toBe(`${SYSTEM_OPEN}\n${smallSystem}\n${SYSTEM_CLOSE}`);
+		// Degenerate inputs: empty systemText preserves inputs unchanged.
+		const unchanged = attachSystemToFinalBlocks(prefix, exactFinal, "", budget, budget);
+		expect(unchanged.prefixChunks).toEqual(prefix);
+		expect(unchanged.finalBlocks).toEqual(exactFinal);
 	});
 
 	test("resolveRealAgyBinary combinatorial table (external agy-shim bypass vs custom path vs demoter off)", async () => {
@@ -472,7 +472,7 @@ describe("Wave 4 agy-fix: ingest.mjs", () => {
 describe("Wave 4 agy-fix: session-tools-tracker.mjs", () => {
 	test("exports expected tuning constants", () => {
 		expect(MAX_KNOWN_SENTINELS).toBe(64);
-		expect(PROACTIVE_REINJECT_MARGIN_TOKENS).toBe(8_192);
+		expect(PROACTIVE_REINJECT_MARGIN_TOKENS).toBe(24_576);
 		expect(USAGE_DROP_MIN_PREVIOUS_TOKENS).toBe(100_000);
 		expect(USAGE_DROP_RATIO).toBe(0.5);
 	});
@@ -570,26 +570,26 @@ describe("Wave 4 agy-fix: session-tools-tracker.mjs", () => {
 		expect(tracker.consumeReinjectSystem("s-drop", [])).toBeNull();
 	});
 
-	test("Path 3 (proactive near max_token_limit): triggers at limit - 8192 and deduplicates at same token watermark", () => {
+	test("Path 3 (proactive near max_token_limit): triggers at limit - 24576 and deduplicates at same token watermark", () => {
 		const demoter = createDemoter({ enabled: true });
 		const tracker = createSessionToolsTracker({ demoter });
 		const sys = makeInbandSystem("edit");
 
 		tracker.recordSessionSystem("s-limit", sys, { injectedNow: true });
 		tracker.noteSessionLimit("s-limit", 100_000);
-		tracker.noteUsageUpdate("s-limit", 90_000);
+		tracker.noteUsageUpdate("s-limit", 74_000);
 
-		// 90_000 + ceil((300 + 2) / 3) = 90_101 < 91_808 -> does not trigger.
+		// 74_000 + ceil((300 + 2) / 3) = 74_101 < 75_424 -> does not trigger.
 		expect(tracker.consumeReinjectSystem("s-limit", [{ type: "text", text: "a".repeat(300) }])).toBeNull();
 
-		// 90_000 + ceil((5_500 + 2) / 3) = 91_834 >= 100_000 - 8_192 (91_808) -> triggers once!
+		// 74_000 + ceil((5_500 + 2) / 3) = 75_834 >= 100_000 - 24_576 (75_424) -> triggers once!
 		const heavyPrompt = [{ type: "text", text: "a".repeat(5_500) }];
 		expect(tracker.consumeReinjectSystem("s-limit", heavyPrompt)).toBe(sys);
 		// Same token watermark must NOT re-trigger.
 		expect(tracker.consumeReinjectSystem("s-limit", heavyPrompt)).toBeNull();
 
 		// Once usage advances above previous watermark, triggers again near limit.
-		tracker.noteUsageUpdate("s-limit", 91_500);
+		tracker.noteUsageUpdate("s-limit", 75_500);
 		expect(tracker.consumeReinjectSystem("s-limit", heavyPrompt)).toBe(sys);
 		expect(tracker.consumeReinjectSystem("s-limit", heavyPrompt)).toBeNull();
 	});
@@ -1133,13 +1133,13 @@ describe("Wave 4 agy-fix: omp-hooks.mjs", () => {
 		await runner.emitBeforeAgentStart("p", [], ["base-omp-prompt"], "start");
 		expect(systemPromptRegistry.resolve("plugin-header\n\nbase-omp-prompt")).toBe("plugin-header");
 
-		// Compaction threshold merging + temporary suppression on setEntry(..., undefined).
-		expect(cfgCompactionModelThresholds.get("default")["antigravity-cli/gemini-4-neon"]).toBe(512_000);
+		// Compaction threshold merging (512K - 40K safety margin = 472K) + temporary suppression on setEntry(..., undefined).
+		expect(cfgCompactionModelThresholds.get("default")["antigravity-cli/gemini-4-neon"]).toBe(472_000);
 		expect(cfgCompactionModelThresholds.get("default")["openai/gpt-5"]).toBe(120_000);
 		cfgCompactionModelThresholds.setEntry("default", "antigravity-cli/gemini-4-neon", undefined);
 		expect(cfgCompactionModelThresholds.get("default")["antigravity-cli/gemini-4-neon"]).toBeUndefined();
 		await Promise.resolve();
-		expect(cfgCompactionModelThresholds.get("default")["antigravity-cli/gemini-4-neon"]).toBe(512_000);
+		expect(cfgCompactionModelThresholds.get("default")["antigravity-cli/gemini-4-neon"]).toBe(472_000);
 
 		// restore() must revert every patched prototype, descriptor, and hook idempotently with zero residue.
 		installed.restore();

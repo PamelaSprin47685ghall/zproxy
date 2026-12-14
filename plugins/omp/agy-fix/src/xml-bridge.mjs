@@ -5,7 +5,9 @@ import { isAgyModel } from "./agy-limits.mjs";
 import {
 	buildXmlDialectContext,
 	canonicalizeXmlAssistantMessage,
+	canonicalizeXmlAssistantVariants,
 	createCanonicalAssistantMap,
+	extractInbandToolsFromSystem,
 	normalizeInbandToolStream,
 	resolveXmlToolChoice,
 } from "../../lib/xml-dialect.mjs";
@@ -13,7 +15,9 @@ import {
 export {
 	buildXmlDialectContext,
 	canonicalizeXmlAssistantMessage,
+	canonicalizeXmlAssistantVariants,
 	createCanonicalAssistantMap,
+	extractInbandToolsFromSystem,
 	normalizeInbandToolStream,
 	resolveXmlToolChoice,
 };
