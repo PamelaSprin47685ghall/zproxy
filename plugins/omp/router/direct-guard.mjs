@@ -5,9 +5,10 @@
 // status and error text while redacting credentials, tokens, emails, and
 // project identifiers so sensitive account secrets never leave the process.
 
-import { extractErrorText, redactErrorText } from "../error-redact.mjs";
-import { rebuildResponse, streamingHeaders } from "../shim/sse.mjs";
-import { quotaWording } from "./attempt.mjs";
+import { extractErrorText, inspectJson200Error, quotaWording, redactErrorText } from "../lib/errors.mjs";
+import { isDecodeResponse } from "../lib/headers.mjs";
+import { createSseScanner, parseSseFrame, rebuildResponse, streamingHeaders } from "../lib/sse.mjs";
+import { readBoundedText, replayPrefixedStream } from "../lib/streams.mjs";
 
 /** Statuses that can carry an account or quota error body requiring redaction. */
 const QUOTA_STATUS = new Set([401, 402, 403, 429]);
@@ -20,29 +21,8 @@ const QUOTA_ERROR = /quota|insufficient[_\s-]?credit|credits?\b|balance|resource
 const CREDENTIAL_ERROR = /unauthorized|forbidden|invalid_grant|credential|api key/i;
 
 /** Read at most MAX_SNIPPET_BYTES from a cloned body. */
-async function readSnippet(response) {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    while (size < MAX_SNIPPET_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const part = value.subarray(0, MAX_SNIPPET_BYTES - size);
-      chunks.push(part);
-      size += part.byteLength;
-      if (part.byteLength < value.byteLength) break;
-    }
-  } catch {
-    // A body that fails while inspected is treated as unreadable.
-  }
-  try {
-    await reader.cancel();
-  } catch {
-    // The clone is already abandoned.
-  }
-  return Buffer.concat(chunks).toString("utf8");
+function readSnippet(response) {
+  return readBoundedText(response, MAX_SNIPPET_BYTES, { truncate: true });
 }
 
 /** The provider status carried by a thrown error, or 0. */
@@ -143,41 +123,19 @@ export function sanitizeDirectError(error, { report = () => {} } = {}) {
 export async function sanitizeDirectResponse(response, { report = () => {} } = {}) {
   if (!(response instanceof Response)) return response;
   // The local decoder owns this private envelope. Its bytes are not OpenAI SSE.
-  if (response.headers.get("x-zproxy-decode") === "1") return response;
+  if (isDecodeResponse(response)) return response;
   if (response.status === 200 && (response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
     return sanitizeDirectStream(response, { report });
   }
   // A 200 that is not an event stream can still carry a provider error body.
-  // Some OpenAI-compatible resellers answer 200 with a JSON error object
-  // instead of an error status: turn quota errors into 429 (or 402 if named)
-  // while keeping the redacted upstream error message.
-  if (response.status === 200) {
-    const type = (response.headers.get("content-type") ?? "").toLowerCase();
-    if (type.includes("application/json")) {
-      const text = await readSnippet(response.clone());
-      let parsed;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = undefined;
-      }
-      if (parsed?.error) {
-        const wording =
-          typeof parsed.error === "string"
-            ? parsed.error
-            : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
-        if (quotaWording(wording)) {
-          const embeddedStatus = Number(parsed.error?.status ?? parsed.error?.code);
-          const status = embeddedStatus === 402 ? 402 : 429;
-          response.body?.cancel().catch(() => {});
-          report("direct upstream quota response redacted", { status });
-          return Response.json(
-            redactErrorPayload(text, "insufficient_quota", "upstream quota error"),
-            { status, headers: redactedErrorHeaders(response) },
-          );
-        }
-      }
-    }
+  const disguised = await inspectJson200Error(response, { limit: MAX_SNIPPET_BYTES });
+  if (disguised?.kind === "quota") {
+    response.body?.cancel().catch(() => {});
+    report("direct upstream quota response redacted", { status: disguised.status });
+    return Response.json(
+      redactErrorPayload(disguised.text, "insufficient_quota", "upstream quota error"),
+      { status: disguised.status, headers: redactedErrorHeaders(response) },
+    );
   }
   if (!QUOTA_STATUS.has(response.status)) return response;
 
@@ -198,54 +156,18 @@ export async function sanitizeDirectResponse(response, { report = () => {} } = {
   );
 }
 
-/** Replay the prefix already read, then continue the untouched reader. */
-function replay(prefix, reader, done) {
-  return new ReadableStream({
-    start(controller) {
-      for (const chunk of prefix) controller.enqueue(chunk);
-      if (done) controller.close();
-    },
-    async pull(controller) {
-      if (done) return;
-      const next = await reader.read();
-      if (next.done) {
-        controller.close();
-        return;
-      }
-      controller.enqueue(next.value);
-    },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
-  });
-}
-
-/**
- * A provider can answer 200 and only then stream an error event. Read the
- * prefix until the first visible or error event, so an account failure never
- * reaches the client as a successful response.
- */
 async function sanitizeDirectStream(response, { report }) {
   const reader = response.body.getReader();
   const prefix = [];
-  const decoder = new TextDecoder();
-  let text = "";
+  const scanner = createSseScanner({ maxEventBytes: MAX_SNIPPET_BYTES });
   let done = false;
   const checkBlocks = async (blocks) => {
     for (const block of blocks) {
-      const data = block
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
-        .join("\n");
-      if (!data || data === "[DONE]") continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (parsed?.error) {
+      const frame = parseSseFrame(block);
+      if (frame.commentOnly || frame.isDone || !frame.data) continue;
+      const parsed = frame.json();
+      if (!parsed || typeof parsed !== "object") continue;
+      if (parsed.error) {
         const msg =
           typeof parsed.error === "string"
             ? parsed.error
@@ -257,6 +179,7 @@ async function sanitizeDirectStream(response, { report }) {
         const safe = sanitizeDirectError(error, { report });
         if (safe) {
           await reader.cancel().catch(() => {});
+          try { reader.releaseLock(); } catch {}
           return safe;
         }
         continue;
@@ -264,7 +187,7 @@ async function sanitizeDirectStream(response, { report }) {
       const choice = parsed?.choices?.[0];
       const delta = choice?.delta;
       if (delta?.content || delta?.tool_calls?.length || delta?.reasoning_content || delta?.reasoning) {
-        return rebuildResponse(response, replay(prefix, reader, false), {
+        return rebuildResponse(response, replayPrefixedStream(prefix, reader, false), {
           headers: streamingHeaders(response.headers),
         });
       }
@@ -281,24 +204,23 @@ async function sanitizeDirectStream(response, { report }) {
       }
       prefix.push(next.value);
       size += next.value.byteLength;
-      text += decoder.decode(next.value, { stream: true }).replace(/\r\n?/g, "\n");
-      const blocks = text.split("\n\n");
-      if (blocks.length < 2) continue;
-      text = blocks.pop() ?? "";
-      const decided = await checkBlocks(blocks);
-      if (decided) return decided;
+      const blocks = scanner.push(next.value);
+      if (blocks.length > 0) {
+        const decided = await checkBlocks(blocks);
+        if (decided) return decided;
+      }
     }
     if (done) {
-      text += decoder.decode().replace(/\r\n?/g, "\n");
-      if (text.trim()) {
-        const decided = await checkBlocks([text]);
+      const trailing = scanner.flush();
+      if (trailing.length > 0) {
+        const decided = await checkBlocks(trailing);
         if (decided) return decided;
       }
     }
   } catch {
     // A failed inspection keeps the response readable through the prefix.
   }
-  return rebuildResponse(response, replay(prefix, reader, done), {
+  return rebuildResponse(response, replayPrefixedStream(prefix, reader, done), {
     headers: streamingHeaders(response.headers),
   });
 }

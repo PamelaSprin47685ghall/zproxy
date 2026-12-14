@@ -202,7 +202,7 @@ module Program =
             Ok (options.Create secret token)
         with :? ArgumentException as error -> Error error.Message
 
-    let private help = """zproxy - Encrypted HTTP/1.1 streaming proxy
+    let helpText = $"""zproxy - Encrypted HTTP/1.1 streaming proxy
 Usage:
   zproxy client --server http://host[:port] [options]
   zproxy server --gateway http://remote-omp:port [options]
@@ -210,10 +210,10 @@ Usage:
 
 Common options:
   --listen IP:port                  Client: 127.0.0.1:18080; server: 0.0.0.0:80
-  --upload-window-log N             10..23; default: 23
-  --download-window-log N           10..23; default: 20
-  --max-streams N                   1..256; default: 16
-  --stream-window-bytes N           16384..4194304; default: 262144
+  --upload-window-log N             10..23; default: {Options.defaults.UploadWindowLog}
+  --download-window-log N           10..23; default: {Options.defaults.DownloadWindowLog}
+  --max-streams N                   1..256; default: {Options.defaults.MaxStreams}
+  --stream-window-bytes N           16384..4194304; default: {Options.defaults.StreamWindowBytes}
   --omp                            Enable the optional bundled OMP worker
   --omp-dir PATH                   Bundle directory; default: ZPROXY_OMP_DIR or ./omp beside the executable
   --bun PATH                       Bun executable; default: ZPROXY_BUN or the bundled bin/bun
@@ -249,7 +249,7 @@ The web listener exposes public /reports and password-protected /admin."""
             printfn "zproxy %s" Crypto.Release
             0
         | Ok Help ->
-            printfn "%s" help
+            printfn "%s" helpText
             0
         | Ok command ->
             use stop = new CancellationTokenSource()

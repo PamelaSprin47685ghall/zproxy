@@ -203,3 +203,23 @@ module Flow =
         override _.Read(buffer, offset, count) = source.Read(buffer, offset, count)
         override _.ReadAsync(buffer, offset, count, ct) = source.ReadAsync(buffer, offset, count, ct)
         override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) = source.ReadAsync(buffer, ct)
+
+    /// A read-only stream wrapper that invokes an ownership release hook at most once.
+    type OwnedReadStream(source: Stream, onClose: unit -> unit) =
+        inherit Stream()
+        let mutable disposed = 0
+        override _.CanRead = true
+        override _.CanSeek = false
+        override _.CanWrite = false
+        override _.Length = raise (NotSupportedException())
+        override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
+        override _.Flush() = ()
+        override _.Seek(_, _) = raise (NotSupportedException())
+        override _.SetLength(_) = raise (NotSupportedException())
+        override _.Write(_, _, _) = raise (NotSupportedException())
+        override _.Read(buffer, offset, count) = source.Read(buffer, offset, count)
+        override _.ReadAsync(buffer, offset, count, ct) = source.ReadAsync(buffer, offset, count, ct)
+        override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) = source.ReadAsync(buffer, ct)
+        override _.Dispose(disposing) =
+            if disposing && Interlocked.Exchange(&disposed, 1) = 0 then onClose ()
+            base.Dispose(disposing)

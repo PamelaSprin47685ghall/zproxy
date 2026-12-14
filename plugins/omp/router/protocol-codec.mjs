@@ -1,7 +1,9 @@
 // Rewrite only the public model identity on non-handoff lazy-router responses.
 // All protocol translation belongs to OMP's official adapters and encoders.
 
-import { rebuildResponse, serializeSseFrame, transformSseStream } from "../shim/sse.mjs";
+import { isDecodeResponse, isPassthroughResponse } from "../lib/headers.mjs";
+import { rebuildResponse, serializeSseFrame, transformSseStream } from "../lib/sse.mjs";
+import { readBoundedJson } from "../lib/streams.mjs";
 
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 
@@ -25,28 +27,15 @@ function rewriteModelIdentity(format, value, publicModel) {
 
 /** Read JSON from a response with a byte cap. Return undefined above the cap. */
 export async function boundedJson(response, limit = MAX_JSON_BYTES) {
-  if (!response.body) {
+  if (!response?.body) {
     try {
       return await response.clone().json();
     } catch {
       return undefined;
     }
   }
-  const reader = response.clone().body.getReader();
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel().catch(() => {});
-      return undefined;
-    }
-    chunks.push(value);
-  }
   try {
-    return JSON.parse(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8"));
+    return await readBoundedJson(response, limit, { clone: true });
   } catch {
     return undefined;
   }
@@ -97,7 +86,7 @@ function boundedJsonText(response, format, publicModel) {
  * x-lazy-router-model header and internal logs.
  */
 export function rewriteResponseModel(format, response, publicModel) {
-  if (response?.headers.get("x-zproxy-decode") === "1" || response?.headers.get("x-zproxy-passthrough") === "1") return response;
+  if (isDecodeResponse(response) || isPassthroughResponse(response)) return response;
   if (!response?.body || typeof publicModel !== "string" || publicModel.length === 0) return response;
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType.includes("text/event-stream")) {

@@ -1,0 +1,226 @@
+// Gemini Web account persistence, cookie rotation sync, warmup, and catalog registration.
+
+import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
+import {
+  GEMINI_WEB_PROVIDER,
+  createGeminiWebOAuthProvider,
+  decodeGeminiWebCredential,
+  encodeGeminiWebCredential,
+  geminiWebHandle,
+} from "../../gemini-web-auth.mjs";
+import { hasGeminiWebBinary } from "../../gemini-web-worker.mjs";
+import { extractErrorText } from "../../lib/errors.mjs";
+import { SOURCE_ID, accountPayload, toModelSpec } from "./config.mjs";
+
+/** Own Gemini Web provider registration, model discovery, warmup, and rotated cookie persistence. */
+export function createGeminiWebCatalog({
+  config,
+  settings,
+  storage,
+  registry,
+  getWorker,
+  hasWorker,
+  seenCookieVersion,
+  isClosed,
+  isInjectedWorker,
+}) {
+  let registered = false;
+  const oauthProvider = createGeminiWebOAuthProvider({ getWorker, proxy: settings.proxy });
+
+  const activeRows = () =>
+    storage.credentials
+      .list(GEMINI_WEB_PROVIDER)
+      .filter((row) => !row.disabledCause && row.credential?.type === "oauth");
+
+  const isEnabled = () => {
+    if (isClosed() || settings.mode === "off") return false;
+    if (settings.mode === "on") return true;
+    return activeRows().length > 0 && (hasWorker() || hasGeminiWebBinary(settings.binary));
+  };
+
+  const persistRowUpdate = async (row, patch) => {
+    if (isClosed()) return;
+    const upsertOAuth = storage.credentials.upsertOAuth;
+    const upsert = storage.credentials.upsert;
+    if (typeof upsertOAuth !== "function" && typeof upsert !== "function") return;
+    const current = storage.credentials
+      .list(GEMINI_WEB_PROVIDER)
+      .find((item) => item.id === row.id && !item.disabledCause);
+    if (!current || current.credential?.type !== "oauth") return;
+    let decoded;
+    try { decoded = decodeGeminiWebCredential(current.credential); } catch { return; }
+    const next = {
+      type: "oauth",
+      ...encodeGeminiWebCredential({
+        cookies: patch.cookies?.length ? patch.cookies : decoded.cookies,
+        email: patch.email || current.credential.email,
+        accountId: current.credential.accountId,
+        tier: patch.tier || current.credential.tier,
+        authUser: decoded.authUser,
+        language: decoded.language,
+        chrome: decoded.chrome,
+        rotatedAt: patch.rotatedAt ?? (patch.cookies?.length ? Date.now() : decoded.rotatedAt),
+        contextWindow: patch.contextWindow ?? current.credential.contextWindow,
+        models: patch.models ?? current.credential.models,
+        expires: patch.expires ?? current.credential.expires,
+      }),
+    };
+    try {
+      if (typeof upsertOAuth === "function") {
+        await upsertOAuth.call(storage.credentials, GEMINI_WEB_PROVIDER, next);
+      } else {
+        await upsert.call(storage.credentials, GEMINI_WEB_PROVIDER, next);
+      }
+    } catch {}
+  };
+
+  const syncRotatedCookies = async (row, handle) => {
+    if (isClosed() || !row || !hasWorker()) return;
+    try {
+      const snapshot = await getWorker().cookies(handle);
+      const version = Number(snapshot?.cookieVersion ?? 0);
+      if (version > (seenCookieVersion.get(handle) ?? 0) && Array.isArray(snapshot?.cookies) && snapshot.cookies.length) {
+        seenCookieVersion.set(handle, version);
+        await persistRowUpdate(row, { cookies: snapshot.cookies, rotatedAt: Date.now() });
+      }
+    } catch {}
+  };
+
+  const warmupAccounts = async (rows) => {
+    if (isClosed() || isInjectedWorker || config.discovery === "offline") return;
+    for (const row of rows) {
+      if (isClosed()) return;
+      let decoded;
+      try { decoded = decodeGeminiWebCredential(row.credential); } catch { continue; }
+      try {
+        const handle = geminiWebHandle(row.credential, row.id);
+        const reply = await getWorker().models({
+          account: accountPayload(settings, handle, decoded),
+          refresh: false,
+        });
+        if (
+          !isClosed() &&
+          Number(reply?.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0) &&
+          Array.isArray(reply?.cookies) &&
+          reply.cookies.length
+        ) {
+          seenCookieVersion.set(handle, Number(reply.cookieVersion));
+          await persistRowUpdate(row, {
+            cookies: reply.cookies,
+            rotatedAt: Date.now(),
+            email: reply.email,
+            tier: reply.tier,
+            contextWindow: reply.contextWindow,
+            models: Array.isArray(reply.models) && reply.models.length ? reply.models : undefined,
+          });
+        }
+      } catch {}
+    }
+  };
+
+  const refresh = async () => {
+    if (!isEnabled()) {
+      if (registered) {
+        registry.unregisterProvider(GEMINI_WEB_PROVIDER);
+        unregisterOAuthProvider(GEMINI_WEB_PROVIDER);
+        registered = false;
+      }
+      return;
+    }
+    registerOAuthProvider({ ...oauthProvider, sourceId: SOURCE_ID });
+    registered = true;
+
+    const rows = activeRows();
+    if (rows.length === 0) {
+      registry.registerProvider(GEMINI_WEB_PROVIDER, {
+        api: "openai-completions",
+        baseUrl: "https://gemini.google.com",
+        models: [],
+        oauth: oauthProvider,
+      }, SOURCE_ID);
+      return;
+    }
+
+    const byId = new Map();
+    const accessById = new Map();
+    const pendingWarmup = [];
+
+    for (const row of rows) {
+      let decoded;
+      try { decoded = decodeGeminiWebCredential(row.credential); } catch { continue; }
+      const cached = Array.isArray(row.credential.models) ? row.credential.models : [];
+      const shouldDiscover =
+        config.discovery === "online" || (config.discovery === "online-if-uncached" && cached.length === 0);
+
+      let discovered = cached;
+      if (shouldDiscover) {
+        try {
+          const handle = geminiWebHandle(row.credential, row.id);
+          const reply = await getWorker().models({
+            account: accountPayload(settings, handle, decoded),
+            refresh: config.discovery === "online",
+          });
+          if (Array.isArray(reply?.models) && reply.models.length > 0) {
+            discovered = reply.models;
+            const changedVersion = Number(reply.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0);
+            if (Number(reply.cookieVersion ?? 0) > 0) seenCookieVersion.set(handle, Number(reply.cookieVersion));
+            await persistRowUpdate(row, {
+              cookies: reply.cookies,
+              rotatedAt: changedVersion ? Date.now() : decoded.rotatedAt,
+              email: reply.email,
+              tier: reply.tier,
+              contextWindow: reply.contextWindow,
+              models: reply.models,
+            });
+          }
+        } catch (error) {
+          process.stderr.write(
+            `zproxy-gemini-web discovery warning for account ${row.id}: ${extractErrorText(error?.message ?? String(error), 200)}\n`,
+          );
+        }
+      } else {
+        pendingWarmup.push(row);
+      }
+
+      const accountKey = oauthAccountKey(row.credential);
+      for (const entry of discovered) {
+        if (!entry?.id) continue;
+        const existing = byId.get(entry.id);
+        if (!existing || (entry.contextWindow ?? 0) > (existing.contextWindow ?? 0)) {
+          byId.set(entry.id, entry);
+        }
+        if (accountKey) {
+          let map = accessById.get(entry.id);
+          if (!map) {
+            map = {};
+            accessById.set(entry.id, map);
+          }
+          map[accountKey] = { available: true };
+        }
+      }
+    }
+
+    const models = [...byId.values()].map((entry) => toModelSpec(entry, accessById.get(entry.id)));
+    registry.registerProvider(GEMINI_WEB_PROVIDER, {
+      api: "openai-completions",
+      baseUrl: "https://gemini.google.com",
+      models,
+      oauth: oauthProvider,
+    }, SOURCE_ID);
+
+    if (pendingWarmup.length > 0) {
+      void warmupAccounts(pendingWarmup);
+    }
+  };
+
+  const close = () => {
+    if (registered) {
+      try { registry.unregisterProvider(GEMINI_WEB_PROVIDER); } catch {}
+      try { unregisterOAuthProvider(GEMINI_WEB_PROVIDER); } catch {}
+      registered = false;
+    }
+  };
+
+  return { activeRows, isEnabled, oauthProvider, persistRowUpdate, syncRotatedCookies, refresh, close };
+}

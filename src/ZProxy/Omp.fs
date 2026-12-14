@@ -4,14 +4,9 @@ open System
 open System.Buffers.Binary
 open System.IO
 open System.Net.Http
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
-open System.Net.Sockets
-open Microsoft.AspNetCore.Builder
-open Microsoft.AspNetCore.Http
-open Microsoft.AspNetCore.Hosting
-open Microsoft.AspNetCore.Server.Kestrel.Core
-open Microsoft.Extensions.Logging
 open System.Threading
 open System.Threading.Tasks
 
@@ -20,82 +15,9 @@ module Omp =
     [<Literal>]
     let MaxRequestBytes = 64L * 1024L * 1024L
 
-    type private Capture(source: Stream, folder: string) =
-        inherit Stream()
-        let path = Path.Combine(folder, "request-" + Guid.NewGuid().ToString("N"))
-        let options = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write,
-                                         Share = (FileShare.Read ||| FileShare.Delete),
-                                         Options = (FileOptions.Asynchronous ||| FileOptions.DeleteOnClose),
-                                         UnixCreateMode = Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite))
-        let file = new FileStream(path, options)
-        let ready = TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
-        let mutable length = 0L
-        let mutable disposed = 0
-        member _.WaitAsync(ct: CancellationToken) = ready.Task.WaitAsync(ct)
-        member _.OpenRead() =
-            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete, 16384, FileOptions.Asynchronous)
-        override _.CanRead = true
-        override _.CanWrite = false
-        override _.CanSeek = false
-        override _.Length = raise (NotSupportedException())
-        override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
-        override _.Flush() = ()
-        override _.Seek(_, _) = raise (NotSupportedException())
-        override _.SetLength(_) = raise (NotSupportedException())
-        override _.Write(_, _, _) = raise (NotSupportedException())
-        override this.Read(buffer, offset, count) = this.ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult()
-        override this.ReadAsync(buffer, offset, count, ct) = this.ReadAsync(buffer.AsMemory(offset, count), ct).AsTask()
-        override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) = ValueTask<int>(task {
-            try
-                let! count = source.ReadAsync(buffer, ct)
-                if count > 0 then
-                    if length + int64 count > MaxRequestBytes then
-                        raise (InvalidDataException("The OMP request exceeds 64 MiB."))
-                    do! file.WriteAsync(buffer.Slice(0, count), ct)
-                    length <- length + int64 count
-                elif buffer.Length > 0 then
-                    do! file.FlushAsync(ct)
-                    ready.TrySetResult(length) |> ignore
-                return count
-            with error ->
-                ready.TrySetException(error) |> ignore
-                return raise error
-        })
-        override _.Dispose(disposing) =
-            if disposing && Interlocked.Exchange(&disposed, 1) = 0 then
-                ready.TrySetCanceled() |> ignore
-                file.Dispose()
-            base.Dispose(disposing)
+    let private captureKey = HttpRequestOptionsKey<OmpForge.RequestCapture>("zproxy.omp.request")
 
-    type private OwnedBody(source: Stream, close: unit -> unit) =
-        inherit Stream()
-        let mutable disposed = 0
-        override _.CanRead = true
-        override _.CanWrite = false
-        override _.CanSeek = false
-        override _.Length = raise (NotSupportedException())
-        override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
-        override _.Flush() = ()
-        override _.Seek(_, _) = raise (NotSupportedException())
-        override _.SetLength(_) = raise (NotSupportedException())
-        override _.Write(_, _, _) = raise (NotSupportedException())
-        override _.Read(buffer, offset, count) = source.Read(buffer, offset, count)
-        override _.ReadAsync(buffer, offset, count, ct) = source.ReadAsync(buffer, offset, count, ct)
-        override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) = source.ReadAsync(buffer, ct)
-        override _.Dispose(disposing) =
-            if disposing && Interlocked.Exchange(&disposed, 1) = 0 then close ()
-            base.Dispose(disposing)
-
-    let private own (response: HttpResponseMessage) close ct = task {
-        let original = response.Content
-        let! source = original.ReadAsStreamAsync(ct)
-        let content = new StreamContent(new OwnedBody(source, fun () -> try original.Dispose() finally close ()))
-        for header in original.Headers do content.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
-        response.Content <- content
-        return response
-    }
-
-    let private captureKey = HttpRequestOptionsKey<Capture>("zproxy.omp.request")
+    let forgeEligible (root: JsonElement) = OmpForge.isEligible root
 
     let private requestPlugin (worker: OmpWorker.Worker) =
         { new IProxyPlugin with
@@ -105,13 +27,13 @@ module Omp =
                 else
                     if original.Headers.ContentLength.HasValue && original.Headers.ContentLength.Value > MaxRequestBytes then
                         raise (InvalidDataException("The OMP request exceeds 64 MiB."))
-                    let mutable captured: Capture option = None
+                    let mutable captured: OmpForge.RequestCapture option = None
                     let close () =
                         captured |> Option.iter _.Dispose()
                         original.Dispose()
                     try
                         let! source = original.ReadAsStreamAsync(ct)
-                        let capture = new Capture(source, worker.Folder)
+                        let capture = new OmpForge.RequestCapture(source, worker.Folder, MaxRequestBytes)
                         captured <- Some capture
                         let content = new StreamContent(new Flow.BorrowedStream(capture))
                         for header in original.Headers do
@@ -120,98 +42,13 @@ module Omp =
                         request.Content <- content
                         request.Options.Set(captureKey, capture)
                         let! response = next request ct
-                        try return! own response close ct
+                        try return! OmpForge.ownResponse response close ct
                         with error ->
                             response.Dispose()
                             return raise error
                     with error ->
                         close ()
                         return raise error
-            } }
-
-    let forgeEligible (root: JsonElement) =
-        if root.ValueKind <> JsonValueKind.Object then false
-        else
-            match root.TryGetProperty("model"), root.TryGetProperty("tools") with
-            | (true, model), (true, tools) when model.ValueKind = JsonValueKind.String && tools.ValueKind = JsonValueKind.Array ->
-                let choice = root.TryGetProperty("tool_choice")
-                model.GetString().StartsWith("muse-code/", StringComparison.OrdinalIgnoreCase)
-                && model.GetString().Length > "muse-code/".Length
-                && tools.GetArrayLength() > 0
-                && not (match choice with true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "none" | _ -> false)
-            | _ -> false
-
-    let private forgePlugin (worker: OmpWorker.Worker) =
-        { new IProxyPlugin with
-            member _.Wrap(next) = fun request ct -> task {
-                if request.Content = null || Contracts.requestPath request <> "/v1/chat/completions" then
-                    return! next request ct
-                else
-                    let original = request.Content
-                    let! input = original.ReadAsStreamAsync(ct)
-                    let capture = new Capture(input, worker.Folder)
-                    let buffer = Array.zeroCreate<byte> 16384
-                    let mutable reading = true
-                    try
-                        while reading do
-                            let! count = capture.ReadAsync(buffer.AsMemory(), ct)
-                            if count = 0 then reading <- false
-                    with error ->
-                        capture.Dispose()
-                        original.Dispose()
-                        raise error
-                    let source = capture.OpenRead()
-                    let! eligible = task {
-                        try
-                            use! document = JsonDocument.ParseAsync(source, cancellationToken = ct)
-                            return forgeEligible document.RootElement
-                        with :? JsonException -> return false
-                    }
-                    source.Position <- 0L
-                    if not eligible then
-                        let content = new StreamContent(new Flow.BorrowedStream(source))
-                        for header in original.Headers do content.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
-                        request.Content <- content
-                        try
-                            let! response = next request ct
-                            return! own response (fun () -> source.Dispose(); capture.Dispose(); original.Dispose()) ct
-                        with error ->
-                            source.Dispose()
-                            capture.Dispose()
-                            original.Dispose()
-                            return raise error
-                    else
-                        let socketPath = Path.Combine(worker.Folder, "forge-" + Guid.NewGuid().ToString("N") + ".sock")
-                        let correlation = Guid.NewGuid().ToString("N")
-                        let builder = WebApplication.CreateSlimBuilder(WebApplicationOptions(ContentRootPath = AppContext.BaseDirectory, Args = [||]))
-                        builder.Logging.ClearProviders() |> ignore
-                        builder.WebHost.ConfigureKestrel(fun server -> server.ListenUnixSocket(socketPath, fun endpoint -> endpoint.Protocols <- HttpProtocols.Http1)) |> ignore
-                        let app = builder.Build()
-                        app.Run(RequestDelegate(fun (context: HttpContext) -> (task {
-                            if context.Request.Method <> "POST" || context.Request.Path.Value <> "/" + correlation then
-                                context.Response.StatusCode <- 404
-                            else
-                                use attempt = new HttpRequestMessage(HttpMethod.Post, request.RequestUri)
-                                for header in request.Headers do attempt.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
-                                attempt.Content <- new StreamContent(new Flow.BorrowedStream(context.Request.Body))
-                                attempt.Content.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
-                                use linked = CancellationTokenSource.CreateLinkedTokenSource(ct, context.RequestAborted)
-                                use! response = next attempt linked.Token
-                                context.Response.StatusCode <- int response.StatusCode
-                                for name, value in HttpUtils.responseHeaders response do context.Response.Headers.Append(name, value)
-                                do! response.Content.CopyToAsync(context.Response.Body, linked.Token)
-                        } :> Task)))
-                        try
-                            do! app.StartAsync(ct)
-                            let write (stream: Stream) (token: CancellationToken) = source.CopyToAsync(stream, token)
-                            let! response, _ = worker.SendAsync("/forge", [ "Content-Type", "application/json"; "X-Zproxy-Forge-Socket", socketPath; "X-Zproxy-Forge-Id", correlation ], write, ct)
-                            return response
-                        finally
-                            (app :> IDisposable).Dispose()
-                            source.Dispose()
-                            capture.Dispose()
-                            original.Dispose()
-                            if File.Exists(socketPath) then File.Delete(socketPath)
             } }
 
     let private decoder (worker: OmpWorker.Worker) =
@@ -236,7 +73,7 @@ module Omp =
                         do! raw.Content.CopyToAsync(stream, token)
                     }
                     let! response, _ = worker.SendAsync("/decode", [ "Content-Type", "application/octet-stream" ], write, ct)
-                    try return! own response raw.Dispose ct
+                    try return! OmpForge.ownResponse response raw.Dispose ct
                     with error ->
                         response.Dispose()
                         return raise error
@@ -296,21 +133,31 @@ module Omp =
     let runClient (options: Options.ClientOptions) ct =
         match options.Omp with
         | None -> Client.run options [] ct :> Task
-        | Some plugin -> runWorker plugin "local" (fun worker token ->
-            let plugins = if worker.ForgePrepared then [ forgePlugin worker; requestPlugin worker ] else [ requestPlugin worker ]
-            Client.runWithDecoders options plugins [ decoder worker ] token :> Task) ct
+        | Some plugin ->
+            let runLocal (worker: OmpWorker.Worker) (token: CancellationToken) : Task = task {
+                if worker.ForgePrepared then
+                    let host = new OmpForge.CallbackHost(worker.Folder)
+                    let mutable failure: ExceptionDispatchInfo option = None
+                    try
+                        let plugins = [ OmpForge.createPlugin worker host MaxRequestBytes; requestPlugin worker ]
+                        do! Client.runWithDecoders options plugins [ decoder worker ] token
+                    with error ->
+                        failure <- Some (ExceptionDispatchInfo.Capture(error))
+                    do! (host :> IAsyncDisposable).DisposeAsync()
+                    failure |> Option.iter _.Throw()
+                else
+                    do! Client.runWithDecoders options [ requestPlugin worker ] [ decoder worker ] token
+            }
+            runWorker plugin "local" runLocal ct
 
-    /// One bounded read of the remote routing summary over the same private
+    /// One bounded read of the remote routing snapshot over the same private
     /// socket as completions. Every failure mode yields `None`, so a disabled
-    /// or broken plugin never turns into a wrong number on the admin page.
+    /// or broken plugin never turns into a wrong number on the routing page.
     let private routingSource (worker: OmpWorker.Worker) (ct: CancellationToken) = task {
         try
-            // The endpoint is read-only and answers GET only; any other method is
-            // a 404. The body is read through a bounded buffer: a wrong or hostile
-            // reply cannot make this process hold an unbounded string.
-            // The admin panel needs the full snapshot: per-route strategy graphs,
-            // per-model channels, and per-account units. `/status` is the
-            // whitelisted aggregate for the public report, so it is not enough.
+            // Read the sanitized operational snapshot over the 0600 private socket.
+            // The management server exposes this payload on /api/routing; `/status`
+            // remains available for compact aggregate projections.
             let! reply, _ = worker.SendAsync("GET", "/admin-status", [], (fun _ _ -> Task.CompletedTask), ct)
             use reply = reply
             if not reply.IsSuccessStatusCode then return None

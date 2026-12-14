@@ -1,68 +1,11 @@
-// Outbound fetch pipeline.
-//
-// This module owns the only globalThis.fetch wrapper in the process. A layer
-// registers one handler with a priority. A smaller priority sits further out:
-// it sees the request first and the response last.
-//
-// A handler has this shape:
-//
-//   (input, init, next) => Response | Promise<Response>
-//
-//   return next(input, init)                       pass the call inward
-//   return next(rewrittenInput, rewrittenInit)     rewrite the call
-//   return next(input, init).then(tap)             watch the response
-//   return response                                answer without the network
-//
-// A broken handler must never kill the call: its error is reported and the
-// call continues inward. A genuine network failure is different: it
-// propagates to the caller without a second network call.
-//
-// A layer removes itself with the disposer returned by addFetchHandler.
-// dispose() removes every layer and restores the original fetch.
+// Pure helpers for inspecting and safely rewriting fetch (input, init) pairs.
 
-// The namespace import keeps zstd optional: an older Bun without it must not
-// fail at preload time.
 import * as zlib from "node:zlib";
-import { report } from "./contracts.mjs";
 
-export { isCloudCodeStreamUrl as isCloudCodeStream, preserveResponseUrl } from "./contracts.mjs";
-
-/**
- * Fetch-layer priorities. A smaller value sits further out.
- *
- * The order keeps the v1 onion: tool-id-hash sees the final response after
- * every inner rewrite. Copilot Auto sits outside the lazy router. The lazy
- * router sits outside Cline. IPv6 pinning is innermost.
- */
-export const outboundPriority = Object.freeze({
-  toolIdHash: 10,
-  copilotAuto: 55,
-  lazyRouter: 60,
-  clinePinUpstream: 65,
-  ipv6First: 80,
-});
-
-const state = {
-  installed: false,
-  original: null,
-  patched: null,
-  /** @type {{ handler: Function, name: string, priority: number, sequence: number }[]} */
-  handlers: [],
-  sequence: 0,
-};
-
-/** Return a useful message from any thrown value. */
-function messageOf(error) {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
-/** Decompress zstd only when this runtime provides it. Older runtimes keep the bytes. */
 function zstdDecompress(buffer) {
   return typeof zlib.zstdDecompressSync === "function" ? zlib.zstdDecompressSync(buffer) : buffer;
 }
 
-/** Decode one buffer. The caller checked the encoding name. */
 function decompress(buffer, encoding) {
   if (encoding === "gzip") return zlib.gunzipSync(buffer);
   if (encoding === "deflate") return zlib.inflateSync(buffer);
@@ -70,7 +13,6 @@ function decompress(buffer, encoding) {
   return buffer;
 }
 
-/** Detect zstd, gzip, or zlib-wrapped deflate from the first bytes. */
 function sniffEncoding(buffer) {
   if (buffer.length >= 4 && buffer[0] === 0x28 && buffer[1] === 0xb5 && buffer[2] === 0x2f && buffer[3] === 0xfd) {
     return "zstd";
@@ -82,7 +24,6 @@ function sniffEncoding(buffer) {
   return undefined;
 }
 
-/** Read the last content-encoding name from a header bag. */
 function headerEncoding(headers) {
   if (!headers) return undefined;
   let value;
@@ -106,7 +47,6 @@ function headerEncoding(headers) {
   return undefined;
 }
 
-/** Decode bytes to text, with decompression when the bytes or header say so. */
 function decodeBytes(buffer, encodingHeader) {
   const encoding = sniffEncoding(buffer) ?? headerEncoding(encodingHeader);
   if (!encoding) return buffer.toString("utf8");
@@ -117,7 +57,6 @@ function decodeBytes(buffer, encodingHeader) {
   }
 }
 
-/** Convert an ArrayBuffer or any view over one into a Buffer. */
 function toBuffer(value) {
   if (value instanceof ArrayBuffer) return Buffer.from(value);
   if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
@@ -139,11 +78,7 @@ export function requestBody(input, init) {
   return undefined;
 }
 
-/**
- * Read an outbound body as text. Handles a string, a byte view, an
- * ArrayBuffer, a Blob or stream body, and a Request clone. Compressed bytes
- * are decompressed with node:zlib. Returns undefined when no body is readable.
- */
+/** Read an outbound body as UTF-8 text, decompressing gzip/deflate/zstd payloads when needed. */
 export async function readOutboundBodyText(input, init) {
   const body = init?.body;
   if (typeof body === "string") return body;
@@ -174,7 +109,6 @@ export async function readOutboundBodyText(input, init) {
   return undefined;
 }
 
-/** Copy headers without the stale body length and encoding. */
 function stripBodyHeaders(headers) {
   const next = new Headers(headers ?? {});
   next.delete("content-length");
@@ -182,12 +116,7 @@ function stripBodyHeaders(headers) {
   return next;
 }
 
-/**
- * Join an init with a new body, without ever spreading one over a Request.
- * Spreading an init over a Request makes fetch ignore the body and silently
- * downgrade the call to GET, so the (Request) shape keeps its own method,
- * signal, redirect, and duplex.
- */
+/** Join an init with a new body without spreading over a Request instance. */
 export function withRequestBody(input, init, body) {
   if (typeof input === "string" || input instanceof URL) {
     return { target: input, init: { ...init, headers: stripBodyHeaders(init?.headers), body } };
@@ -204,128 +133,4 @@ export function withRequestBody(input, init, body) {
       body,
     },
   };
-}
-
-/**
- * Rewrite an in-memory request body and re-issue the call through `next`.
- * The rewrite may be sync or async. Returns undefined when there is nothing
- * to rewrite, so the caller can pass the request through untouched.
- */
-export function rewriteRequestBody(next, input, init, rewrite) {
-  const body = requestBody(input, init);
-  if (body === undefined) return undefined;
-
-  let rewritten;
-  try {
-    rewritten = rewrite(body);
-  } catch (error) {
-    report("request body rewrite failed", { error: messageOf(error) });
-    return undefined;
-  }
-
-  if (rewritten && typeof rewritten.then === "function") {
-    return Promise.resolve(rewritten).then((value) => {
-      if (value === undefined || value === body) return undefined;
-      const { target, init: nextInit } = withRequestBody(input, init, value);
-      return next(target, nextInit);
-    });
-  }
-  if (rewritten === undefined || rewritten === body) return undefined;
-
-  const { target, init: nextInit } = withRequestBody(input, init, rewritten);
-  return next(target, nextInit);
-}
-
-/** Call the unpatched fetch. For health checks and broker refresh calls. */
-export function bypassFetch(input, init) {
-  const original = state.original ?? globalThis.fetch;
-  return original.call(globalThis, input, init);
-}
-
-/**
- * Run one call through a snapshot of the handler list.
- * `next(input, init)` enters the next layer, or the original fetch at the end.
- */
-async function dispatch(chain, original, index, self, input, init) {
-  if (index >= chain.length) return original.call(self, input, init);
-  const { handler, name } = chain[index];
-  let nextRejected = false;
-
-  const next = (nextInput = input, nextInit = init) => {
-    nextRejected = false;
-    return Promise.resolve(dispatch(chain, original, index + 1, self, nextInput, nextInit)).catch((error) => {
-      nextRejected = true;
-      throw error;
-    });
-  };
-
-  try {
-    return await handler(input, init, next);
-  } catch (error) {
-    // A network rejection is not a handler bug. An intentional
-    // AttemptAbandoned is a router decision, not a bug either. Both propagate
-    // to the caller unchanged, without a report and without a second network
-    // call.
-    if (nextRejected || error?.name === "AttemptAbandoned") throw error;
-    // A broken handler must never kill the call.
-    report(`fetch handler "${name}" failed`, { error: messageOf(error) });
-    return next(input, init);
-  }
-}
-
-/** Install the wrapper. Return false when fetch is absent. */
-function install() {
-  if (state.installed) return true;
-  if (typeof globalThis.fetch !== "function") return false;
-
-  const original = globalThis.fetch;
-  const patched = function patchedFetch(input, init) {
-    return dispatch(state.handlers.slice(), original, 0, this, input, init);
-  };
-
-  state.original = original;
-  state.patched = patched;
-  state.installed = true;
-  globalThis.fetch = patched;
-  return true;
-}
-
-/**
- * Register a fetch handler. Returns a disposer that removes it.
- * A smaller priority sits further out. Ties keep registration order.
- */
-export function addFetchHandler(handler, { name = "anonymous", priority = 50 } = {}) {
-  if (typeof handler !== "function") throw new TypeError("fetch handler must be a function");
-  const record = { handler, name, priority, sequence: state.sequence++ };
-  state.handlers.push(record);
-  state.handlers.sort((left, right) => left.priority - right.priority || left.sequence - right.sequence);
-  install();
-  return () => removeHandler(record);
-}
-
-/** Remove one handler. The last removal also restores the original fetch. */
-function removeHandler(record) {
-  const index = state.handlers.indexOf(record);
-  if (index !== -1) state.handlers.splice(index, 1);
-  if (state.handlers.length === 0) dispose();
-}
-
-/**
- * Remove every handler and restore the original fetch.
- *
- * Idempotent: a second call does nothing, and a call with nothing installed is
- * safe. The original function is restored only when the wrapper is still in
- * place, so a later third-party replacement is never overwritten.
- */
-export function dispose() {
-  if (state.installed && state.patched && globalThis.fetch === state.patched) globalThis.fetch = state.original;
-  state.installed = false;
-  state.original = null;
-  state.patched = null;
-  state.handlers = [];
-}
-
-/** Reset the wrapper between tests. Same effect as dispose(). */
-export function resetOutboundForTests() {
-  dispose();
 }

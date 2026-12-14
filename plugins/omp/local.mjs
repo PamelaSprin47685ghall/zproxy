@@ -3,7 +3,9 @@
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodeUpstream, errorResponse, jsonResponse } from "./local-codec.mjs";
-import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./error-redact.mjs";
+import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./lib/errors.mjs";
+import { createPrefixReader, readLengthPrefixedJson } from "./lib/decode-frame.mjs";
+import { PRIVATE_HEADERS } from "./lib/headers.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { createForgeWorker } from "./forge-worker.mjs";
 import { request as unixRequest } from "node:http";
@@ -13,63 +15,12 @@ const MAX_ENVELOPE = 65536;
 const MAX_REQUEST = 64 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-class InputReader {
-  constructor(body) {
-    if (!body) throw new Error("The decoder request has no body.");
-    this.reader = body.getReader();
-    this.pending = new Uint8Array();
-  }
-
-  async take(size) {
-    const result = new Uint8Array(size);
-    let offset = 0;
-    while (offset < size) {
-      if (this.pending.length === 0) {
-        const next = await this.reader.read();
-        if (next.done) throw new Error("The decoder request ended before its envelope.");
-        this.pending = next.value;
-      }
-      const count = Math.min(size - offset, this.pending.length);
-      result.set(this.pending.subarray(0, count), offset);
-      offset += count;
-      this.pending = this.pending.subarray(count);
-    }
-    return result;
-  }
-
-  remainder() {
-    let closed = false;
-    return new ReadableStream({
-      pull: async output => {
-        if (closed) return;
-        if (this.pending.length !== 0) {
-          output.enqueue(this.pending);
-          this.pending = new Uint8Array();
-          return;
-        }
-        const next = await this.reader.read();
-        if (closed) return;
-        if (next.done) { closed = true; this.reader.releaseLock(); output.close(); }
-        else output.enqueue(next.value);
-      },
-      cancel: async reason => {
-        if (closed) return;
-        closed = true;
-        try { await this.reader.cancel(reason); } finally { this.reader.releaseLock(); }
-      },
-    });
-  }
-
-  cancel(reason) { return this.reader.cancel(reason).catch(() => {}); }
-}
-
 export async function readDecodeRequest(request) {
-  const input = new InputReader(request.body);
+  const input = createPrefixReader(request.body);
   try {
-    const lengthBytes = await input.take(4);
-    const length = new DataView(lengthBytes.buffer, lengthBytes.byteOffset, 4).getUint32(0);
-    if (length === 0 || length > MAX_ENVELOPE) throw new Error("Invalid decoder envelope size.");
-    const envelope = JSON.parse(utf8.decode(await input.take(length)));
+    const envelope = await readLengthPrefixedJson(input, MAX_ENVELOPE, {
+      limitMessage: "Invalid decoder envelope size.",
+    });
     if (envelope.version !== 1 || !Number.isInteger(envelope.requestBytes) || envelope.requestBytes <= 0 || envelope.requestBytes > MAX_REQUEST) {
       throw new Error("Invalid decoder request length or version.");
     }
@@ -119,8 +70,8 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
         try { body = JSON.parse(utf8.decode(bytes)); }
         catch { return errorResponse("Invalid Forge JSON.", 400); }
         if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse("Invalid Forge request body.", 400);
-        const callback = request.headers.get("x-zproxy-forge-socket");
-        const correlation = request.headers.get("x-zproxy-forge-id");
+        const callback = request.headers.get(PRIVATE_HEADERS.FORGE_SOCKET);
+        const correlation = request.headers.get(PRIVATE_HEADERS.FORGE_ID);
         if (!callback || !correlation) return errorResponse("Missing Forge callback.", 400);
         trace = createTrace("local-forge");
         let failure;

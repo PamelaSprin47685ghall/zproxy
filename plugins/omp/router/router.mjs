@@ -15,52 +15,42 @@
 // probe earns one retry, and a busy probe benches nothing.
 
 import { randomBytes } from "node:crypto";
-import { STATUS_CODES } from "node:http";
-import { hostname } from "node:os";
-import { extractErrorText, redactErrorText } from "../error-redact.mjs";
+import { extractErrorText, redactErrorText } from "../lib/errors.mjs";
+import { isEventStream, rebuildResponse } from "../lib/sse.mjs";
+import { createUsageTap } from "../lib/usage.mjs";
 import { PROBE_STATE, report } from "../shim/contracts.mjs";
 import { refreshExtensionProviders } from "../shim/host-bridge.mjs";
 import { withBody } from "../shim/inbound.mjs";
-import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../shim/sse.mjs";
 import { AdmissionControl } from "./admission.mjs";
-import { AFFINITY_WINDOW_MINUTES, PrefixAffinity } from "./affinity.mjs";
-import { Attempt, VERDICT_SOURCE } from "./attempt.mjs";
+import { PrefixAffinity } from "./affinity.mjs";
+import { Attempt } from "./attempt.mjs";
 import { canonicalBytes, prefixDigests } from "./canonical.mjs";
 import { InFlightTracker } from "./capacity.mjs";
 import { CyclicSpeed } from "./cyclic-speed.mjs";
 import { GatewayDispatcher } from "./dispatcher.mjs";
-import { isPassthrough, probeEffort, resolveEffort } from "./effort.mjs";
+import { isPassthrough, resolveEffort } from "./effort.mjs";
 import { CLIENT_CLOSED_STATUS, classifyFailure, FAILURE, requestContextRequirement } from "./failures.mjs";
 import { FAULT_KIND } from "./faults.mjs";
-import { containsImage, formatForPath, probeBody, rewriteBody } from "./formats.mjs";
-import { ModelPerf, PERF_WINDOW_MINUTES } from "./perf.mjs";
+import { containsImage, rewriteBody } from "./formats.mjs";
+import { ModelPerf } from "./perf.mjs";
+import { createCandidateProber, sanitizedReason } from "./prober.mjs";
 import { rewriteResponseModel } from "./protocol-codec.mjs";
-import { buildSnapshot } from "./status-page/snapshot.mjs";
+import { buildRouterStatusResponse, buildRouterStatusView, jsonResponse } from "./status-view.mjs";
 import { buildAccountIndex, releaseWhenSettled, unitFor } from "./units.mjs";
 
 const NO_CANDIDATE_STATUS = 503;
-const SHORT_COOLDOWN_MS = 30_000;
-const LONG_COOLDOWN_MS = 1_800_000;
-const BUSY_PROBE_MS = 60_000;
 const MINUTE_MS = 60_000;
 const TIER_WAIT_MS = 16_000;
-const PROBE_LEASE_MS = 180_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 64_000;
-/** A JSON usage tail is bounded; the whole body is never buffered. */
-const USAGE_JSON_TAIL_CHARS = 64 * 1024;
+
+export { createUsageTap, sanitizedReason };
 
 /** Response headers that tell a client which unit served it. */
 export const SERVED_BY_HEADERS = Object.freeze({
   unit: "x-lazy-router-unit",
   model: "x-lazy-router-model",
 });
-
-/** "upstream 429 Too Many Requests": what failed, without any upstream text. */
-export function sanitizedReason(verdict) {
-  const text = STATUS_CODES[verdict.status];
-  return `${verdict.source} ${verdict.status}${text ? ` ${text}` : ""}`;
-}
 
 /**
  * Statuses that can be the gateway rejecting a malformed candidate request
@@ -92,14 +82,6 @@ function decorate(response, candidate, publicModel) {
   return rebuildResponse(response, response.body, { headers });
 }
 
-/** A JSON answer. */
-function jsonResponse(status, payload) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
-  });
-}
-
 /** `snap_` plus 16 hex characters, unique per snapshot render. */
 function defaultSnapshotId() {
   return `snap_${randomBytes(8).toString("hex")}`;
@@ -122,11 +104,6 @@ async function waitBounded(promise, ms) {
   }
 }
 
-/** A non-negative safe integer, or null. */
-function tokenValue(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 /** Every provider named by a model leaf in the plan. */
 function planProvidersOf(planData) {
   const providers = new Set();
@@ -141,192 +118,6 @@ function planProvidersOf(planData) {
   };
   for (const route of Object.values(planData?.routes ?? {})) visit(route.graph);
   return providers;
-}
-
-/** Read the first present token counter from one object. */
-function pickToken(object, names) {
-  for (const name of names) {
-    const value = tokenValue(object?.[name]);
-    if (value !== null) return value;
-  }
-  return null;
-}
-
-/**
- * Normalize provider-reported usage into the three counters the store keeps.
- * Missing fields stay absent; the function never estimates a token count.
- */
-function tokenAccounting(value) {
-  if (!value || typeof value !== "object") return undefined;
-  const sources = [];
-  const visit = (node, depth = 0) => {
-    if (depth > 7 || !node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      for (const entry of node) visit(entry, depth + 1);
-      return;
-    }
-    for (const name of ["usage", "usageMetadata", "token_usage"]) {
-      if (node[name] && typeof node[name] === "object") sources.push(node[name]);
-    }
-    for (const [key, child] of Object.entries(node)) {
-      if (["usage", "usageMetadata", "token_usage", "messages", "choices", "content", "parts"].includes(key)) continue;
-      if (child && typeof child === "object") visit(child, depth + 1);
-    }
-  };
-  visit(value);
-  if (sources.length === 0 && ("prompt_tokens" in value || "input_tokens" in value || "promptTokenCount" in value)) {
-    sources.push(value);
-  }
-
-  const result = {};
-  for (const source of sources) {
-    const output = pickToken(source, [
-      "output_tokens",
-      "completion_tokens",
-      "outputTokens",
-      "completionTokens",
-      "candidatesTokenCount",
-      "candidates_token_count",
-    ]);
-    const input = pickToken(source, [
-      "input_tokens",
-      "prompt_tokens",
-      "inputTokens",
-      "promptTokens",
-      "promptTokenCount",
-      "prompt_token_count",
-    ]);
-    const details =
-      source.input_tokens_details ??
-      source.prompt_tokens_details ??
-      source.promptTokensDetails ??
-      source.inputTokensDetails ??
-      {};
-    const cached =
-      pickToken(details, ["cached_tokens", "cachedTokens"]) ??
-      pickToken(source, ["cachedContentTokenCount", "cache_read_input_tokens", "cacheReadInputTokens"]);
-    const anthropic = "cache_read_input_tokens" in source || "cache_creation_input_tokens" in source;
-    const creation = pickToken(source, ["cache_creation_input_tokens", "cacheCreationInputTokens"]) ?? 0;
-    const uncached = input === null ? null : anthropic ? input + creation : Math.max(0, input - (cached ?? 0));
-    for (const [key, number] of Object.entries({ output, uncachedInput: uncached, cachedInput: cached })) {
-      if (number !== null) result[key] = Math.max(result[key] ?? 0, number);
-    }
-  }
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-/** Merge usage objects by field, keeping the largest value. */
-function mergeUsage(target, next) {
-  for (const [key, value] of Object.entries(next)) {
-    if (!Number.isFinite(value)) continue;
-    target[key] = Math.max(Number(target[key]) || 0, value);
-  }
-  return target;
-}
-
-/** Usage from a bounded JSON tail, without ever parsing a partial prefix. */
-function usageFromJsonTail(tail) {
-  const text = tail.trim();
-  if (text === "") return undefined;
-  try {
-    return tokenAccounting(JSON.parse(text));
-  } catch {
-    // A tail may start mid-document. The usage object itself is complete.
-  }
-  const index = text.lastIndexOf('"usage"');
-  if (index < 0) return undefined;
-  try {
-    return tokenAccounting(JSON.parse(`{${text.slice(index)}`));
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Forward every chunk unchanged while collecting provider usage exactly once.
- *
- * SSE: the last (largest) usage frame wins; per-frame calls never happen.
- * JSON: a 64 KiB tail is parsed at clean end; the body is never buffered.
- * Aborted or errored bodies do not report. A malformed SSE event (including
- * one above the byte limit) stops the scanner but leaves every byte intact.
- */
-export function createUsageTap(response, { onUsage, maxEventBytes, mode, requestId } = {}) {
-  if (typeof onUsage !== "function" || !response?.body) return response;
-  const streaming = mode === "sse" || (mode === undefined && isEventStream(response));
-  const json =
-    mode === "json" ||
-    (mode === undefined && !streaming && /application\/json/i.test(response.headers.get("content-type") ?? ""));
-  if (!streaming && !json) return response;
-
-  let merged;
-  let reported = false;
-  const report = () => {
-    if (reported || !merged) return;
-    reported = true;
-    try {
-      onUsage(merged, requestId);
-    } catch {
-      // Usage accounting must never fail the response.
-    }
-  };
-
-  let body;
-  if (streaming) {
-    const decoder = new TextDecoder();
-    const scanner = createSseScanner(maxEventBytes ? { maxEventBytes } : undefined);
-    let broken = false;
-    const inspect = (block) => {
-      if (!block.includes("usage")) return;
-      try {
-        const usage = tokenAccounting(parseSseFrame(block).json());
-        if (usage) merged = mergeUsage(merged ?? {}, usage);
-      } catch {
-        // A malformed frame is ignored; the stream itself is untouched.
-      }
-    };
-    body = response.body.pipeThrough(
-      new TransformStream({
-        transform(chunk, controller) {
-          if (!broken) {
-            try {
-              for (const block of scanner.push(decoder.decode(chunk, { stream: true }))) inspect(block);
-            } catch {
-              broken = true;
-            }
-          }
-          controller.enqueue(chunk);
-        },
-        flush() {
-          if (!broken) {
-            try {
-              for (const block of scanner.flush()) inspect(block);
-            } catch {
-              broken = true;
-            }
-          }
-          report();
-        },
-      }),
-    );
-  } else {
-    const decoder = new TextDecoder();
-    let tail = "";
-    body = response.body.pipeThrough(
-      new TransformStream({
-        transform(chunk, controller) {
-          tail = (tail + decoder.decode(chunk, { stream: true })).slice(-USAGE_JSON_TAIL_CHARS);
-          controller.enqueue(chunk);
-        },
-        flush() {
-          tail += decoder.decode();
-          const usage = usageFromJsonTail(tail);
-          if (usage) merged = mergeUsage(merged ?? {}, usage);
-          report();
-        },
-      }),
-    );
-  }
-  return rebuildResponse(response, body);
 }
 
 export class LazyRouter {
@@ -385,9 +176,6 @@ export class LazyRouter {
     // but only the lazy aliases are published. Every listing filters these out.
     this.hiddenRoutes = new Set();
     this.planProviders = planProvidersOf(planData);
-    this.probesInFlight = new Map();
-    this.probeTimers = new Map();
-    this.cooling = new Map();
     this.skipsReported = new Set();
     this.accountIndex = new Map();
     this.accountIndexVersion = -1;
@@ -406,6 +194,20 @@ export class LazyRouter {
     this.affinity = affinity ?? new PrefixAffinity({});
     this.perf = perf ?? new ModelPerf({});
     this.speed = speed ?? new CyclicSpeed({});
+    this.prober = createCandidateProber({
+      health: this.health,
+      capacity: this.capacity,
+      catalog: this.catalog,
+      dispatcher: this.dispatcher,
+      settings: this.settings,
+      now: this.now,
+      emit: this.emit,
+      capacityScope: (candidate) => this.#capacityScope(candidate),
+      newAttempt: (candidate, traits, faultKind, effort) => this.#newAttempt(candidate, traits, faultKind, effort),
+    });
+    this.probesInFlight = this.prober.probesInFlight;
+    this.probeTimers = this.prober.probeTimers;
+    this.cooling = this.prober.cooling;
   }
 
   /** True when `model` names one of the router's routes. */
@@ -567,222 +369,35 @@ export class LazyRouter {
 
   /** The health state of one candidate. */
   #healthState(candidate) {
-    return this.health.stateOf(candidate.unitKey, candidate.model) ?? PROBE_STATE.ALIVE;
+    return this.prober.healthState(candidate);
   }
 
   /** True when the candidate can take traffic now. */
   #isAlive(candidate) {
-    return this.#healthState(candidate) === PROBE_STATE.ALIVE;
-  }
-
-  /** Local cooldown metadata for probe scheduling; never a status source. */
-  #rememberCooling(candidate, reason, until) {
-    this.cooling.set(this.#candidateKey(candidate), {
-      reason,
-      since: this.now().getTime(),
-      nextProbeAt: until,
-      candidate,
-    });
+    return this.prober.isAlive(candidate);
   }
 
   /** Internal cooldown map key. */
   #candidateKey(candidate) {
-    return `${candidate.unitKey}\n${candidate.model}`;
-  }
-
-  /** Drop local cooldown metadata. */
-  #forgetCooling(candidate) {
-    this.cooling.delete(this.#candidateKey(candidate));
+    return this.prober.candidateKey(candidate);
   }
 
   /** Bench a (unit, model) pair and schedule its recovery probe. */
   #bench(candidate, kind, verdict) {
-    const reason = sanitizedReason(verdict);
-    // An uncategorized 429 is treated as a short-lived rate limit, whereas a
-    // 429 carrying explicit quota exhaustion wording (verdict.category === "quota")
-    // means the account is out of quota and must cool down for the full interval.
-    const temporary =
-      kind === FAILURE.THROTTLE ||
-      kind === FAILURE.TRANSIENT ||
-      kind === FAILURE.STALE_CONNECTION ||
-      (kind === FAILURE.QUOTA && verdict.status === 429 && verdict.category !== "quota");
-    const probeIntervalMs = temporary ? SHORT_COOLDOWN_MS : LONG_COOLDOWN_MS;
-    const until = this.now().getTime() + probeIntervalMs;
-    const applied = this.health.markDead(candidate.unitKey, candidate.model, {
-      reason:
-        kind === FAILURE.QUOTA
-          ? `quota: ${reason}`
-          : kind === FAILURE.CREDENTIAL
-            ? `credential: ${reason}`
-            : kind === FAILURE.THROTTLE
-              ? `throttle: ${reason}`
-              : temporary
-                ? `transient: ${reason}`
-                : reason,
-      until,
-    });
-    // A rejected write is authoritative: the shared row keeps its stronger
-    // cooldown, and no local status metadata may contradict it.
-    if (applied === false) return;
-    this.#rememberCooling(candidate, reason, until);
-    this.#scheduleProbe(candidate, probeIntervalMs);
-  }
-
-  /** Schedule one recovery probe for a candidate. */
-  #scheduleProbe(candidate, delayMs) {
-    const key = this.#candidateKey(candidate);
-    if (this.probeTimers.has(key)) return;
-    const timer = setTimeout(
-      () => {
-        this.probeTimers.delete(key);
-        void this.probe(candidate, { background: true })
-          .then((state) => {
-            if (state === PROBE_STATE.ALIVE) {
-              this.#forgetCooling(candidate);
-              return;
-            }
-            const next = state === PROBE_STATE.BUSY ? BUSY_PROBE_MS : this.settings.probeIntervalMs;
-            this.#scheduleProbe(candidate, next);
-          })
-          .catch((error) => {
-            report("lazy-router: background probe failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-            this.#scheduleProbe(candidate, this.settings.probeIntervalMs);
-          });
-      },
-      Math.max(1_000, delayMs),
-    );
-    timer.unref?.();
-    this.probeTimers.set(key, timer);
+    this.prober.bench(candidate, kind, verdict);
   }
 
   /** Ensure a cooling candidate has a local probe timer. */
   #ensureProbe(candidate) {
-    const key = this.#candidateKey(candidate);
-    if (this.probeTimers.has(key)) return;
-    const entry = this.cooling.get(key);
-    const delay = entry ? Math.max(1_000, entry.nextProbeAt - this.now().getTime()) : SHORT_COOLDOWN_MS;
-    this.#scheduleProbe(candidate, delay);
+    this.prober.ensureProbe(candidate);
   }
 
   /**
    * Send one liveness probe. Concurrent probes of the same pair share a call.
    * @returns {Promise<string>} one of PROBE_STATE
    */
-  probe(candidate, { background = false } = {}) {
-    const key = this.#candidateKey(candidate);
-    const running = this.probesInFlight.get(key);
-    if (running) return running;
-    const probe = this.#runProbe(candidate, { background }).finally(() => this.probesInFlight.delete(key));
-    this.probesInFlight.set(key, probe);
-    return probe;
-  }
-
-  async #runProbe(candidate, { background }) {
-    const lease = this.health.claimProbe(candidate.unitKey, candidate.model, PROBE_LEASE_MS);
-    if (!lease?.claimed) return PROBE_STATE.BUSY;
-
-    const scope = this.#capacityScope(candidate);
-    if (scope.limit > 0 && !this.capacity.hasRoom(scope.key)) {
-      this.#releaseProbeLease(candidate, lease, PROBE_STATE.BUSY, "provider capacity is full");
-      return PROBE_STATE.BUSY;
-    }
-    const slot = this.capacity.slot(scope.key);
-    if (!slot.granted) {
-      this.#releaseProbeLease(candidate, lease, PROBE_STATE.BUSY, "provider capacity is full");
-      return PROBE_STATE.BUSY;
-    }
-
-    const started = Date.now();
-    let state = PROBE_STATE.DEAD;
-    try {
-      const traits = this.catalog.find(candidate.model);
-      const body = probeBody({
-        model: candidate.model,
-        effort: probeEffort(traits),
-        maxTokens: this.settings.probeMaxTokens,
-        prompt: this.settings.probePrompt,
-      });
-      const attempt = await this.#newAttempt(candidate, traits, FAULT_KIND.PROBE, body.reasoning_effort);
-      const outcome = await this.dispatcher.run(
-        attempt,
-        this.dispatcher.internalRequest("/v1/chat/completions", body),
-        {
-          format: formatForPath("/v1/chat/completions"),
-          headerTimeoutMs: this.settings.probeTimeoutMs,
-        },
-      );
-      try {
-        await outcome.response?.body?.cancel();
-      } catch {
-        // A probe body that is already gone needs no drain.
-      }
-      state = this.#probeState(outcome.verdict);
-      this.#releaseProbeLease(candidate, lease, state, sanitizedReason(outcome.verdict));
-    } catch (error) {
-      this.#releaseProbeLease(candidate, lease, PROBE_STATE.DEAD, String(error?.message ?? error));
-    } finally {
-      slot.release();
-    }
-
-    if (!background) {
-      this.emit("probe", {
-        unit: candidate.unit.label,
-        model: candidate.model,
-        state,
-        ms: Date.now() - started,
-      });
-    }
-    return state;
-  }
-
-  /** Record a probe result under its lease. */
-  #releaseProbeLease(candidate, lease, state, reason) {
-    const now = this.now().getTime();
-    if (state === PROBE_STATE.ALIVE) {
-      this.health.markAlive(candidate.unitKey, candidate.model, { fence: lease.fence });
-      this.#forgetCooling(candidate);
-      return;
-    }
-    if (state === PROBE_STATE.BUSY) {
-      const until = now + BUSY_PROBE_MS;
-      const applied = this.health.markDead(candidate.unitKey, candidate.model, {
-        state: PROBE_STATE.BUSY,
-        reason: `busy: ${reason}`,
-        until,
-        fence: lease.fence,
-      });
-      if (applied === false) return;
-      this.#rememberCooling(candidate, `busy: ${reason}`, until);
-      return;
-    }
-    const until = now + this.settings.probeIntervalMs;
-    const applied = this.health.markDead(candidate.unitKey, candidate.model, {
-      reason,
-      until,
-      fence: lease.fence,
-    });
-    if (applied === false) return;
-    this.#rememberCooling(candidate, reason, until);
-  }
-
-  /** Map a probe verdict onto the three states. */
-  #probeState(verdict) {
-    if (verdict.ok) return PROBE_STATE.ALIVE;
-    if (
-      verdict.source === VERDICT_SOURCE.NETWORK ||
-      verdict.source === VERDICT_SOURCE.TIMEOUT ||
-      verdict.source === VERDICT_SOURCE.CREDENTIAL ||
-      verdict.category === "quota"
-    ) {
-      return PROBE_STATE.DEAD;
-    }
-    const status = Number(verdict.status) || 0;
-    if (status === 408 || status === 429 || (status >= 500 && status <= 599)) {
-      return PROBE_STATE.BUSY;
-    }
-    return PROBE_STATE.DEAD;
+  probe(candidate, options) {
+    return this.prober.probe(candidate, options);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1415,18 +1030,33 @@ export class LazyRouter {
     return this.catalogRefresh;
   }
 
+  #statusContext() {
+    return {
+      now: this.now,
+      periodAt: (date) => this.#periodAt(date),
+      nextSwitch: (date) => this.#nextSwitch(date),
+      store: this.store,
+      speed: this.speed,
+      catalog: this.catalog,
+      health: this.health,
+      capacity: this.capacity,
+      policy: this.policy,
+      planData: this.planData,
+      routeSet: this.routeSet,
+      hiddenRoutes: this.hiddenRoutes,
+      displayNameOf: (routeId) => this.displayNameOf(routeId),
+      routeInfo: (routeId) => this.routeInfo(routeId),
+      candidatesFor: (routeId, period, at, opts) => this.#candidates(routeId, period, at, opts),
+      capacityScope: (candidate) => this.#capacityScope(candidate),
+      accountLabels: () => this.#accountLabels(),
+      idFactory: this.idFactory,
+      buildVersion: this.buildVersion,
+    };
+  }
+
   /** The status JSON. It never carries an account id, e-mail, key, or upstream text. */
   status() {
-    const snapshot = this.statusView();
-    if (snapshot.store.mode === "sqlite" && snapshot.store.available === false) {
-      return jsonResponse(503, {
-        error: "store_unavailable",
-        snapshotId: snapshot.snapshotId,
-        generatedAt: snapshot.generatedAt,
-        buildVersion: snapshot.buildVersion,
-      });
-    }
-    return jsonResponse(200, snapshot);
+    return buildRouterStatusResponse(this.#statusContext());
   }
 
   /**
@@ -1435,286 +1065,7 @@ export class LazyRouter {
    * per-candidate store query and no alternate-period computation.
    */
   statusView() {
-    const at = this.now();
-    const now = at.getTime();
-    const periodId = this.#periodAt(at);
-    const data = this.#statusData(now, periodId);
-    const mode = data.mode === "sqlite" || data.mode === "memory" ? data.mode : "unavailable";
-    const global = mode === "sqlite" && data.available === true;
-    const store = {
-      mode,
-      available: global,
-      reason: data.reason ?? (global ? null : "共享状态不可用"),
-    };
-    const routes = this.#statusRoutes(periodId, at, this.#speedSnapshot(data.speedRows, now), global);
-    return buildSnapshot({
-      now,
-      nowMinute: Math.floor(now / MINUTE_MS),
-      idFactory: this.idFactory,
-      answeredBy: this.store?.worker ?? `${hostname()}:${process.pid}`,
-      buildVersion: this.buildVersion ?? "—",
-      epoch: data.epoch ?? null,
-      store,
-      period: {
-        id: periodId,
-        label: periodId === "peak" ? "高峰时段" : "闲时时段",
-        nextSwitch: this.#nextSwitch(at),
-      },
-      catalog: Boolean(this.catalog?.ready),
-      routes,
-      perfRows: data.perfRows ?? [],
-      workerRows: data.workerRows ?? [],
-      capacityRows: global ? this.#statusCapacityRows(data.capacityRows ?? [], routes, now) : [],
-      healthRows: global ? this.#statusHealthRows(data.healthRows ?? []) : [],
-      proofRows: data.proofRows ?? [],
-      affinityStats: data.affinityStats ?? null,
-      tokenTotals: data.tokenTotals ?? null,
-    });
-  }
-
-  /** The S2 §3.5 read. One transaction; no store means an unavailable view. */
-  #statusData(now, period) {
-    const minute = Math.floor(now / MINUTE_MS);
-    const request = {
-      now,
-      period,
-      perfSinceMinute: minute - (PERF_WINDOW_MINUTES - 1),
-      perfUntilMinute: minute,
-      affinitySinceMinute: minute - (AFFINITY_WINDOW_MINUTES - 1),
-      workerSince: now - 5 * MINUTE_MS,
-      healthSince: now - 7 * 24 * 60 * MINUTE_MS,
-    };
-    if (typeof this.store?.readStatusData === "function") return this.store.readStatusData(request);
-    return this.#emptyStatusData();
-  }
-
-  /** A worker without a shared store must not imply any global value. */
-  #emptyStatusData() {
-    return {
-      available: false,
-      mode: this.store?.mode === "memory" ? "memory" : "unavailable",
-      reason: "共享状态不可用",
-      epoch: null,
-      tokenTotals: null,
-      perfRows: [],
-      speedRows: [],
-      workerRows: [],
-      capacityRows: [],
-      healthRows: [],
-      proofRows: [],
-      affinityStats: null,
-    };
-  }
-
-  /** Every model's posterior from the rows of the status read. */
-  #speedSnapshot(rows, at) {
-    if (typeof this.speed?.snapshotFromRows === "function") {
-      try {
-        return this.speed.snapshotFromRows(rows ?? [], at);
-      } catch {
-        return {};
-      }
-    }
-    return {};
-  }
-
-  /** Route/channel/unit inputs from the plan; no store call per candidate. */
-  #statusRoutes(period, at, speed, global) {
-    const topology = this.#topology();
-    const routes = [];
-    for (const routeId of this.routeSet) {
-      if (this.hiddenRoutes?.has(routeId)) continue;
-      const info = this.routeInfo(routeId);
-      const channels = [];
-      const byModel = new Map();
-      for (const candidate of this.#candidates(routeId, period, at, { temperature: 0 })) {
-        const traits = this.catalog.find?.(candidate.model);
-        const eligible = Boolean(
-          traits &&
-            traits.contextWindow >= info.contextWindow &&
-            [...info.require].every((modality) => traits.input?.includes(modality)),
-        );
-        if (!eligible && this.catalog.ready) continue;
-        let channel = byModel.get(candidate.model);
-        if (!channel) {
-          channel = {
-            model: candidate.model,
-            effort: candidate.effort ?? null,
-            posterior: speed[candidate.model] ?? null,
-            units: [],
-          };
-          byModel.set(candidate.model, channel);
-          channels.push(channel);
-        }
-        const unit = {
-          unitKey: candidate.unitKey,
-          displayName: candidate.unit.label,
-          provider: candidate.provider,
-          model: candidate.model,
-        };
-        if (!global) {
-          const row = this.health?.localRow?.(candidate.unitKey, candidate.model) ?? null;
-          const scope = this.#capacityScope(candidate);
-          unit.health = row?.state ?? "alive";
-          unit.reason = row?.reason ?? null;
-          unit.nextProbeAt = row?.state === "alive" ? row?.probeLeaseUntil || null : row?.until || null;
-          unit.capacityHeld = typeof this.capacity?.localHeld === "function" ? this.capacity.localHeld(scope.key) : 0;
-          unit.capacityMax = scope.limit;
-          unit.capacityScope = scope.modelScoped ? "unit_model" : "unit";
-          unit.stale = false;
-        }
-        channel.units.push(unit);
-      }
-      routes.push({
-        id: routeId,
-        title: this.displayNameOf(routeId),
-        graph: topology[routeId]?.graph ?? null,
-        channels,
-      });
-    }
-    return routes;
-  }
-
-  /**
-   * One capacity row per policy identity. A model-specific limit gets an exact
-   * (unitKey, model, unit_model) record; a model without one falls back to its
-   * unit's record when the unit has a limit. With no limit at all, the unit
-   * gets one max:0 fallback record; it can never mask a sibling's exact limit
-   * because every positive model limit is emitted as an exact record even at
-   * idle. Held slots are summed across workers; the record is fresh while any
-   * worker row is fresh, stale only when every row is. Missing identities are
-   * policy rows with held 0, so an idle limited model reads 0/max instead of
-   * 无数据.
-   */
-  #statusCapacityRows(rows, routes, now) {
-    const labels = this.#accountLabels();
-    const groups = new Map();
-    const seed = (identity, base) => {
-      let group = groups.get(identity);
-      if (!group) {
-        group = {
-          ...base,
-          held: 0,
-          updatedAt: 0,
-          worker: null,
-          synthetic: true,
-        };
-        groups.set(identity, group);
-      }
-      return group;
-    };
-
-    // Policy identities first: every route unit/model gets a record even at idle.
-    for (const route of routes) {
-      for (const channel of route.channels) {
-        for (const unit of channel.units) {
-          const unitKey = unit.unitKey;
-          if (typeof unitKey !== "string" || unitKey === "") continue;
-          const model = channel.model;
-          const modelLimit = this.#statusLimitOf(model);
-          const unitLimit = this.#statusLimitOf(unitKey);
-          // A positive model limit is an exact record even at idle. A unit
-          // limit (or no limit at all) is unit-scoped; an unlimited unit row
-          // is a fallback only and cannot mask a sibling's exact limit.
-          const modelScoped = modelLimit > 0;
-          const identity = `${unitKey}\0${modelScoped ? model : ""}`;
-          seed(identity, {
-            unitKey,
-            model: modelScoped ? model : null,
-            scope: modelScoped ? "unit_model" : "unit",
-            max: modelLimit > 0 ? modelLimit : unitLimit,
-            displayName: labels.get(unitKey)?.label ?? unit.displayName,
-          });
-        }
-      }
-    }
-
-    for (const row of rows) {
-      const text = String(row.unit ?? "");
-      if (text === "") continue;
-      const space = text.lastIndexOf(" ");
-      const unitKey = space > 0 ? text.slice(0, space) : text;
-      if (unitKey === "") continue;
-      const keyModel = row.model ?? (space > 0 ? text.slice(space + 1) : null);
-      const modelLimit = keyModel ? this.#statusLimitOf(keyModel) : 0;
-      const unitLimit = this.#statusLimitOf(unitKey);
-      const modelScoped = modelLimit > 0;
-      const identity = `${unitKey}\0${modelScoped ? keyModel : ""}`;
-      const group = seed(identity, {
-        unitKey,
-        model: modelScoped ? keyModel : null,
-        scope: modelScoped ? "unit_model" : "unit",
-        max: modelLimit > 0 ? modelLimit : unitLimit,
-        displayName: labels.get(unitKey)?.label,
-      });
-      group.synthetic = false;
-      group.held += Math.max(0, Number(row.held) || 0);
-      const rawAt = row.updatedAt ?? row.updated_at;
-      const numeric = Number(rawAt);
-      const at = Number.isFinite(numeric) ? numeric : Date.parse(rawAt) || 0;
-      if (at >= group.updatedAt) {
-        group.updatedAt = at;
-        group.worker = row.worker;
-      }
-    }
-
-    return [...groups.values()].map((group) => ({
-      unit: group.scope === "unit_model" ? `${group.unitKey} ${group.model}` : group.unitKey,
-      model: group.model,
-      worker: group.worker ?? "*",
-      held: group.held,
-      max: group.max,
-      scope: group.scope,
-      // A policy-only or unlimited record is current by definition; a limited
-      // aggregate is fresh while any worker row is fresh.
-      updatedAt: group.synthetic || group.max === 0 ? now : group.updatedAt || now,
-      ...(group.displayName ? { displayName: group.displayName } : {}),
-      ...(group.synthetic ? { synthetic: true } : {}),
-    }));
-  }
-
-  /** Display aliases for shared health rows; the key never reaches the page. */
-  #statusHealthRows(rows) {
-    const labels = this.#accountLabels();
-    return rows.map((row) => {
-      const key = typeof row.key === "string" ? row.key : "";
-      const space = key.indexOf(" ");
-      const unitKey = space > 0 ? key.slice(0, space) : key;
-      const label = labels.get(unitKey)?.label;
-      return label ? { ...row, displayName: label } : row;
-    });
-  }
-
-  /** A positive policy limit, or 0 for unlimited. */
-  #statusLimitOf(key) {
-    const value = Number(this.policy.maxInFlight?.(key));
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
-  }
-
-  /** The route graph, without credentials or ranking state. */
-  #topology() {
-    const visit = (node) => {
-      if (!node) return null;
-      if (node.type === "model") {
-        return {
-          type: "model",
-          model: node.model,
-          tier: node.tier ?? null,
-          effort: node.effort ?? null,
-          offPeakOnly: node.offPeakOnly ?? null,
-        };
-      }
-      return {
-        type: node.type,
-        children: (node.children ?? []).map(visit).filter(Boolean),
-      };
-    };
-    const out = {};
-    for (const [routeId, route] of Object.entries(this.planData?.routes ?? {})) {
-      if (!this.routeSet.has(routeId) || this.hiddenRoutes?.has(routeId)) continue;
-      out[routeId] = { graph: visit(route.graph) };
-    }
-    return out;
+    return buildRouterStatusView(this.#statusContext());
   }
 
   /**
@@ -1759,10 +1110,7 @@ export class LazyRouter {
 
   /** Stop every timer this router owns. */
   dispose() {
-    for (const timer of this.probeTimers.values()) clearTimeout(timer);
-    this.probeTimers.clear();
-    this.probesInFlight.clear();
-    this.cooling.clear();
+    this.prober.dispose();
   }
 }
 

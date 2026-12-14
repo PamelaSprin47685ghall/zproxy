@@ -86,6 +86,7 @@
   "files": [
     "contract.mjs",
     "error-redact.mjs",
+    "features",
     "forge-worker.mjs",
     "forge-bridge",
     "agy-fix",
@@ -93,10 +94,14 @@
     "gemini-web-login.mjs",
     "gemini-web-worker.mjs",
     "ipc-response.mjs",
+    "lib",
+    "local",
     "local-codec.mjs",
     "local.mjs",
     "patch-upstream.mjs",
+    "provider-adapters.mjs",
     "remote-accounts.mjs",
+    "remote-config.mjs",
     "remote-features.mjs",
     "remote-gemini-web.mjs",
     "remote-google.mjs",
@@ -117,6 +122,6 @@
     "plugins"
   ],
   "scripts": {
-    "test": "./bin/bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/dispatcher-tosban.test.mjs --timeout 30000"
+    "test": "./bin/bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/*.test.mjs --timeout 30000"
   }
 }

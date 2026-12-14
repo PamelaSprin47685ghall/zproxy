@@ -1,12 +1,11 @@
 // The client owns the tool dialect. Forward content, never native calls.
 import { createHash } from "node:crypto";
+import { validateInlineImageUrl } from "./lib/media.mjs";
 
 const ROLES = new Set(["system", "developer", "user", "assistant"]);
 const OPTIONS = ["temperature", "top_p", "max_tokens", "max_completion_tokens",
   "reasoning_effort", "stop", "seed", "frequency_penalty", "presence_penalty", "n"];
 const FINISH_REASONS = new Set(["stop", "length", "content_filter"]);
-const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
-const IMAGE_DETAILS = new Set(["auto", "low", "high"]);
 
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const hasCalls = value => value != null && (!Array.isArray(value) || value.length !== 0);
@@ -16,16 +15,14 @@ const nativeCall = value => value && (hasCalls(value.tool_calls) || value.functi
 
 function imagePart(part, allowImages) {
   const image = part.image_url;
-  if (!allowImages || !record(image) || typeof image.url !== "string"
-    || image.url.length > Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 64) {
+  if (!allowImages || !record(image)) {
     throw new Error("The selected text dialect model requires bounded inline images.");
   }
-  const match = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(image.url);
-  if (!match || match[1].length % 4 !== 0 || Buffer.byteLength(match[1], "base64") > MAX_INLINE_IMAGE_BYTES
-    || (image.detail != null && !IMAGE_DETAILS.has(image.detail))) {
-    throw new Error("Invalid inline image.");
-  }
-  return { type: "image_url", image_url: { url: image.url, ...(image.detail != null ? { detail: image.detail } : {}) } };
+  const validated = validateInlineImageUrl(image.url, image.detail, {
+    boundMessage: "The selected text dialect model requires bounded inline images.",
+    invalidMessage: "Invalid inline image.",
+  });
+  return { type: "image_url", image_url: validated };
 }
 
 function textMessage(message, allowImages) {

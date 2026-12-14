@@ -34,6 +34,7 @@
     <Compile Include="Management.fs" />
     <Compile Include="Client.fs" />
     <Compile Include="Server.fs" />
+    <Compile Include="OmpForge.fs" />
     <Compile Include="Omp.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

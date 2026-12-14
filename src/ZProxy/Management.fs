@@ -358,33 +358,64 @@ window.addEventListener('pagehide',clearSecret);act(loadUsers);
             | None -> do! unavailable "路由统计暂不可用" "远端未返回可用的统计快照。"
     }
 
-    let private handle (sessions: Sessions) (users: Users.Store) (statistics: Statistics.Store)
-                       (routing: (CancellationToken -> Task<string option>) option) (context: HttpContext) = task {
-        context.Response.Headers.CacheControl <- "no-store"
-        context.Response.Headers.XContentTypeOptions <- "nosniff"
-        context.Response.Headers["Referrer-Policy"] <- "no-referrer"
-        try
-            let path = context.Request.Path.Value
-            let method = context.Request.Method
-            match method, path with
-            | "GET", "/" | "GET", "/reports" -> do! StatusPage.write context
-            | "GET", "/routing" -> do! StatusPage.writeRouting context
-            | "GET", "/admin/reports" ->
-                context.Response.StatusCode <- 302
-                context.Response.Headers.Location <- "/routing"
-            | "GET", "/api/reports" ->
-                let struct (rows, generatedAt) = statistics.SnapshotWithTime()
-                do! writeReport context generatedAt rows
-            | "GET", "/api/routing" ->
-                do! writeRouting routing context
-            | "GET", path when path.StartsWith("/assets/", StringComparison.Ordinal) ->
-                do! StatusPage.serve context path
-            | "GET", "/admin" | "GET", "/admin/" ->
-                requirePrivateTransport context
-                do! writePage context adminPage
-            | "POST", "/admin/login" ->
-                requirePrivateTransport context
-                requireOrigin context
+    let private handleAdmin (sessions: Sessions) (users: Users.Store) (method: string) (path: string) (context: HttpContext) : Task =
+        requirePrivateTransport context
+        if not (sessions.HasAccess(context)) then reject 401 "请先解锁管理。"
+        if method <> "GET" then requireOrigin context
+        match method, path with
+        | "POST", "/admin/logout" ->
+            sessions.Logout(context)
+            context.Response.Cookies.Delete(CookieName, cookieOptions context)
+            context.Response.StatusCode <- 204
+            Task.CompletedTask
+        | "GET", "/admin/api/users" ->
+            writeJson context 200 (fun writer ->
+                writer.WriteStartObject()
+                writer.WriteStartArray("users")
+                for user in users.List() do writeUser writer user
+                writer.WriteEndArray()
+                writer.WriteEndObject())
+        | "POST", "/admin/api/users" ->
+            task {
+                let! nickname = readString context "nickname"
+                do! writeIssued context 201 (users.Create(nickname))
+            } :> Task
+        | _ ->
+            let parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            match method, parts with
+            | "POST", [| "admin"; "api"; "users"; id; "rotate" |] -> writeIssued context 200 (users.Rotate(id))
+            | "DELETE", [| "admin"; "api"; "users"; id |] ->
+                if users.Revoke(id) then
+                    context.Response.StatusCode <- 204
+                    Task.CompletedTask
+                else reject 404 "没有这个可用用户。"
+            | _ -> reject 404 "没有这个页面或操作。"
+
+    let private dispatch (sessions: Sessions) (users: Users.Store) (statistics: Statistics.Store)
+                         (routing: (CancellationToken -> Task<string option>) option) (context: HttpContext) : Task =
+        let path = context.Request.Path.Value
+        let method = context.Request.Method
+        match method, path with
+        | "GET", "/" | "GET", "/reports" -> StatusPage.write context
+        | "GET", "/routing" -> StatusPage.writeRouting context
+        | "GET", "/admin/reports" ->
+            context.Response.StatusCode <- 302
+            context.Response.Headers.Location <- "/routing"
+            Task.CompletedTask
+        | "GET", "/api/reports" ->
+            let struct (rows, generatedAt) = statistics.SnapshotWithTime()
+            writeReport context generatedAt rows
+        | "GET", "/api/routing" ->
+            writeRouting routing context
+        | "GET", path when path.StartsWith("/assets/", StringComparison.Ordinal) ->
+            StatusPage.serve context path
+        | "GET", "/admin" | "GET", "/admin/" ->
+            requirePrivateTransport context
+            writePage context adminPage
+        | "POST", "/admin/login" ->
+            requirePrivateTransport context
+            requireOrigin context
+            task {
                 let! password = readString context "password"
                 let! result = sessions.LoginAsync(password, context.RequestAborted)
                 match result with
@@ -395,34 +426,18 @@ window.addEventListener('pagehide',clearSecret);act(loadUsers);
                     context.Response.Headers.RetryAfter <- "60"
                     do! writeError context 429 "尝试次数较多，请稍后再试。"
                 | Error _ -> do! writeError context 401 "主密码不正确。"
-            | _ when path.StartsWith("/admin/", StringComparison.Ordinal) ->
-                requirePrivateTransport context
-                if not (sessions.HasAccess(context)) then reject 401 "请先解锁管理。"
-                if method <> "GET" then requireOrigin context
-                match method, path with
-                | "POST", "/admin/logout" ->
-                    sessions.Logout(context)
-                    context.Response.Cookies.Delete(CookieName, cookieOptions context)
-                    context.Response.StatusCode <- 204
-                | "GET", "/admin/api/users" ->
-                    do! writeJson context 200 (fun writer ->
-                        writer.WriteStartObject()
-                        writer.WriteStartArray("users")
-                        for user in users.List() do writeUser writer user
-                        writer.WriteEndArray()
-                        writer.WriteEndObject())
-                | "POST", "/admin/api/users" ->
-                    let! nickname = readString context "nickname"
-                    do! writeIssued context 201 (users.Create(nickname))
-                | _ ->
-                    let parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries)
-                    match method, parts with
-                    | "POST", [| "admin"; "api"; "users"; id; "rotate" |] -> do! writeIssued context 200 (users.Rotate(id))
-                    | "DELETE", [| "admin"; "api"; "users"; id |] ->
-                        if users.Revoke(id) then context.Response.StatusCode <- 204
-                        else reject 404 "没有这个可用用户。"
-                    | _ -> reject 404 "没有这个页面或操作。"
-            | _ -> reject 404 "没有这个页面或操作。"
+            } :> Task
+        | _ when path.StartsWith("/admin/", StringComparison.Ordinal) ->
+            handleAdmin sessions users method path context
+        | _ -> reject 404 "没有这个页面或操作。"
+
+    let private handle (sessions: Sessions) (users: Users.Store) (statistics: Statistics.Store)
+                       (routing: (CancellationToken -> Task<string option>) option) (context: HttpContext) = task {
+        context.Response.Headers.CacheControl <- "no-store"
+        context.Response.Headers.XContentTypeOptions <- "nosniff"
+        context.Response.Headers["Referrer-Policy"] <- "no-referrer"
+        try
+            do! dispatch sessions users statistics routing context
         with
         | RequestError(status, message) -> do! writeError context status message
         | :? ArgumentException -> do! writeError context 400 "昵称无效或已经存在。"

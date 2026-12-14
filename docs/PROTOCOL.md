@@ -175,7 +175,7 @@ client 分配递增、非零的奇数 stream ID，同一会话不重用。ID 0 �
 
 默认固定网关返回 `Decoder="openai-completions"`、`Version=1`、空 ModelAlias 和 Recipe、server 新建的请求标识、`Attempt=1`；`IsStreaming` 按网关 Content-Type 是否为 `text/event-stream` 设置。本体不会解析 model JSON，也不会用 Attempt 自动重试。内建解码器原样返回该响应；其他 `(Decoder, Version)` 必须有显式注册的本地解码器，否则释放原始响应并让该请求失败。
 
-OMP 插件使用 `Decoder="omp-response"`、`Version=1`。配方只允许 api、provider、id、reasoning、input、contextWindow、maxTokens、compat 八个字段；compat 只允许解析器所需的八个已知选项。禁止附加 URL、headers、apiKey、账户、路由配置和任意扩展字段；重复键也被拒绝。准确字段和枚举由 [OmpMetadata.fs](../src/ZProxy/OmpMetadata.fs) 与 [contract.mjs](../plugins/omp/contract.mjs) 共同约束。它是解析配方，不是能够重新发起上游请求的配置。
+OMP 插件使用 `Decoder="omp-response"`、`Version=2`。配方只允许 api、provider、id、reasoning、input、compat 六个字段；compat 只允许解析器所需的九个已知选项（6 个布尔开关与 `streamMarkupHealingPattern`、`toolNamePrefix`、`inbandToolDialect`）。禁止附加 URL、headers、apiKey、账户、路由配置和任意扩展字段；重复键也被拒绝。准确字段和枚举由 [OmpMetadata.fs](../src/ZProxy/OmpMetadata.fs) 与 [contract.mjs](../plugins/omp/contract.mjs) 共同约束。它是解析配方，不是能够重新发起上游请求的配置。
 
 ## 7. 正文流控与队列
 
@@ -194,7 +194,7 @@ OMP 插件使用 `Decoder="omp-response"`、`Version=1`。配方只允许 api、
 | 写批次 | 最多 32 KiB 未压缩帧字节 |
 | 每帧 payload | 最多 32 KiB；Data 最多 16 KiB |
 | 每流每方向未消费正文 | 协商值，默认 256 KiB |
-| 每会话每接收方向正文总预算 | 默认 4 MiB，配置上限 64 MiB |
+| 每会话每接收方向正文总预算 | 默认 64 MiB（256 × 256 KiB），配置上限 64 MiB |
 | server 同时接受的连接/握手 | 默认 16，可配置到 1024 |
 | 单用户同时隧道 | 默认 2；不超过 server 总连接上限，认证后检查 |
 
@@ -270,7 +270,7 @@ handler 的调用者持有输入请求，并负责在最终响应使用完后释
 
 `statusBuckets` 是对象，键固定为 `2xx`、`3xx`、`4xx`、`5xx`、`noResponse`，与顶层 `statusClasses` 顺序一致。`noResponse` 表示请求在收到响应头之前结束（连接失败、超时、隧道关闭或调用方中断）。对**本版本记录的请求**，`sum(statusBuckets) = succeeded + failed + canceled` 且 `sum(kinds) = requests - active` 恒成立。迁移进来的 v1/v2 历史行没有这些计数：此时 `headersLatency`、`statusBuckets`、`kinds`、`streamed`、`buffered` 一律输出 `null`（不是零对象），客户端必须显示为未知；只有该行在本版本记录过请求后，这些字段才变成实际计数。`kinds` 是对象，键固定为 `chat` 与 `completions`，对应 `/v1/chat/completions` 与 `/v1/completions` 两条路径，是路由而不是模型。`streamed` 与 `buffered` 按响应的 `IsStreaming` 元数据分组，不解析正文；只有确实收到响应头的请求才计入，`noResponse` 的请求既不算流式也不算缓冲，因此 `streamed + buffered = succeeded + failed + canceled - statusBuckets.noResponse`，而不是等于完成数。
 
-管理端的 `GET /status`（OMP 私有 Unix socket）只接受 `GET` 且不接受查询串，`POST` 与其他路径一律 404；应答上限 64 KiB，读取方按字节流限长，超出即整体丢弃并按“不可用”处理，绝不先整段读入内存。
+OMP 私有 Unix socket 暴露 `/status`（脱敏聚合摘要，应答上限 64 KiB）与 `/admin-status`（完整脱敏路由快照），两者均拒绝查询串与非空请求正文，非白名单路径一律 404。F# 桥接通过 `GET /admin-status` 按字节流限长 512 KiB 读取，超出即整体丢弃并按“不可用”处理，绝不先整段读入内存，校验后经管理监听器的 `GET /api/routing` 暴露。
 
 `peakActive` 是该用户历史上同时进行中的请求数的最高值，只升不降。`lastSeen` 是最近一次完成请求的 ISO 8601 时间，从未完成过请求时为 `null`。这些字段都以昵称行为单位公开，和累计计数一样不含任何标识信息。
 

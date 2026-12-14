@@ -13,8 +13,6 @@
 
 import {
   getExtensionProvider,
-  getHostModelSnapshot,
-  listCustomProviders,
   listExtensionProviders,
 } from "../shim/host-bridge.mjs";
 import { modelsDbPath, officialModels } from "./model-cache.mjs";
@@ -124,9 +122,9 @@ export class ModelCatalog {
     overrides = {},
     now = Date.now,
     agentDbPath = null,
-    hostSnapshot = getHostModelSnapshot,
+    hostSnapshot = () => [],
     extensionProviders = listExtensionProviders,
-    customProviders = listCustomProviders,
+    customProviders = () => [],
     extensionProvider = getExtensionProvider,
     isRouteModel = () => false,
   } = {}) {

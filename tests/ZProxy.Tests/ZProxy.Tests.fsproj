@@ -16,6 +16,7 @@
     <Compile Include="CommandTests.fs" />
     <Compile Include="HttpUtilsTests.fs" />
     <Compile Include="PluginTests.fs" />
+    <Compile Include="OmpForgeTests.fs" />
     <Compile Include="OmpMetadataTests.fs" />
     <Compile Include="OmpMetadataContractTests.fs" />
     <Compile Include="MeteringTests.fs" />

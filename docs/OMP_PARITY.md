@@ -1,6 +1,6 @@
 # OMP 兼容功能盘查与迁移边界
 
-本次把 zproxy 作为主程序，OMP 作为选配的 Bun 工作进程。远端运行真实的官方 OMP gateway，负责模型目录、请求构造、账户选择、刷新、共享健康状态和发请求。本地运行官方 OMP provider 的响应适配器，负责把上游原始流转换为 OpenAI 响应。旧 `omp-shims` 的 preload/runtime 不再加载；其中的路由引擎与宿主桥接已并入本仓库 `plugins/omp/router` 与 `plugins/omp/shim`，由本仓库维护。
+本次把 zproxy 作为主程序，OMP 作为选配的 Bun 工作进程。远端运行真实的官方 OMP gateway，负责模型目录、请求构造、账户选择、刷新、共享健康状态和发请求。本地运行官方 OMP provider 的响应适配器，负责把上游原始流转换为 OpenAI 响应。旧 `omp-shims` 的 preload/runtime 及全局拦截代码已清除，不再加载；共享原语、远端正交特性、本地解码管线、路由引擎与宿主兼容层已分层并入本仓库 `plugins/omp/lib`、`plugins/omp/features`、`plugins/omp/local`、`plugins/omp/router` 与 `plugins/omp/shim`，由本仓库维护。
 
 这不是把 13 个旧功能全部判定为“官方已经支持”。已经有官方实现的部分直接复用；仍然需要的策略留在相应边界；与加速目标冲突的旧行为明确退出，见下面逐项说明。
 
@@ -9,7 +9,7 @@
 | 项目 | 版本来源 | 依据 |
 | --- | --- | --- |
 | OMP | 构建时取 `oh-my-pi` 默认分支最新提交，实际 commit 写入 `bundle.json` | [官方源代码](https://github.com/can1357/oh-my-pi) |
-| 路由引擎 | 本仓库 `plugins/omp/router`、`plugins/omp/shim`（源自 omp-shims 2.0.0 快照，已重组并自维护） | [功能与默认配置](plugins/omp/shim/config.mjs) |
+| 路由引擎与共享层 | 本仓库 `plugins/omp/lib`、`plugins/omp/router`、`plugins/omp/shim`（源自 omp-shims 2.0.0 快照，已去死代码并分层自维护） | [功能与默认配置](../plugins/omp/shim/config.mjs) |
 | Bun | 构建时取官方最新发布版 | [Bun 发布](https://github.com/oven-sh/bun/releases) |
 
 构建取样最新上游源码，按唯一精确锚点幂等应用 gateway 交接补丁：锚点缺失或出现多次即构建失败并提示需要复核补丁语义，不会把旧补丁盲目套到重构后的文件上。补丁不复制 provider 解析器。[补丁实现](../plugins/omp/patch-upstream.mjs)
@@ -91,9 +91,9 @@ providers:
 
 ## 凭据边界、资源上限与可验证事项
 
-安全 recipe 只包含固定 API 枚举、公开 provider/model 名、输入类型、模型容量和少数已列举的解析兼容开关。F# 与 JS 两端拒绝未知字段、重复字段、控制字符和越界值。禁止 URL、header、API key、OAuth token、credential ID、账户快照和任意 options 包。recipe 最多 8 KiB，私有 IPC 的上下文 envelope 最多 64 KiB。[契约](../plugins/omp/contract.mjs)、[F# 校验](../src/ZProxy/OmpMetadata.fs)
+安全 recipe 只包含固定 API 枚举、公开 provider/model 名、输入类型和少数已列举的解析兼容开关（不包含 `contextWindow` / `maxTokens` 等容量配置）。F# 与 JS 两端拒绝未知字段、重复字段、控制字符和越界值。禁止 URL、header、API key、OAuth token、credential ID、账户快照和任意 options 包。recipe 最多 8 KiB，私有 IPC 的上下文 envelope 最多 64 KiB。[契约](../plugins/omp/contract.mjs)、[F# 校验](../src/ZProxy/OmpMetadata.fs)
 
-原请求最多 64 MiB，由本地 F# 保存到私有临时文件；关闭响应或取消请求会清理。普通 Bun 本地解析最多同时 4 路，每个原始响应最多 128 MiB，累计解码内容限 16 MiB。选配 reasoning 排序另有 16 MiB 上限。事件对象和最终 message 仍需要内存；这些限制不等于常数内存，也不代表已经测得某个固定的内存下降比例。
+原请求最多 64 MiB，由本地 F# 保存到私有临时文件；关闭响应或取消请求会清理。OMP 本地解析不额外限制并发，沿用隧道协商的并发流上限与流控；每个原始响应最多 128 MiB，累计解码内容限 16 MiB，选配 reasoning 排序另有 16 MiB 上限。事件对象和最终 message 仍需要内存；这些限制不等于常数内存，也不代表已经测得某个固定的内存下降比例。
 
 验证包括五类官方响应解析器的实际 wire fixture、reasoning 与工具参数、原 ID 恢复、Google signature、usage、错误与截断、取消、字节上限、严格 recipe、Copilot 跨协议工具历史、Kiro 官方存储调用、真实插件导入及初始化超时清理。私有 Unix HTTP 测试要求请求体尚未 EOF 时已经收到响应；`smoke-omp.py` 则用本地假上游启动真实 NativeAOT server/client 与两个 Bun worker，检查转换后的内容提前到达、并发请求、远端认证头、公开昵称统计、原始字节统计和子进程退出。
 

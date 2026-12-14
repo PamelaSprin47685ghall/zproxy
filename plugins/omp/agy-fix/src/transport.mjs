@@ -8,231 +8,33 @@
 //   2. Official public ACP `session/fork` (`unstable_forkSession`) on Happy Path 1B.
 //   3. Zero-garbage `prompt + tight retry-cancel` chunked ingestion on Fallback 2.
 
-import { createHash } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { readAgyConversationState } from "./agy-limits.mjs";
 import { CHUNK_BUDGET, REPLAY_SAFE_LIMIT, blocksTotalBytes, splitPromptBlocks } from "./chunker.mjs";
+import { createDemoter, injectSystemPrompt, isDemoterEnabled, stripSystemPrompt } from "./demoter.mjs";
 import {
-	createDemoter,
-	extractInbandToolPrompt,
-	hasInbandToolPrompt,
-	injectSystemPrompt,
-	isDemoterEnabled,
-	stripSystemPrompt,
-	systemBlockBytes,
-	wrapSystemPrompt,
-} from "./demoter.mjs";
+	ACCOUNT_DISABLED_NOTICE,
+	AGENT_NAME,
+	CANCEL_RETRY_MS,
+	ChunkIngestError,
+	ensureBridgeAgentDefinition,
+	ForkFallbackError,
+	INITIAL_CANCEL_DELAY_MS,
+	makeAccountDisabledError,
+	mergeSystemIntoChunks,
+	POST_INGEST_DRAIN_MS,
+	resolveRealAgyBinary,
+	RestoreFallbackError,
+	sendIngestChunk,
+	sleep,
+} from "./ingest.mjs";
+import { createSessionToolsTracker, MAX_KNOWN_SENTINELS } from "./session-tools-tracker.mjs";
 
-const AGENT_NAME = "bridge";
-const BRIDGE_AGENT_MD = `---
-name: bridge
-description: Host-provided system prompt and tools.
-mainAgent: true
-subagent: false
-tools: []
-inheritCustomizations: false
-excludeDefaultComponents: true
----
-`;
-
-const INITIAL_CANCEL_DELAY_MS = 25;
-const CANCEL_RETRY_MS = 50;
-const POST_INGEST_DRAIN_MS = 30;
-const INGEST_CHUNK_TIMEOUT_MS = 30_000;
-const ACCOUNT_DISABLED_NOTICE =
-	/^\s*⚠\uFE0F?\s*This service has been disabled in this account for violation of Terms of Service\b/i;
-
-function makeAccountDisabledError(detail, ProviderHttpError) {
-	const clean = String(detail ?? "This service has been disabled in this account").trim();
-	const msg = `Antigravity CLI account disabled (403): ${clean}`;
-	if (typeof ProviderHttpError === "function") {
-		return new ProviderHttpError(msg, 403, { code: "ACCOUNT_DISABLED" });
-	}
-	return Object.assign(new Error(msg), { name: "ProviderHttpError", status: 403, code: "ACCOUNT_DISABLED" });
-}
-
-export class ForkFallbackError extends Error {
-	constructor(message, cause) {
-		super(message, cause ? { cause } : undefined);
-		this.name = "ForkFallbackError";
-	}
-}
-
-export class RestoreFallbackError extends Error {
-	constructor(message, cause) {
-		super(message, cause ? { cause } : undefined);
-		this.name = "RestoreFallbackError";
-	}
-}
-
-export class ChunkIngestError extends Error {
-	constructor(message, cause) {
-		super(message, cause ? { cause } : undefined);
-		this.name = "ChunkIngestError";
-	}
-}
-
-/**
- * Resolve the real agy executable.
- * - If PI_AGY_PATH is unset, delegates to omp's resolveAgyBinary().
- * - If PI_AGY_PATH points to an external `agy-shim` binary, bypasses the shim
- *   directly to AGY_SHIM_REAL or omp's managed agy release (no redundant
- *   subprocess, and no double-demotion).
- * - If PI_AGY_PATH points to any other custom executable, respects it verbatim.
- */
-export async function resolveRealAgyBinary(
-	{ resolveAgyBinary, ensureAgyInstalled, agyGeminiDir },
-	env = process.env,
-) {
-	const override = env?.PI_AGY_PATH;
-	const isExternalShim =
-		typeof override === "string" &&
-		override.trim() !== "" &&
-		/^agy-shim(?:\.exe)?$/i.test(path.basename(override.trim()));
-
-	if (isExternalShim && isDemoterEnabled(env)) {
-		if (typeof env.AGY_SHIM_REAL === "string" && env.AGY_SHIM_REAL.trim() !== "") {
-			return env.AGY_SHIM_REAL.trim();
-		}
-		if (typeof ensureAgyInstalled === "function" && typeof agyGeminiDir === "function") {
-			const binDir = path.join(path.dirname(agyGeminiDir()), "bin");
-			return ensureAgyInstalled(binDir);
-		}
-	}
-	return resolveAgyBinary();
-}
-
-async function ensureBridgeAgentDefinition(geminiDir) {
-	const target = path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`);
-	try {
-		if (fs.existsSync(target) && fs.readFileSync(target, "utf8") === BRIDGE_AGENT_MD) return;
-	} catch {
-		// Re-write below.
-	}
-	await fs.promises.mkdir(path.dirname(target), { recursive: true });
-	await fs.promises.writeFile(target, BRIDGE_AGENT_MD, "utf8");
-}
-
-function sleep(ms) {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Push one pre-chunk into `sessionId` via `prompt` + controlled `cancel`
- * retries until `prompt` settles with `stopReason: "cancelled"` and zero
- * assistant/thought output bytes. Uses paced awaited cancels so agy's stdin
- * pipe never accumulates stale in-flight `session/cancel` notifications.
- */
-export async function sendIngestChunk(
-	rawConnection,
-	sessionId,
-	blocks,
-	controller,
-	{
-		initialDelayMs = INITIAL_CANCEL_DELAY_MS,
-		retryMs = CANCEL_RETRY_MS,
-		timeoutMs = INGEST_CHUNK_TIMEOUT_MS,
-		signal = null,
-		transportId = null,
-		ProviderHttpError = null,
-	} = {},
-) {
-	if (signal?.aborted) {
-		throw new ChunkIngestError("Chunk ingestion aborted before send");
-	}
-	let settled = false;
-	const cancelOnce = async () => {
-		try {
-			await rawConnection.cancel({ sessionId });
-		} catch {
-			// Best-effort cancel.
-		}
-	};
-	const cancelNow = () => {
-		void cancelOnce();
-	};
-
-	controller.beginIngest(cancelNow, transportId);
-	let timer = null;
-	let onAbort = null;
-	try {
-		const promptPromise = Promise.resolve(rawConnection.prompt({ sessionId, prompt: blocks })).finally(() => {
-			settled = true;
-		});
-		// Prevent unhandled rejection if timeout/abort wins the race before prompt settles.
-		promptPromise.catch(() => undefined);
-
-		const guardPromise = new Promise((_, reject) => {
-			timer = setTimeout(() => {
-				settled = true;
-				cancelNow();
-				reject(new ChunkIngestError(`Chunk ingestion timed out after ${timeoutMs}ms`));
-			}, timeoutMs);
-			if (signal) {
-				onAbort = () => {
-					settled = true;
-					cancelNow();
-					reject(new ChunkIngestError("Chunk ingestion aborted"));
-				};
-				if (signal.aborted) {
-					onAbort();
-				} else {
-					signal.addEventListener("abort", onAbort, { once: true });
-				}
-			}
-		});
-
-		const deadline = Date.now() + timeoutMs;
-		const nudger = (async () => {
-			await sleep(initialDelayMs);
-			while (!settled) {
-				if (signal?.aborted || Date.now() > deadline) {
-					await cancelOnce();
-					break;
-				}
-				await cancelOnce();
-				if (settled) break;
-				await sleep(retryMs);
-			}
-		})();
-
-		const response = await Promise.race([promptPromise, guardPromise]);
-		settled = true;
-		await nudger;
-
-		if (signal?.aborted) {
-			throw new ChunkIngestError("Chunk ingestion aborted");
-		}
-		const disabled = controller.consumeDisabledAccountNotice?.();
-		if (disabled) {
-			throw makeAccountDisabledError(disabled, ProviderHttpError);
-		}
-		if (response?.stopReason !== "cancelled") {
-			throw new ChunkIngestError(
-				`Expected cancelled stopReason during prefix ingestion, got ${String(response?.stopReason)}`,
-			);
-		}
-		if (controller.sawIngestOutput()) {
-			throw new ChunkIngestError("Unexpected assistant output emitted during prefix ingestion");
-		}
-		return response;
-	} finally {
-		settled = true;
-		clearTimeout(timer);
-		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-		controller.endIngest(transportId);
-	}
-}
-
-const MAX_KNOWN_SENTINELS = 64;
-const PROACTIVE_REINJECT_MARGIN_TOKENS = 8_192;
-const USAGE_DROP_MIN_PREVIOUS_TOKENS = 100_000;
-const USAGE_DROP_RATIO = 0.5;
-
-function sha256Text(text) {
-	return createHash("sha256").update(text).digest("hex");
-}
+export {
+	ChunkIngestError,
+	ForkFallbackError,
+	resolveRealAgyBinary,
+	RestoreFallbackError,
+	sendIngestChunk,
+};
 
 export function createTransportController({
 	demoter = null,
@@ -252,8 +54,6 @@ export function createTransportController({
 	let activeStepTurnDirective = "";
 	const knownSentinels = new Set();
 
-	const sessionToolsState = new Map();
-
 	// Per-transport runtime state: scoped to the active subprocess so closing
 	// a retiring process never wipes armed step intent or a newer process.
 	let ingesting = false;
@@ -266,41 +66,12 @@ export function createTransportController({
 	let disabledAccountNotice = null;
 
 	const activeDemoter = demoter ?? createDemoter({ enabled: isDemoterEnabled() });
-
-	function ensureSessionToolsRecord(sessionId) {
-		if (typeof sessionId !== "string" || !sessionId) return null;
-		let rec = sessionToolsState.get(sessionId);
-		if (!rec) {
-			rec = {
-				system: null,
-				hasInbandTools: false,
-				toolsHash: null,
-				lastInjectedToolsHash: null,
-				lastInjectedStepIdx: 0,
-				lastContextTokens: 0,
-				maxTokenLimit: undefined,
-				usageDropped: false,
-				proactiveInjectedAtTokens: 0,
-			};
-			sessionToolsState.set(sessionId, rec);
-			while (sessionToolsState.size > MAX_KNOWN_SENTINELS) {
-				const oldest = sessionToolsState.keys().next().value;
-				if (oldest === undefined) break;
-				sessionToolsState.delete(oldest);
-			}
-		}
-		return rec;
-	}
-
-	function readStoreState(sessionId) {
-		if (typeof resolveStorePath !== "function" || typeof sessionId !== "string" || !sessionId) return null;
-		try {
-			const storePath = resolveStorePath(sessionId);
-			return storePath ? readAgyConversationState(storePath) : null;
-		} catch {
-			return null;
-		}
-	}
+	const toolsTracker = createSessionToolsTracker({
+		demoter: activeDemoter,
+		resolveStorePath,
+		resolveModelLimit,
+		log,
+	});
 
 	return {
 		demoter: activeDemoter,
@@ -323,119 +94,19 @@ export function createTransportController({
 			return directive || null;
 		},
 
-		recordSessionSystem(sessionId, filteredSystem, { injectedNow = false } = {}) {
-			const rec = ensureSessionToolsRecord(sessionId);
-			if (!rec) return;
-			if (typeof filteredSystem === "string" && filteredSystem.trim().length > 0) {
-				rec.system = filteredSystem;
-				const toolsBlock = extractInbandToolPrompt(filteredSystem);
-				rec.hasInbandTools = toolsBlock !== undefined;
-				rec.toolsHash = toolsBlock !== undefined ? sha256Text(toolsBlock) : null;
-			} else if (injectedNow) {
-				rec.system = null;
-				rec.hasInbandTools = false;
-				rec.toolsHash = null;
-			}
-			if (injectedNow) {
-				rec.lastInjectedToolsHash = rec.toolsHash;
-				rec.lastInjectedStepIdx = 0;
-				rec.lastContextTokens = 0;
-				rec.usageDropped = false;
-				rec.proactiveInjectedAtTokens = 0;
-			} else if (rec.lastInjectedToolsHash === null && rec.toolsHash !== null) {
-				rec.lastInjectedToolsHash = rec.toolsHash;
-			}
+		recordSessionSystem(sessionId, filteredSystem, options) {
+			toolsTracker.recordSessionSystem(sessionId, filteredSystem, options);
 		},
 
 		noteSessionLimit(sessionId, maxTokenLimit) {
-			if (typeof maxTokenLimit !== "number" || !Number.isSafeInteger(maxTokenLimit) || maxTokenLimit <= 0) return;
-			const rec = ensureSessionToolsRecord(sessionId);
-			if (rec) rec.maxTokenLimit = maxTokenLimit;
+			toolsTracker.noteSessionLimit(sessionId, maxTokenLimit);
 		},
 
 		consumeReinjectSystem(sessionId, promptBlocks) {
-			if (!activeDemoter.enabled || typeof sessionId !== "string" || !sessionId) return null;
-			const rec = ensureSessionToolsRecord(sessionId);
-			if (!rec) return null;
-
-			if (activeStepRawSystem) {
-				const refreshed = activeDemoter.filterRawSystem?.(activeStepRawSystem);
-				const toolsBlock = typeof refreshed === "string" ? extractInbandToolPrompt(refreshed) : undefined;
-				if (toolsBlock !== undefined) {
-					rec.system = refreshed;
-					rec.hasInbandTools = true;
-					rec.toolsHash = sha256Text(toolsBlock);
-				}
-			}
-			if (!rec.hasInbandTools || !rec.system) return null;
-
-			const dbState = readStoreState(sessionId);
-			if (dbState?.maxTokenLimit) {
-				rec.maxTokenLimit = dbState.maxTokenLimit;
-			}
-
-			// 0. Dynamic toolset change mid-session (e.g. MCP mount/unmount or client updated tools[]).
-			if (rec.toolsHash && rec.lastInjectedToolsHash && rec.toolsHash !== rec.lastInjectedToolsHash) {
-				rec.lastInjectedToolsHash = rec.toolsHash;
-				if (dbState && typeof dbState.maxStepIdx === "number" && dbState.maxStepIdx >= 0) {
-					rec.lastInjectedStepIdx = Math.max(rec.lastInjectedStepIdx, dbState.maxStepIdx + 1);
-				}
-				rec.usageDropped = false;
-				log?.(`session/prompt re-injected <developer> XML tools after toolset update (session=${sessionId})`);
-				return rec.system;
-			}
-
-			// 1. Authoritative SQLite detection: agy inserted CORTEX_STEP_TYPE_CHECKPOINT (step_type = 23).
-			if (
-				dbState &&
-				typeof dbState.maxCheckpointStepIdx === "number" &&
-				dbState.maxCheckpointStepIdx >= rec.lastInjectedStepIdx
-			) {
-				rec.lastInjectedStepIdx = Math.max(dbState.maxStepIdx, dbState.maxCheckpointStepIdx) + 1;
-				rec.lastInjectedToolsHash = rec.toolsHash;
-				rec.usageDropped = false;
-				rec.proactiveInjectedAtTokens = 0;
-				log?.(
-					`session/prompt re-injected <developer> XML tools after agy checkpoint (session=${sessionId}, ckptIdx=${dbState.maxCheckpointStepIdx})`,
-				);
-				return rec.system;
-			}
-
-			// 2. Fallback ACP usage_update drop detection (for mocked / non-SQLite stores).
-			if (rec.usageDropped) {
-				rec.usageDropped = false;
-				rec.proactiveInjectedAtTokens = 0;
-				rec.lastInjectedToolsHash = rec.toolsHash;
-				log?.(`session/prompt re-injected <developer> XML tools after usage drop (session=${sessionId})`);
-				return rec.system;
-			}
-
-			// 3. Proactive same-turn protection near agy's exact `max_token_limit`.
-			const limit =
-				rec.maxTokenLimit ??
-				(typeof resolveModelLimit === "function" && activeStepModel
-					? resolveModelLimit(activeStepModel.provider, activeStepModel.id)
-					: undefined);
-			const currentTokens = Math.max(rec.lastContextTokens, dbState?.usedTokens ?? 0);
-			if (typeof limit === "number" && limit > 0 && currentTokens > 0) {
-				const estPromptTokens = Math.ceil(blocksTotalBytes(promptBlocks) / 3);
-				if (
-					currentTokens + estPromptTokens >= limit - PROACTIVE_REINJECT_MARGIN_TOKENS &&
-					rec.proactiveInjectedAtTokens < currentTokens
-				) {
-					rec.proactiveInjectedAtTokens = currentTokens;
-					rec.lastInjectedToolsHash = rec.toolsHash;
-					if (dbState && typeof dbState.maxStepIdx === "number" && dbState.maxStepIdx >= 0) {
-						rec.lastInjectedStepIdx = Math.max(rec.lastInjectedStepIdx, dbState.maxStepIdx + 1);
-					}
-					log?.(
-						`session/prompt proactively embedded <developer> XML tools near agy limit (session=${sessionId}, tokens=${currentTokens}+~${estPromptTokens}, limit=${limit})`,
-					);
-					return rec.system;
-				}
-			}
-
-			return null;
+			return toolsTracker.consumeReinjectSystem(sessionId, promptBlocks, {
+				rawSystem: activeStepRawSystem,
+				model: activeStepModel,
+			});
 		},
 
 		getStepSignal() {
@@ -546,24 +217,12 @@ export function createTransportController({
 		/**
 		 * Inspect a live-turn update. Returns true to suppress standalone
 		 * Google ToS account-disabled banners on the first VISIBLE content
-		 * chunk (even if reasoning/thinking chunks preceded it) so they surface
-		 * as HTTP 403 instead of leaking as HTTP 200 chat output.
+		 * chunk so they surface as HTTP 403 instead of leaking as HTTP 200 chat output.
 		 */
 		noteTurnUpdate(update, sessionId = null) {
 			const kind = update?.sessionUpdate;
 			if (kind === "usage_update" && typeof update?.used === "number" && Number.isFinite(update.used)) {
-				const rec = ensureSessionToolsRecord(sessionId);
-				if (rec) {
-					if (
-						rec.lastContextTokens >= USAGE_DROP_MIN_PREVIOUS_TOKENS &&
-						update.used > 0 &&
-						update.used < rec.lastContextTokens * USAGE_DROP_RATIO
-					) {
-						rec.usageDropped = true;
-						rec.proactiveInjectedAtTokens = 0;
-					}
-					rec.lastContextTokens = update.used;
-				}
+				toolsTracker.noteUsageUpdate(sessionId, update.used);
 				return false;
 			}
 			if (kind === "tool_call") {
@@ -609,19 +268,11 @@ export function createTransportController({
 			return inFlightPrompts > 0;
 		},
 
-		/**
-		 * Clean up per-transport state when a retiring agy subprocess closes.
-		 * Preserves step-level armed intent (`chunkedSend`, `forkSourceId`,
-		 * `expectRestore`, `activeStepSignal`) so `innerHost.#stopProcess()`
-		 * during `#abandonTurn()` / `#startProcess()` / `#loadConversation()`
-		 * never wipes the current step's armed plan before the replacement
-		 * subprocess consumes it.
-		 */
 		onTransportClose(transportId = null, ownedSessionIds = null) {
 			if (ownedSessionIds) {
 				for (const sessionId of ownedSessionIds) {
 					activeDemoter.onCloseSession(sessionId);
-					sessionToolsState.delete(sessionId);
+					toolsTracker.onCloseSession(sessionId);
 				}
 			}
 			if (transportId === null || activeIngestTransport === transportId) {
@@ -639,7 +290,7 @@ export function createTransportController({
 		},
 
 		onCloseSession(sessionId) {
-			if (typeof sessionId === "string") sessionToolsState.delete(sessionId);
+			toolsTracker.onCloseSession(sessionId);
 		},
 
 		reset() {
@@ -654,32 +305,14 @@ export function createTransportController({
 			activePromptTransport = null;
 			sawVisibleOutput = false;
 			disabledAccountNotice = null;
-			sessionToolsState.clear();
+			toolsTracker.clear();
 		},
 	};
 }
 
-function mergeSystemIntoChunks(prefixChunks, systemText, maxChunkBytes = CHUNK_BUDGET) {
-	if (!systemText) return prefixChunks;
-	const sysBytes = systemBlockBytes(systemText);
-	if (Array.isArray(prefixChunks) && prefixChunks.length > 0) {
-		const firstBytes = blocksTotalBytes(prefixChunks[0]);
-		if (sysBytes + firstBytes <= maxChunkBytes) {
-			return [injectSystemPrompt(prefixChunks[0], systemText), ...prefixChunks.slice(1)];
-		}
-	}
-	const sysBlock = { type: "text", text: wrapSystemPrompt(systemText) };
-	const sysSplit = splitPromptBlocks([sysBlock], maxChunkBytes);
-	const sysChunks = sysSplit.chunked ? [...sysSplit.prefixChunks, sysSplit.finalBlocks] : [sysSplit.finalBlocks];
-	return Array.isArray(prefixChunks) && prefixChunks.length > 0 ? [...sysChunks, ...prefixChunks] : sysChunks;
-}
-
 /**
- * Wrap an ACP ClientSideConnection with:
- * - system-prompt demotion (1:1 agy-shim replacement),
- * - official ACP `session/fork` when controller is armed for Happy Path 1B,
- * - zero-garbage `prompt + retry-cancel` chunked ingestion on Fallback 2 or
- *   oversized single prompts.
+ * Wrap an ACP ClientSideConnection with system-prompt demotion, official
+ * ACP `session/fork`, and zero-garbage chunked ingestion.
  */
 export function wrapAcpConnection(
 	rawConnection,
@@ -699,8 +332,6 @@ export function wrapAcpConnection(
 	async function drainAfterIngest(sessionId) {
 		const lastCfg = lastConfigBySession.get(sessionId);
 		if (lastCfg && typeof rawConnection.setSessionConfigOption === "function") {
-			// FIFO RPC round-trip barrier: guarantees agy has already drained every
-			// earlier `session/cancel` notification from stdin before final prompt runs.
 			try {
 				await rawConnection.setSessionConfigOption(lastCfg);
 			} catch {
@@ -876,8 +507,6 @@ export function wrapAcpConnection(
 			const withSystem = effectiveSystem ? injectSystemPrompt(promptBlocks, effectiveSystem) : promptBlocks;
 			const combined = appendTurnDirective(withSystem);
 
-			// Safety net: if a fresh/idle prompt (including demoted system prompt)
-			// exceeds REPLAY_SAFE_LIMIT, chunk it cleanly without touching parked steers.
 			if (!controller.hasInFlightPrompt() && blocksTotalBytes(combined) > REPLAY_SAFE_LIMIT) {
 				const split = splitPromptBlocks(combined, CHUNK_BUDGET);
 				if (split.chunked) {
@@ -933,9 +562,6 @@ export function createEnhancedStartTransport(ompApi, controller, env = process.e
 				controller.tipRegistry?.invalidate?.(callerId);
 			}
 			const result = await options.onCall(name, args, callerId);
-			// Only invalidate on return when the agy process is still alive to
-			// receive the tool response; if Esc/close killed agy while parked,
-			// the on-disk DB tip did not advance.
 			if (!closed && typeof callerId === "string" && callerId) {
 				controller.tipRegistry?.invalidate?.(callerId);
 			}

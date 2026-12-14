@@ -1,5 +1,6 @@
 // Google can split one generation into authenticated segments. Keep that control loop remote.
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { parseSseFrame } from "./lib/sse.mjs";
 import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 const MAX_EVENT = 1048576;
@@ -50,8 +51,7 @@ async function* events(body, signal) {
 }
 
 function eventValue(bytes) {
-  const data = bytes.toString("utf8").split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-  try { return JSON.parse(data); } catch { return undefined; }
+  return parseSseFrame(bytes.toString("utf8")).json();
 }
 
 function sumUsage(earlier, segment) {

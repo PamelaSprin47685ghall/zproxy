@@ -50,7 +50,7 @@ python3 scripts/smoke-native.py --binary artifacts/linux-x64/ZProxy
 
 ### 可选 OMP 与 AppImage
 
-重插件不固定上游版本：每次准备构建时，`scripts/prepare-omp.py` 取样 OMP 的默认分支最新提交，并从官方源取最新的 Bun、native addon 与 AppImage 工具。进程内 `agy-fix` 补丁（`plugins/omp/agy-fix`）随本仓库维护，不随上游取样。路由引擎与宿主桥接（`plugins/omp/router`、`plugins/omp/shim`）由本仓库维护，来源与许可见 [NOTICE-shims.md](plugins/omp/NOTICE-shims.md)。交接补丁按唯一精确锚点幂等应用，上游一移动就重新校验语义，不会默默套用失效补丁。npm 依赖树随取样源码重新解析，`bun.lock` 在构建时重生成。没有下载摘要固定表；产物把本次实际的 OMP commit、Bun 版本、worker 与 addon 摘要写入随包的 `bundle.json`，供事后追溯。同一份源码重跑构建结果不变，不同日期取样得到不同上游版本，这是预期行为。
+重插件不固定上游版本：每次准备构建时，`scripts/prepare-omp.py` 取样 OMP 的默认分支最新提交，并从官方源取最新的 Bun、native addon 与 AppImage 工具。进程内 `agy-fix` 补丁（`plugins/omp/agy-fix`）随本仓库维护，不随上游取样。共享原语、远端特性、本地解码管线、路由引擎与宿主桥接（`plugins/omp/lib`、`plugins/omp/features`、`plugins/omp/local`、`plugins/omp/router`、`plugins/omp/shim`）均由本仓库维护，来源与许可见 [NOTICE-shims.md](plugins/omp/NOTICE-shims.md)。交接补丁按唯一精确锚点幂等应用，上游一移动就重新校验语义，不会默默套用失效补丁。npm 依赖树随取样源码重新解析，`bun.lock` 在构建时重生成。没有下载摘要固定表；产物把本次实际的 OMP commit、Bun 版本、worker 与 addon 摘要写入随包的 `bundle.json`，供事后追溯。同一份源码重跑构建结果不变，不同日期取样得到不同上游版本，这是预期行为。
 
 在已有 NativeAOT 产物基础上，使用 Python 3.11 或更新版本：
 
@@ -295,14 +295,14 @@ OMP 的 `/v1/completions` 是 text prompt 到 chat 的兼容入口：只接受�
 | --- | --- | --- |
 | `--upload-window-log` | `23` | `10..23`；上行 Zstd 窗口为 `2^N` 字节，默认 8 MiB |
 | `--download-window-log` | `20` | `10..23`；下行 Zstd 窗口默认 1 MiB |
-| `--max-streams` | `16` | `1..256`；每条隧道的同时请求数 |
+| `--max-streams` | `256` | `1..256`；每条隧道的同时请求数 |
 | `--stream-window-bytes` | `262144` | `16384..4194304`；每流每接收方向尚未消费的正文额度 |
 
-`max-streams × stream-window-bytes` 必须不超过 **64 MiB**。默认 `16 × 256 KiB = 4 MiB` 是每条隧道、每个接收方向的正文预算。接收端消费正文后归还额度，发送端没有额度时等待，不先塞入公共数据队列。Data 帧最多 16 KiB，控制消息优先，慢消费者不会占住公共接收循环。
+`max-streams × stream-window-bytes` 必须不超过 **64 MiB**。默认 `256 × 256 KiB = 64 MiB` 是每条隧道、每个接收方向的正文预算。接收端消费正文后归还额度，发送端没有额度时等待，不先塞入公共数据队列。Data 帧最多 16 KiB，控制消息优先，慢消费者不会占住公共接收循环。
 
 窗口与队列限制不等于进程 RSS 上限。Zstd 上下文、HTTP/TLS 连接池、管道分段及程序本身另占内存；同时隧道数量会增加这些开销。
 
-启用 OMP 后还要计算独立 Bun 进程和模型解析器的内存。原请求在本机以私有临时文件保留供解码使用，上限 64 MiB；远端 JSON 请求默认上限 16 MiB，可在配置中调到至多 64 MiB。OMP 本地解析不额外限制并发，沿用隧道协商得到的并发流上限与流控；单个原始响应上限 128 MiB。请求和非流式结果仍会在 JS 中形成对象。选配 AG codec 按需增加 Go 进程，不设 AG 固定并发上限；每个原始响应仍限 128 MiB，累计解码内容和排序缓冲分别限 16 MiB。以上是输入和资源边界，不是承诺固定 RSS。
+启用 OMP 后还要计算独立 Bun 进程和模型解析器的内存。原请求在本机以私有临时文件保留供解码使用，上限 64 MiB；远端 JSON 请求默认上限 16 MiB，可在配置中调到至多 64 MiB。OMP 本地解析不额外限制并发，沿用隧道协商得到的并发流上限与流控；单个原始响应上限 128 MiB，累计解码内容和排序缓冲分别限 16 MiB。请求和非流式结果仍会在 JS 中形成对象。远端按需派生官方 `agy` ACP 子进程与可选 `zproxy-gemini-web` 静态 Go worker，具体并发与超时由对应提供方配置约束。以上是输入和资源边界，不是承诺固定 RSS。
 
 | 参数 | 角色 | 默认值 | 含义 |
 | --- | --- | --- | --- |

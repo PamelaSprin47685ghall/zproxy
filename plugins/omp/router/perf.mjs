@@ -12,7 +12,7 @@
 // counted separately, never averaged into the complete mean. A bucket written
 // before the split existed is "legacy mixed" and is excluded from both.
 
-import { rebuildResponse, streamingHeaders } from "../shim/sse.mjs";
+import { rebuildResponse, streamingHeaders } from "../lib/sse.mjs";
 
 export const PERF_WINDOW_MINUTES = 30;
 const PERF_MINUTE_MS = 60_000;

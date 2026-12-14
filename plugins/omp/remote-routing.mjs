@@ -5,13 +5,16 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createRemoteAccounts } from "./remote-accounts.mjs";
+import { packDecodeResponse as packRoutingResponse, unpackDecodeResponse as unpackRoutingResponse } from "./lib/decode-frame.mjs";
+import { quotaWording } from "./lib/errors.mjs";
+import { dropPrivateHeaders, PRIVATE_HEADERS } from "./lib/headers.mjs";
 import { loadConfig } from "./shim/config.mjs";
 import { clearProviderBlocks } from "./shim/credentials.mjs";
 import { activePin } from "./shim/contracts.mjs";
 import { readJson } from "./shim/inbound.mjs";
 import { AdmissionControl } from "./router/admission.mjs";
 import { PrefixAffinity } from "./router/affinity.mjs";
-import { currentAttempt, quotaWording } from "./router/attempt.mjs";
+import { currentAttempt } from "./router/attempt.mjs";
 import { InFlightTracker } from "./router/capacity.mjs";
 import { ModelCatalog } from "./router/catalog.mjs";
 import { disallowedClientModelRequest, forbiddenModelResponse } from "./router/client-model-policy.mjs";
@@ -29,9 +32,9 @@ import { LazyRouter } from "./router/router.mjs";
 import { StateStore } from "./router/state-store.mjs";
 import { AccountDirectory } from "./router/tiers.mjs";
 
-const PRIVATE_METADATA = "x-zproxy-private-metadata";
-const PRIVATE_PROBE = "x-zproxy-private-probe";
-const utf8 = new TextEncoder();
+const PRIVATE_PROBE = PRIVATE_HEADERS.PRIVATE_PROBE;
+
+export { dropPrivateHeaders, packRoutingResponse, unpackRoutingResponse };
 
 export const AG_PROVIDER = "antigravity-cli";
 
@@ -44,6 +47,8 @@ export const AG_PROVIDER = "antigravity-cli";
  * permanent exclusion: the upstream can let the account back in.
  */
 const ACCOUNT_COOLDOWN_MS = 30 * 60_000;
+const ACCOUNT_COOLDOWN_SWEEP_MS = 10 * 60_000;
+const ACCOUNT_COOLDOWN_AUTO_SWEEP_THRESHOLD = 256;
 
 /**
  * Accounts the upstream refused as a whole, keyed `${provider}/${account}`.
@@ -53,7 +58,7 @@ const ACCOUNT_COOLDOWN_MS = 30 * 60_000;
  * it says the account may not be used at all, so selecting it for any model
  * would spend another request on the same refusal.
  */
-export function createAccountCooldowns({ now = Date.now } = {}) {
+export function createAccountCooldowns({ now = Date.now, autoSweepThreshold = ACCOUNT_COOLDOWN_AUTO_SWEEP_THRESHOLD } = {}) {
   const until = new Map();
   const live = (key, at) => {
     const deadline = until.get(key);
@@ -62,12 +67,16 @@ export function createAccountCooldowns({ now = Date.now } = {}) {
     until.delete(key);
     return false;
   };
+  const sweepAt = (at) => {
+    for (const key of [...until.keys()]) live(key, at);
+  };
   return {
     /** Bench one account for the standard interval. */
     block(provider, account, durationMs = ACCOUNT_COOLDOWN_MS) {
       if (account === undefined || account === null) return;
       const key = `${provider}/${account}`;
       const at = now();
+      if (until.size >= autoSweepThreshold) sweepAt(at);
       // Extend, never shorten: a later refusal of the same account restarts
       // the interval, and a shorter one cannot cut it.
       const deadline = at + Math.max(1, durationMs);
@@ -80,8 +89,11 @@ export function createAccountCooldowns({ now = Date.now } = {}) {
     },
     /** Drop every expired entry, so the map cannot grow without bound. */
     sweep() {
-      const at = now();
-      for (const key of [...until.keys()]) live(key, at);
+      sweepAt(now());
+    },
+    /** Current number of tracked entries. */
+    size() {
+      return until.size;
     },
   };
 }
@@ -165,107 +177,6 @@ export function prioritizeDirectAccounts(candidates, model, credentials, now = D
     return identity !== undefined && Object.hasOwn(model.accountAccess, identity);
   }).map((candidate, index) => ({ candidate, index, priority: priority(candidate) }))
     .sort((a, b) => a.priority - b.priority || a.index - b.index).map(row => row.candidate);
-}
-
-// The policy sees raw bytes for bounded usage and timing. It never sees the
-// binary metadata prefix, which would corrupt SSE scans and first-byte timing.
-export async function unpackRoutingResponse(response) {
-  if (response.headers.get("x-zproxy-decode") !== "1") return response;
-  const reader = response.body.getReader();
-  let pending = new Uint8Array();
-  async function take(length) {
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    while (offset < length) {
-      if (!pending.byteLength) {
-        const item = await reader.read();
-        if (item.done) throw new Error("The raw metadata prefix is incomplete.");
-        pending = item.value;
-      }
-      const count = Math.min(length - offset, pending.byteLength);
-      bytes.set(pending.subarray(0, count), offset);
-      pending = pending.subarray(count);
-      offset += count;
-    }
-    return bytes;
-  }
-  try {
-    const prefix = await take(4);
-    const length = new DataView(prefix.buffer).getUint32(0);
-    if (!length || length > 16384) throw new Error("The raw metadata prefix exceeds its limit.");
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(await take(length));
-    const metadata = JSON.parse(text);
-    if (metadata.decoder !== "omp-response" || metadata.version !== 2) throw new Error("Unknown raw decoder.");
-    const headers = new Headers(response.headers);
-    headers.set(PRIVATE_METADATA, Buffer.from(text, "utf8").toString("base64url"));
-    return new Response(new ReadableStream({
-      async pull(target) {
-        if (pending.byteLength) { const next = pending; pending = new Uint8Array(); target.enqueue(next); return; }
-        try {
-          const item = await reader.read();
-          if (item.done) { reader.releaseLock(); target.close(); }
-          else target.enqueue(item.value);
-        } catch (error) { reader.releaseLock(); target.error(error); }
-      },
-      async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
-    }, { highWaterMark: 0 }), { status: response.status, headers });
-  } catch (error) {
-    try { await reader.cancel(error); } finally { reader.releaseLock(); }
-    throw error;
-  }
-}
-
-/** The private response headers this process may set and never forwards. */
-const PRIVATE_RESPONSE_HEADERS = Object.freeze(["x-zproxy-refusal"]);
-
-/**
- * Copy one response without the private response headers.
- *
- * The refusal classification is read inside the routing layer only. Every
- * answer that leaves that layer passes here first, so no public response can
- * carry it, whichever path produced the response.
- */
-export function dropPrivateHeaders(response) {
-  if (!response?.headers) return response;
-  if (!PRIVATE_RESPONSE_HEADERS.some(name => response.headers.has(name))) return response;
-  const headers = new Headers(response.headers);
-  for (const name of PRIVATE_RESPONSE_HEADERS) headers.delete(name);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
-
-export async function packRoutingResponse(response, publicModel) {
-  const text = response.headers.get(PRIVATE_METADATA);
-  if (!text) return response;
-  let bytes;
-  try {
-    const metadata = JSON.parse(Buffer.from(text, "base64url").toString("utf8"));
-    metadata.modelAlias = typeof publicModel === "string" && utf8.encode(publicModel).byteLength <= 128
-      && !/[\u0000-\u001f\u007f-\u009f]/u.test(publicModel) ? publicModel : "";
-    bytes = utf8.encode(JSON.stringify(metadata));
-    if (bytes.byteLength > 16384) throw new Error("The raw metadata prefix exceeds its limit.");
-  } catch (error) {
-    await response.body?.cancel(error);
-    throw error;
-  }
-  const prefix = new Uint8Array(4 + bytes.byteLength);
-  new DataView(prefix.buffer).setUint32(0, bytes.byteLength);
-  prefix.set(bytes, 4);
-  const headers = new Headers(response.headers);
-  headers.delete(PRIVATE_METADATA);
-  headers.delete("content-length");
-  const reader = response.body.getReader();
-  let initial = true;
-  return new Response(new ReadableStream({
-    async pull(target) {
-      if (initial) { initial = false; target.enqueue(prefix); return; }
-      try {
-        const item = await reader.read();
-        if (item.done) { reader.releaseLock(); target.close(); }
-        else target.enqueue(item.value);
-      } catch (error) { reader.releaseLock(); target.error(error); }
-    },
-    async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
-  }, { highWaterMark: 0 }), { status: response.status, headers });
 }
 
 export async function createRemoteRouting({ config, storage, registry, dispatch, resolveModel }) {
@@ -394,7 +305,10 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
   // The first compile ran before this router existed, so its plan and hidden set
   // never reached it. Compile once more now; later compiles update it in place.
   installPolicy();
+  const cooldownSweepTimer = setInterval(() => accountCooldowns.sweep(), ACCOUNT_COOLDOWN_SWEEP_MS);
+  cooldownSweepTimer.unref?.();
   const close = async () => {
+    clearInterval(cooldownSweepTimer);
     router.dispose();
     accountDirectory.stop();
     speed.stop?.();

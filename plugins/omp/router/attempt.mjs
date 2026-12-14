@@ -15,11 +15,19 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STATUS_CODES } from "node:http";
-import { extractErrorText, isInvalidPromptErrorText } from "../error-redact.mjs";
+import {
+  ERROR_SNIPPET_BYTES,
+  errorSnippet,
+  extractErrorText,
+  isInvalidPromptErrorText,
+  quotaWording,
+} from "../lib/errors.mjs";
 import { matchHttpsHost, report } from "../shim/contracts.mjs";
 import { requestBody, requestUrl, withRequestBody } from "../shim/outbound.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
 import { withUpstreamEffort } from "./upstream-effort.mjs";
+
+export { ERROR_SNIPPET_BYTES, errorSnippet, quotaWording };
 
 /** Where an attempt's verdict came from. */
 export const VERDICT_SOURCE = Object.freeze({
@@ -32,51 +40,6 @@ export const VERDICT_SOURCE = Object.freeze({
   CREDENTIAL: "credential",
   ADAPTER: "adapter",
 });
-
-/** The largest upstream error body kept for the client and the log, in bytes. */
-export const ERROR_SNIPPET_BYTES = 8 * 1024;
-
-/**
- * Exhausted-quota wording. This is the only text signal the transport keeps.
- * It is reduced to a category before a verdict leaves this layer.
- */
-const QUOTA_WORDING = [
-  /错误码\s*1(?:10|13|16|17|18|19|22)\b/,
-  /\bcode\s*1(?:10|13|16|17|18|19|22)\b/i,
-  /\bctyun coding-plan quota exhausted\b/i,
-  /\bGoUsageLimitError\b/,
-  /\bGo usage limit exceeded\b/i,
-  /\bVibe (?:coding )?budget exhausted\b/i,
-  /Coding\s*Plan[\s\S]*额度已用完/i,
-  /请等待周期(?:时间)?刷新/,
-  /额度(限制|不足|用尽|已用完)/,
-  /\bout of (?:credits?|quota|balance)\b/i,
-  /\b(?:no|zero|low) (?:credits?|balance)\b/i,
-  /credits?[\s_]*(?:exhausted|depleted|limit reached)\b/i,
-  /\bnot enough credits?\b/i,
-  /\b(?:add|top up|purchase) (?:more |usage )?credits?\b/i,
-  /\bbilling[_ -]?error\b/i,
-  /\bpayment required\b/i,
-  /user provided api key rate limit exceeded/i,
-  /billing daily count exceeded/i,
-  /daily usage limit reached/i,
-  /free usage limit .* reached/i,
-  /\b(?:monthly|weekly|daily|hourly|session) (?:quota|usage|allowance|budget|limit)(?:\s+(?:limit|exceeded|reached|exhausted))?\b/i,
-  /\b(?:reached|exceeded) (?:your|the|its) (?:current |daily |weekly |monthly |hourly |session )?usage limit\b/i,
-  /\busage_limit_reached\b/i,
-  /\bspend(?:ing)?[\s_-]?(?:limit|cap)\b/i,
-  /\busage credits are required\b|\bcredits_required\b/i,
-  /\binsufficient[_ ]quota\b/i,
-  /\bquota[_ ](exceeded|exhausted)\b/i,
-  /\b(exceeded|exhausted) (your|the|its) (current |daily |monthly )?quota\b/i,
-  /\b(daily|monthly) (count|limit|quota) exceeded\b/i,
-  /\binsufficient[-_\s]+(?:balance|credits?|funds)\b/i,
-];
-
-/** True when text carries exhausted-quota wording. */
-export function quotaWording(text) {
-  return typeof text === "string" && QUOTA_WORDING.some((pattern) => pattern.test(text));
-}
 
 /** A deterministic client-facing message for one upstream status. */
 export function genericUpstreamMessage(status) {
@@ -222,34 +185,6 @@ export class Attempt {
 /** The abort signal of an outbound call, whichever calling shape carries it. */
 function callSignal({ target, init }) {
   return init?.signal ?? (target instanceof Request ? target.signal : undefined);
-}
-
-/** Read at most `limit` bytes from a cloned response, as text. */
-export async function errorSnippet(response, limit = ERROR_SNIPPET_BYTES) {
-  if (!response?.body) return "";
-  const reader = response.clone().body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) {
-        const keep = value.subarray(0, Math.max(0, value.byteLength - (total - limit)));
-        text += decoder.decode(keep, { stream: true });
-        break;
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } catch {
-    // A broken body still yields whatever arrived.
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  text += decoder.decode();
-  return text.slice(0, limit);
 }
 
 /** True for a body that the fetch layer must read as a stream. */

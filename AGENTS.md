@@ -48,8 +48,9 @@ the core must work without Bun or OMP when the plugin is disabled.
 - `Server` composes global and per-user limits, stores, management, and dispatch.
 - `OmpMetadata` validates the narrow, credential-free decoder recipe.
 - `OmpWorker` owns Bun and private Unix socket duplex connections.
-- `Omp` composes the optional bridge, bounded request spool, and lifetimes.
-- `plugins/omp` owns the pinned OMP adapters and original remote route policy.
+- `OmpForge` owns bounded 64 MiB request capture and the lazily shared per-worker 0600 Unix socket Forge callback host.
+- `Omp` composes the optional bridge, worker lifetimes, and bounded routing snapshot reads.
+- `plugins/omp` owns the layered OMP runtime: `lib/` (zero-back-edge protocol/stream/process primitives), `shim/` (pure helpers and host compatibility), `features/` (remote orthogonal features & Gemini Web), `local/` (local stream decode pipeline), `router/` (routing engine, prober, state store, status snapshots), and `agy-fix/` (in-process ACP bridge).
 - `Program` validates arguments and owns process shutdown.
 
 Keep dependencies flat and compose complete parts explicitly. Use short,
@@ -116,8 +117,11 @@ dotnet test zproxy.slnx --configuration Release
 dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
   --runtime linux-x64 -p:PublishAot=true --output artifacts/linux-x64
 python3 scripts/smoke-native.py --binary artifacts/linux-x64/ZProxy
+python3 scripts/build-status-page.py --check
 python3 scripts/prepare-omp.py
-(cd plugins/omp && bin/bun test ./*.test.mjs --timeout 30000)
+(cd plugins/omp && ./bin/bun run test)
+(cd frontend && ../plugins/omp/bin/bun test)
+(cd plugins/omp/forge-bridge && ../forge/venv/bin/python -m unittest discover -s . -p 'test_*.py')
 python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugins/omp
 python3 scripts/build-appimage.py --binary artifacts/linux-x64/ZProxy
 python3 scripts/smoke-appimage.py --image artifacts/zproxy-omp-linux-x64.AppImage

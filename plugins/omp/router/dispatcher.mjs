@@ -11,11 +11,12 @@
 // buffered without limit.
 
 import { readFileSync } from "node:fs";
-import { extractErrorText, redactErrorText } from "../error-redact.mjs";
+import { errorSnippet, extractErrorText, quotaWording, redactErrorText } from "../lib/errors.mjs";
+import { isDecodeResponse } from "../lib/headers.mjs";
+import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../lib/sse.mjs";
 import { withCredentialPin } from "../shim/contracts.mjs";
 import { copyBodyCache } from "../shim/inbound.mjs";
-import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../shim/sse.mjs";
-import { errorSnippet, quotaWording, readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
+import { readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
 import { STREAM_EVENT } from "./formats.mjs";
 
@@ -334,7 +335,7 @@ export class GatewayDispatcher {
     }
 
     // zproxy has already checked the raw provider response before handoff.
-    if (response.headers.get("x-zproxy-decode") === "1") {
+    if (isDecodeResponse(response)) {
       waiting.onOutput?.();
       return { verdict: { ok: true, status: 200, source: VERDICT_SOURCE.UPSTREAM },
         response, upstreamContacted: attempt.contacted };

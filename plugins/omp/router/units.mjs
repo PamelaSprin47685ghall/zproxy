@@ -4,7 +4,7 @@
 // account id, an e-mail, or a key. The internal key identifies the unit for
 // health, capacity, and affinity, and it is never shown.
 
-import { rebuildResponse, streamingHeaders } from "../shim/sse.mjs";
+import { rebuildResponse, streamingHeaders } from "../lib/sse.mjs";
 import { accountKey } from "./tiers.mjs";
 
 /** A provider needs this many accounts before its units carry ordinals. */

@@ -41,6 +41,11 @@ const [
 	{ cfgCompactionModelThresholds, cfgToolsFormat },
 	{ resolveModelCompactionSettings, setModelCompactionPoint },
 	{ resolveDialect },
+	{ encodeStream: encodeOpenAIChatStream },
+	{ encodeStream: encodeAnthropicStream },
+	{ encodeStream: encodeResponsesStream },
+	{ streamOpenAICompletions },
+	{ validateToolArguments },
 ] = await Promise.all([
 	import("@oh-my-pi/pi-ai/providers/antigravity-cli/host"),
 	import("@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer"),
@@ -56,6 +61,11 @@ const [
 	import("@oh-my-pi/pi-coding-agent/session/context-settings"),
 	import("@oh-my-pi/pi-coding-agent/session/model-compaction-threshold"),
 	import("../../vendor/omp/packages/coding-agent/src/sdk.ts"),
+	import("@oh-my-pi/pi-ai/providers/openai-chat-server"),
+	import("@oh-my-pi/pi-ai/providers/anthropic-messages-server"),
+	import("@oh-my-pi/pi-ai/providers/openai-responses-server"),
+	import("@oh-my-pi/pi-ai/providers/openai-completions"),
+	import("@oh-my-pi/pi-ai/utils/validation"),
 ]);
 
 const AGY_NEON_MODEL = {
@@ -615,5 +625,243 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		});
 		expect(tracker.observe("antigravity-cli", "gemini-4-argon", 512_000)).toBe(true);
 		expect(readAgyConversationState("")).toBeNull();
+	});
+
+	test("emits valid JSON toolcall_delta across OpenAI Chat, Anthropic Messages, and OpenAI Responses SSE wires (regression for raw XML parameter leakage)", async () => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zproxy-agy-xml-wire-json-"));
+		const WIRE_TOOLS = [
+			{
+				name: "glob",
+				description: "Glob files",
+				parameters: {
+					type: "object",
+					properties: {
+						path: { type: "string" },
+						hidden: { type: "boolean" },
+						limit: { type: "integer" },
+					},
+					required: ["path"],
+				},
+			},
+			{
+				name: "bash",
+				description: "Run bash command",
+				parameters: {
+					type: "object",
+					properties: { command: { type: "string" } },
+					required: ["command"],
+				},
+			},
+			{
+				name: "read",
+				description: "Read file",
+				parameters: {
+					type: "object",
+					properties: { path: { type: "string" } },
+					required: ["path"],
+				},
+			},
+			{
+				name: "pwd",
+				description: "Print working directory",
+				parameters: { type: "object", properties: {} },
+			},
+		];
+
+		// Reproduce the exact parallel calls + chunk splits that previously leaked raw
+		// XML parameter values (`*`, `git status ...`, `AGENTS.md:raw`) onto OpenAI SSE.
+		const xmlReplyChunks = [
+			'Let me inspect the repo.\n<invoke name="glob"><parameter name="path">*</parameter><parameter name="hidden">true</parameter><parameter name="limit">50</parameter></invoke>\n',
+			'<invoke name="bash"><parameter name="command">git status && ',
+			'git log -n 20 --oneline</parameter></invoke>\n',
+			'<invoke name="read"><parameter name="path">AGENTS.',
+			'md:raw</parameter></invoke>\n',
+			'<invoke name="pwd"></invoke>',
+		];
+
+		let nextReplyChunks = xmlReplyChunks;
+		const fakeStream = (model) => {
+			const stream = new AssistantMessageEventStream();
+			const chunks = nextReplyChunks;
+			queueMicrotask(() => {
+				const msg = {
+					role: "assistant",
+					content: [{ type: "text", text: "" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 10,
+						output: 20,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 30,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				};
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "text_start", contentIndex: 0, partial: msg });
+				for (const chunk of chunks) {
+					msg.content[0].text += chunk;
+					stream.push({ type: "text_delta", contentIndex: 0, delta: chunk, partial: msg });
+				}
+				stream.push({ type: "text_end", contentIndex: 0, content: msg.content[0].text, partial: msg });
+				stream.push({ type: "done", reason: "stop", message: msg });
+			});
+			return stream;
+		};
+
+		patchHandle = installAgyFixPatch(
+			{
+				AgyHost,
+				StepWriter,
+				setProviderHooks,
+				getProviderHooks,
+				streamAntigravityCli: fakeStream,
+				renderInbandToolPrompt,
+				encodeInbandToolHistory,
+				parseInbandToolMessage,
+				wrapInbandToolStream,
+				planTurn,
+				transcriptDigest,
+				conversationStorePath,
+				agyGeminiDir: () => tmpDir,
+				resolveGeminiDir: () => tmpDir,
+				readConversationCheckpoint,
+				stableStringifyJson,
+			},
+			{ env: {} },
+		);
+
+		const hookedStream = getProviderHooks("antigravity-cli").stream;
+		const makeContext = () => ({
+			systemPrompt: [],
+			messages: [{ role: "user", content: "Inspect repository", timestamp: 1 }],
+			tools: WIRE_TOOLS,
+		});
+
+		const readSseFrames = async (readable) => {
+			const text = await new Response(readable).text();
+			const frames = [];
+			for (const block of text.split(/\r?\n\r?\n/)) {
+				if (!block.trim()) continue;
+				let eventName = null;
+				const dataLines = [];
+				for (const line of block.split(/\r?\n/)) {
+					if (line.startsWith("event:")) eventName = line.slice(6).trim();
+					else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+				}
+				const data = dataLines.join("\n");
+				if (!data || data === "[DONE]") continue;
+				frames.push({ event: eventName, data: JSON.parse(data) });
+			}
+			return frames;
+		};
+
+		const expectedCalls = [
+			{ name: "glob", arguments: { path: "*", hidden: true, limit: 50 } },
+			{ name: "bash", arguments: { command: "git status && git log -n 20 --oneline" } },
+			{ name: "read", arguments: { path: "AGENTS.md:raw" } },
+			{ name: "pwd", arguments: {} },
+		];
+
+		// 1. Direct AssistantMessageEventStream contract: instanceof preserved & every toolcall_delta is valid JSON.
+		const directStream = hookedStream(AGY_NEON_MODEL, makeContext(), {});
+		expect(directStream).toBeInstanceOf(AssistantMessageEventStream);
+		const directDeltas = [];
+		for await (const ev of directStream) {
+			if (ev.type === "toolcall_delta") directDeltas.push(ev.delta);
+		}
+		expect(directDeltas.map((d) => JSON.parse(d))).toEqual(expectedCalls.map((c) => c.arguments));
+		const directResult = await directStream.result();
+		expect(directResult.stopReason).toBe("toolUse");
+
+		// 2. OpenAI Chat Completions SSE + real downstream streamOpenAICompletions + validateToolArguments!
+		const chatSseBody = encodeOpenAIChatStream(hookedStream(AGY_NEON_MODEL, makeContext(), {}), "lazy/argon");
+		const downstreamModel = {
+			id: "lazy/argon",
+			name: "Lazy Argon via ZProxy",
+			api: "openai-completions",
+			provider: "zproxy",
+			baseUrl: "http://127.0.0.1:18080/v1",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 500_000,
+			maxTokens: 64_000,
+		};
+		const downstreamReply = await streamOpenAICompletions(downstreamModel, makeContext(), {
+			apiKey: "placeholder",
+			maxHttpAttempts: 1,
+			fetch: async () =>
+				new Response(chatSseBody, {
+					status: 200,
+					headers: { "content-type": "text/event-stream; charset=utf-8" },
+				}),
+		}).result();
+		expect(downstreamReply.stopReason).toBe("toolUse");
+		const parsedDownstreamCalls = downstreamReply.content.filter((b) => b.type === "toolCall");
+		expect(parsedDownstreamCalls.map((c) => ({ name: c.name, arguments: c.arguments }))).toEqual(expectedCalls);
+		for (const call of parsedDownstreamCalls) {
+			const tool = WIRE_TOOLS.find((t) => t.name === call.name);
+			expect(validateToolArguments(tool, call)).toEqual(call.arguments);
+		}
+
+		// 3. Anthropic Messages SSE: must emit input_json_delta with exact JSON (never empty {}).
+		const anthropicFrames = await readSseFrames(
+			encodeAnthropicStream(hookedStream(AGY_NEON_MODEL, makeContext(), {}), "claude-opus-5-5"),
+		);
+		const anthropicToolBlocks = new Map();
+		for (const { data } of anthropicFrames) {
+			if (data.type === "content_block_start" && data.content_block?.type === "tool_use") {
+				anthropicToolBlocks.set(data.index, { name: data.content_block.name, json: "" });
+			} else if (data.type === "content_block_delta" && data.delta?.type === "input_json_delta") {
+				const entry = anthropicToolBlocks.get(data.index);
+				if (entry) entry.json += data.delta.partial_json;
+			}
+		}
+		expect([...anthropicToolBlocks.values()].map((b) => ({ name: b.name, arguments: JSON.parse(b.json) }))).toEqual(
+			expectedCalls,
+		);
+
+		// 4. OpenAI Responses SSE: emits JSON on both function_call_arguments.delta and .done.
+		const responsesFrames = await readSseFrames(
+			encodeResponsesStream(hookedStream(AGY_NEON_MODEL, makeContext(), {}), "lazy/argon"),
+		);
+		const responsesDeltas = new Map();
+		const responsesDone = [];
+		for (const { data } of responsesFrames) {
+			if (data.type === "response.function_call_arguments.delta") {
+				responsesDeltas.set(data.item_id, (responsesDeltas.get(data.item_id) ?? "") + data.delta);
+			} else if (data.type === "response.function_call_arguments.done") {
+				responsesDone.push({
+					name: data.name,
+					deltaParsed: JSON.parse(responsesDeltas.get(data.item_id) ?? ""),
+					doneParsed: JSON.parse(data.arguments),
+				});
+			}
+		}
+		expect(responsesDone).toEqual(
+			expectedCalls.map((c) => ({ name: c.name, deltaParsed: c.arguments, doneParsed: c.arguments })),
+		);
+
+		// 5. Incomplete/truncated invoke preserves fail-closed __parseError refusal downstream.
+		nextReplyChunks = ['<invoke name="read"><parameter name="path">AGENTS.md'];
+		const brokenChatSse = encodeOpenAIChatStream(hookedStream(AGY_NEON_MODEL, makeContext(), {}), "lazy/argon");
+		const brokenReply = await streamOpenAICompletions(downstreamModel, makeContext(), {
+			apiKey: "placeholder",
+			maxHttpAttempts: 1,
+			fetch: async () =>
+				new Response(brokenChatSse, {
+					status: 200,
+					headers: { "content-type": "text/event-stream; charset=utf-8" },
+				}),
+		}).result();
+		const brokenCall = brokenReply.content.find((b) => b.type === "toolCall");
+		expect(brokenCall?.name).toBe("read");
+		expect(brokenCall?.arguments?.__parseError).toContain("Incomplete in-band tool call");
+		expect(() => validateToolArguments(WIRE_TOOLS[2], brokenCall)).toThrow(/Incomplete in-band tool call/);
 	});
 });

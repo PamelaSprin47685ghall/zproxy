@@ -3,12 +3,28 @@ import { randomUUID } from "node:crypto";
 import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import {
   extractErrorText,
+  inspectJson200Error,
   INVALID_PROMPT_SAFETY_NOTE,
   isInvalidPromptErrorText,
   isInvalidPromptValue,
   MAX_ERROR_DETAIL_CHARS,
-} from "./error-redact.mjs";
-import { errorSnippet, quotaWording } from "./router/attempt.mjs";
+  openaiErrorResponse,
+  OVERFLOW_TEXT,
+  quotaWording,
+  TIMEOUT_TEXT,
+} from "./lib/errors.mjs";
+import { createFramedStream } from "./lib/decode-frame.mjs";
+import { pickSafeHeaders, PRIVATE_HEADERS, sanitizeModelAlias } from "./lib/headers.mjs";
+import { parseSseFrame } from "./lib/sse.mjs";
+import { abortable, replayPrefixedStream, stopAbortError as stopError, timeoutRead } from "./lib/streams.mjs";
+import { createByteUsageTap as usageTap } from "./lib/usage.mjs";
+import {
+  appendInvalidPromptSafetyNote,
+  isOpenAIPromptRetryModel,
+  MAX_INVALID_PROMPT_RETRIES,
+  normalizeTurnOptions,
+  stripOverflowOutputCap,
+} from "./provider-adapters.mjs";
 import { traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
 
 async function* terminalEvents(message) {
@@ -30,140 +46,26 @@ async function* terminalEvents(message) {
 }
 
 
-const SAFE_HEADERS = ["content-type", "cache-control", "retry-after"];
 const RAW_PATHS = /(?:\/chat\/completions|\/responses|\/messages|:streamGenerateContent|:rawPredict)$/;
 const MAX_EVENT_BYTES = 65536;
 const MAX_ADMISSION_BYTES = 8 * 1024 * 1024;
 
-function stopError() {
-  return new DOMException("The raw response is closed.", "AbortError");
-}
-
-function abortable(signal) {
-  if (signal.aborted) return Promise.reject(signal.reason ?? stopError());
-  return new Promise((_, reject) => {
-    signal.addEventListener("abort", () => reject(signal.reason ?? stopError()), { once: true });
-  });
-}
-
-export function timeoutRead(reader, timeoutMs, signal) {
-  let timer;
-  let onAbort;
-  const interrupted = new Promise((_, reject) => {
-    onAbort = () => reject(signal.reason ?? stopError());
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-    if (timeoutMs > 0) timer = setTimeout(() => reject(new Error("The upstream body stalled.")), timeoutMs);
-  });
-  return Promise.race([reader.read(), interrupted]).finally(() => {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", onAbort);
-  });
-}
+export { timeoutRead, usageTap };
 
 function eventObject(block) {
-  const data = block.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-  if (data === "[DONE]") return { type: "done" };
-  if (!data) return undefined;
-  try { return JSON.parse(data); } catch { return undefined; }
+  const frame = parseSseFrame(block);
+  if (frame.isDone) return { type: "done" };
+  if (!frame.data) return undefined;
+  return frame.json();
 }
 
-const MAX_INVALID_PROMPT_RETRIES = 2;
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-const utf8Encoder = new TextEncoder();
-
-export { INVALID_PROMPT_SAFETY_NOTE, isInvalidPromptErrorText, isInvalidPromptValue };
-
-export function isOpenAIPromptRetryModel(model) {
-  return model?.api === "openai-codex-responses"
-    || model?.api === "openai-responses"
-    || model?.api === "azure-openai-responses"
-    || model?.api === "openai-completions";
-}
-
-function messageEndsWithSafetyNote(item) {
-  if (!item || typeof item !== "object" || item.role !== "user") return false;
-  if (typeof item.content === "string") return item.content.trim() === INVALID_PROMPT_SAFETY_NOTE;
-  if (Array.isArray(item.content)) {
-    return item.content.length === 1
-      && (item.content[0]?.type === "input_text" || item.content[0]?.type === "text")
-      && typeof item.content[0]?.text === "string"
-      && item.content[0].text.trim() === INVALID_PROMPT_SAFETY_NOTE;
-  }
-  return false;
-}
-
-async function decodeRequestBodyText(body, encoding) {
-  let bytes;
-  if (typeof body === "string") {
-    if (!encoding || encoding === "identity") return body;
-    bytes = utf8Encoder.encode(body);
-  } else if (ArrayBuffer.isView(body)) {
-    bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-  } else if (body instanceof ArrayBuffer) {
-    bytes = new Uint8Array(body);
-  } else {
-    return undefined;
-  }
-  if (!encoding || encoding === "identity") return utf8Decoder.decode(bytes);
-  if (encoding === "zstd") return utf8Decoder.decode(await Bun.zstdDecompress(bytes));
-  if (encoding === "gzip") return utf8Decoder.decode(Bun.gunzipSync(bytes));
-  return undefined;
-}
-
-async function encodeRequestBody(jsonText, encoding) {
-  if (!encoding || encoding === "identity") return jsonText;
-  if (encoding === "zstd") return await Bun.zstdCompress(jsonText, { level: 3 });
-  if (encoding === "gzip") return Bun.gzipSync(utf8Encoder.encode(jsonText));
-  return undefined;
-}
-
-export async function appendInvalidPromptSafetyNote(init, headersLike) {
-  const headers = new Headers(headersLike ?? init?.headers);
-  const encoding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
-  let text;
-  try { text = await decodeRequestBodyText(init?.body, encoding); }
-  catch { return undefined; }
-  if (typeof text !== "string" || !text) return undefined;
-  let payload;
-  try { payload = JSON.parse(text); }
-  catch { return undefined; }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-
-  if (typeof payload.input === "string") {
-    if (payload.input.trim() === INVALID_PROMPT_SAFETY_NOTE) {
-      payload.input = [{ type: "message", role: "user", content: [{ type: "input_text", text: payload.input }] }];
-    } else {
-      payload.input = [
-        { type: "message", role: "user", content: [{ type: "input_text", text: payload.input }] },
-        { type: "message", role: "user", content: [{ type: "input_text", text: INVALID_PROMPT_SAFETY_NOTE }] },
-      ];
-    }
-  } else if (Array.isArray(payload.input)) {
-    if (!messageEndsWithSafetyNote(payload.input.at(-1))) {
-      payload.input.push({
-        type: "message",
-        role: "user",
-        content: [{ type: "input_text", text: INVALID_PROMPT_SAFETY_NOTE }],
-      });
-    }
-  } else if (Array.isArray(payload.messages)) {
-    if (!messageEndsWithSafetyNote(payload.messages.at(-1))) {
-      payload.messages.push({ role: "user", content: INVALID_PROMPT_SAFETY_NOTE });
-    }
-  } else {
-    return undefined;
-  }
-
-  const nextJson = JSON.stringify(payload);
-  const encoded = await encodeRequestBody(nextJson, encoding);
-  if (encoded === undefined) return undefined;
-  headers.delete("content-length");
-  return { body: encoded, headers, traceBody: nextJson };
-}
-
-const TIMEOUT_TEXT = /\btimed? ?out\b|\btimeout\b|\bstall(?:ed|s|ing)?\b|deadline exceeded/i;
-const OVERFLOW_TEXT = /context_length_exceeded|context window|context length|too many tokens|prompt is too long/i;
+export {
+  appendInvalidPromptSafetyNote,
+  INVALID_PROMPT_SAFETY_NOTE,
+  isInvalidPromptErrorText,
+  isInvalidPromptValue,
+  isOpenAIPromptRetryModel,
+};
 
 function streamError(value, classifyError) {
   const payload = value?.response ?? value;
@@ -199,20 +101,6 @@ function streamError(value, classifyError) {
     } }),
       { status, headers: { "Content-Type": "application/json", ...(quota || invalidPrompt || overflow ? { "x-should-retry": "false" } : {}) } }),
   };
-}
-
-function stripOverflowOutputCap(bodyText, errorText) {
-  if (typeof bodyText !== "string" || !errorText) return undefined;
-  if (!/context_length_exceeded|exceeds the model's context window/i.test(errorText)) return undefined;
-  if (!/max_output_tokens|max_completion_tokens|max_tokens/i.test(errorText)) return undefined;
-  let payload;
-  try { payload = JSON.parse(bodyText); } catch { return undefined; }
-  if (!payload || typeof payload !== "object") return undefined;
-  let changed = false;
-  for (const key of ["max_output_tokens", "max_completion_tokens", "max_tokens"]) {
-    if (key in payload) { delete payload[key]; changed = true; }
-  }
-  return changed ? JSON.stringify(payload) : undefined;
 }
 
 function publicFailure(response) {
@@ -288,17 +176,7 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
         return { error: found.response, quota: found.quota, invalidPrompt: found.invalidPrompt, detail: found.detail };
       }
       if (useful(value) || acceptEvent(value)) {
-        return { response: new Response(new ReadableStream({
-          async pull(controller) {
-            if (held.length) controller.enqueue(held.shift());
-            else {
-              const item = await reader.read();
-              if (item.done) { reader.releaseLock(); controller.close(); }
-              else controller.enqueue(item.value);
-            }
-          },
-          async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
-        }), { status: response.status, headers: response.headers }) };
+        return { response: new Response(replayPrefixedStream(held, reader, false), { status: response.status, headers: response.headers }) };
       }
     }
     return undefined;
@@ -331,96 +209,13 @@ export async function admit(response, signal, timeoutMs, acceptEvent = () => fal
   }
 }
 
-function emptyUsage() {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-}
-
-function natural(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-}
-
-// Parse only bounded usage records. Text deltas remain bytes and never become OMP messages here.
-export function usageTap(onUsage, api) {
-  const decoder = new TextDecoder();
-  const usage = emptyUsage();
-  let pending = "";
-  let overflow = false;
-  const inspect = block => {
-    if (!/"(?:usage|usageMetadata)"\s*:/.test(block)) return;
-    const value = eventObject(block);
-    const row = value?.usage ?? value?.response?.usage ?? value?.message?.usage
-      ?? value?.usageMetadata ?? value?.response?.usageMetadata;
-    if (!row || typeof row !== "object") return;
-    let read = natural(row.cache_read_input_tokens ?? row.prompt_tokens_details?.cached_tokens
-      ?? row.input_tokens_details?.cached_tokens ?? row.cachedContentTokenCount);
-    const write = natural(row.cache_creation_input_tokens);
-    const prompt = natural(row.prompt_tokens ?? row.promptTokenCount ?? row.input_tokens
-      ?? (row.totalTokenCount !== undefined ? row.totalTokenCount - natural(row.candidatesTokenCount) - natural(row.thoughtsTokenCount) : 0));
-    if (api !== "anthropic-messages") read = Math.min(read, prompt);
-    const input = api === "anthropic-messages" ? natural(row.input_tokens) : Math.max(0, prompt - read);
-    usage.input = Math.max(usage.input, input);
-    usage.output = Math.max(usage.output, natural(row.output_tokens ?? row.completion_tokens ?? row.candidatesTokenCount)
-      + natural(row.thoughtsTokenCount));
-    usage.cacheRead = Math.max(usage.cacheRead, read);
-    usage.cacheWrite = Math.max(usage.cacheWrite, write);
-  };
-  return {
-    push(bytes) {
-      const text = decoder.decode(bytes, { stream: true });
-      for (const line of text.split(/(?<=\n)/)) {
-        if (overflow) {
-          if (/^\r?\n$/.test(line)) overflow = false;
-          continue;
-        }
-        pending += line;
-        if (pending.length > MAX_EVENT_BYTES) { pending = ""; overflow = true; continue; }
-        if (/\r?\n\r?\n$/.test(pending)) { inspect(pending); pending = ""; }
-      }
-    },
-    finish() {
-      usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-      if (usage.totalTokens) onUsage(usage);
-    },
-  };
-}
-
 export function framed(metadata, raw, finish, signal, timeoutMs, tap) {
-  const encoded = new TextEncoder().encode(JSON.stringify(metadata));
-  if (encoded.byteLength > 16384) throw new Error("The decode metadata exceeds its limit.");
-  const prefix = new Uint8Array(4 + encoded.byteLength);
-  new DataView(prefix.buffer).setUint32(0, encoded.byteLength);
-  prefix.set(encoded, 4);
-  const reader = raw.getReader();
-  let initial = true;
-  let ended = false;
-  const close = async () => {
-    if (ended) return;
-    ended = true;
-    try { tap.finish(); } finally { await finish(); }
-  };
-  return new ReadableStream({
-    async pull(controller) {
-      try {
-        if (initial) { initial = false; controller.enqueue(prefix); return; }
-        const item = await timeoutRead(reader, timeoutMs, signal);
-        if (item.done) {
-          reader.releaseLock();
-          await close();
-          controller.close();
-        } else { tap.push(item.value); controller.enqueue(item.value); }
-      } catch (error) {
-        const closing = close();
-        try { await reader.cancel(error); } catch {}
-        try { reader.releaseLock(); } catch {}
-        await closing;
-        controller.error(new Error("The upstream response ended unexpectedly."));
-      }
-    },
-    async cancel(reason) {
-      const closing = close();
-      try { await reader.cancel(reason); }
-      finally { try { reader.releaseLock(); } catch {} await closing; }
+  return createFramedStream(metadata, raw, {
+    signal,
+    idleTimeoutMs: timeoutMs,
+    onChunk: chunk => tap.push(chunk),
+    onFinish: async () => {
+      try { tap.finish(); } finally { await finish(); }
     },
   });
 }
@@ -455,12 +250,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     // The ordinary watchdog cannot see progress while fetch deliberately awaits raw body ownership.
     turn.options.streamFirstEventTimeoutMs = 0;
     turn.options.streamIdleTimeoutMs = 0;
-    if (turn.model?.provider === "muse-code" || turn.model?.provider === "meta") {
-      if (typeof turn.options.maxTokens === "number") {
-        if (turn.options.maxTokens < 16) turn.options.maxTokens = 16;
-        else if (turn.options.maxTokens >= 1024) delete turn.options.maxTokens;
-      }
-    }
+    normalizeTurnOptions(turn);
     turn.options.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
@@ -548,38 +338,33 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           });
         }
         if (!response.body || !/text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
-          if (response.status === 200 && /application\/(?:[\w.+-]+\+)?json/i.test(response.headers.get("content-type") ?? "")) {
-            const text = await errorSnippet(response, MAX_EVENT_BYTES);
-            let parsed;
-            try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
-            if (parsed?.error) {
-              if (isInvalidPromptValue(parsed)) {
-                await response.body?.cancel().catch(() => {});
-                if (await retryInvalidPrompt()) continue;
-                const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
-                const message = detail || "Invalid prompt.";
-                const promptError = Response.json(
-                  { error: { type: "invalid_request_error", message, ...(detail ? { detail } : {}) } },
-                  { status: 400, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
-                );
-                lastFailure = { ...publicFailure(promptError), type: "invalid_request_error", ...(detail ? { detail } : {}) };
-                return promptError;
-              }
-              const raw = typeof parsed.error === "string"
-                ? parsed.error
-                : `${parsed.error.type ?? ""} ${parsed.error.message ?? ""} ${text}`;
-              if (observer.classifyError?.(raw) === "quota" || quotaWording(raw)) {
-                await response.body?.cancel().catch(() => {});
-                const detail = extractErrorText(parsed, MAX_ERROR_DETAIL_CHARS) || extractErrorText(text, MAX_ERROR_DETAIL_CHARS);
-                const message = detail || "The upstream response returned a quota error.";
-                const quotaError = Response.json(
-                  { error: { type: "insufficient_quota", message, ...(detail ? { detail } : {}) } },
-                  { status: 429, headers: { "Content-Type": "application/json", "x-should-retry": "false" } },
-                );
-                lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota", ...(detail ? { detail } : {}) };
-                return quotaError;
-              }
-            }
+          const disguised = await inspectJson200Error(response, {
+            limit: MAX_EVENT_BYTES,
+            classifyError: observer.classifyError,
+            checkInvalidPrompt: true,
+          });
+          if (disguised?.kind === "invalid_prompt") {
+            await response.body?.cancel().catch(() => {});
+            if (await retryInvalidPrompt()) continue;
+            const detail = disguised.detail;
+            const promptError = openaiErrorResponse(400, detail || "Invalid prompt.", {
+              type: "invalid_request_error",
+              detail,
+              extraHeaders: { "x-should-retry": "false" },
+            });
+            lastFailure = { ...publicFailure(promptError), type: "invalid_request_error", ...(detail ? { detail } : {}) };
+            return promptError;
+          }
+          if (disguised?.kind === "quota") {
+            await response.body?.cancel().catch(() => {});
+            const detail = disguised.detail;
+            const quotaError = openaiErrorResponse(429, detail || "The upstream response returned a quota error.", {
+              type: "insufficient_quota",
+              detail,
+              extraHeaders: { "x-should-retry": "false" },
+            });
+            lastFailure = { ...publicFailure(quotaError), type: "insufficient_quota", ...(detail ? { detail } : {}) };
+            return quotaError;
           }
           return response;
         }
@@ -667,7 +452,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
         return Response.json({ error: { type, message, ...(detail ? { detail } : {}) } }, init);
       }
       const { response, recipe, upstreamTrace } = outcome.raw;
-      const publicAlias = new TextEncoder().encode(turn.parsed.modelId).byteLength <= 128 ? turn.parsed.modelId : "";
+      const publicAlias = sanitizeModelAlias(turn.parsed.modelId);
       const metadata = {
         decoder: "omp-response", version: 2, modelAlias: publicAlias,
         requestId: trace?.requestId ?? randomUUID().replaceAll("-", ""), attempt: Math.min(attempts, 65535),
@@ -685,9 +470,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           ...upstreamTrace,
         })}\n`);
       }
-      const headers = new Headers();
-      for (const name of SAFE_HEADERS) if (response.headers.has(name)) headers.set(name, response.headers.get(name));
-      headers.set("X-Zproxy-Decode", "1");
+      const headers = pickSafeHeaders(response.headers, { [PRIVATE_HEADERS.DECODE]: "1" });
       const tap = usageTap(usage => {
         priceUsage(turn.model, usage);
         turn.observeUsage(usage);

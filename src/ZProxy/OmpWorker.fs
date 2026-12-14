@@ -43,25 +43,6 @@ module OmpWorker =
             let text = if masked.Length > 4000 then masked.Substring(0, 4000) + "..." else masked
             lock logLock (fun () -> eprintfn "zproxy: omp[%s/%s] %s" role stream text)
 
-    type private ResponseBody(source: Stream, close: unit -> unit) =
-        inherit Stream()
-        let mutable disposed = 0
-        override _.CanRead = true
-        override _.CanWrite = false
-        override _.CanSeek = false
-        override _.Length = raise (NotSupportedException())
-        override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
-        override _.Flush() = ()
-        override _.Seek(_, _) = raise (NotSupportedException())
-        override _.SetLength(_) = raise (NotSupportedException())
-        override _.Write(_, _, _) = raise (NotSupportedException())
-        override _.Read(buffer, offset, count) = source.Read(buffer, offset, count)
-        override _.ReadAsync(buffer, offset, count, ct) = source.ReadAsync(buffer, offset, count, ct)
-        override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) = source.ReadAsync(buffer, ct)
-        override _.Dispose(disposing) =
-            if disposing && Interlocked.Exchange(&disposed, 1) = 0 then close ()
-            base.Dispose(disposing)
-
     type Worker(options: Options.OmpOptions, role: string) =
         let folder = Path.Combine(Path.GetTempPath(), "zpx-" + Guid.NewGuid().ToString("N").Substring(0, 12))
         let socketPath = Path.Combine(folder, "worker.sock")
@@ -192,7 +173,7 @@ module OmpWorker =
                 if framing.Length <> 1 || not ((snd framing.Head).Equals("chunked", StringComparison.OrdinalIgnoreCase)) then
                     raise (InvalidDataException("The OMP worker must stream a chunked response."))
                 let response = new HttpResponseMessage(enum<HttpStatusCode> status)
-                response.Content <- new StreamContent(new ResponseBody(connection.Body, close))
+                response.Content <- new StreamContent(new Flow.OwnedReadStream(connection.Body, close))
                 HttpUtils.addResponseHeaders response head.Headers
                 return response, head.Headers
             with error ->

@@ -10,12 +10,11 @@
 //
 // The v2 format is strict. A corrupt file, an unknown top-level key, an unknown
 // feature name, or a v1 legacy key raises ConfigValidationError. The loader
-// never resets a broken file to {}. Run scripts/migrate-v2.mjs to convert a v1
-// configuration.
+// never resets a broken file to {}.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PHASES, verboseLog } from "./contracts.mjs";
 
@@ -186,22 +185,12 @@ export const FEATURE_CATALOG = deepFreeze({
   },
 });
 
-/** The default settings of every feature, keyed by feature name. */
-export const DEFAULTS = Object.freeze(
-  Object.fromEntries(Object.entries(FEATURE_CATALOG).map(([name, entry]) => [name, entry.defaults])),
-);
-
 /** The one environment variable that turns one feature on or off. */
 export const FEATURE_ENV_VARS = Object.freeze(
   Object.fromEntries(
     Object.keys(FEATURE_CATALOG).map((name) => [name, `OMP_SHIMS_${name.toUpperCase().replaceAll("-", "_")}`]),
   ),
 );
-
-/** Environment variables that are not feature toggles but are still valid in v2. */
-const GLOBAL_ENV_VARS = ["OMP_SHIMS_CONFIG", "OMP_SHIMS_VERBOSE", "OMP_SHIMS_REUSE_PORT"];
-
-const KNOWN_ENV_VARS = new Set([...Object.values(FEATURE_ENV_VARS), ...GLOBAL_ENV_VARS]);
 
 const TRUE_ENV_VALUES = new Set(["true", "1", "on", "yes"]);
 const FALSE_ENV_VALUES = new Set(["false", "0", "off", "no"]);
@@ -329,22 +318,10 @@ function parseEnvToggle(value) {
   return undefined;
 }
 
-/** True for every environment variable v2 reads. */
-export function isKnownV2EnvVar(name) {
-  return typeof name === "string" && KNOWN_ENV_VARS.has(name);
-}
-
-/** Every OMP_SHIMS_* variable that v2 does not read, sorted. */
-export function listLegacyShimEnvVars(env = process.env) {
-  return Object.keys(env)
-    .filter((name) => name.startsWith("OMP_SHIMS_") && !KNOWN_ENV_VARS.has(name))
-    .sort();
-}
-
 function migrationHint(path) {
   return path
-    ? `Run scripts/migrate-v2.mjs to convert ${path} to the v2 format.`
-    : "Run scripts/migrate-v2.mjs to convert the v1 configuration to the v2 format.";
+    ? `Update ${path} to match the v2 shims configuration schema.`
+    : "Update the shims configuration to match the v2 schema.";
 }
 
 /**
@@ -534,73 +511,4 @@ export function loadConfig(path = CONFIG_PATH) {
   const config = validateConfig(raw, { path });
   const fileFeatures = isPlainObject(raw.features) ? raw.features : {};
   return { ...config, sources: applyEnvOverrides(config, fileFeatures), configPath: path };
-}
-
-/**
- * Merge a patch into the config file with an atomic 0600 write.
- *
- * A top-level patch key may be "version", "runtime", "stateDbPath", "features"
- * or "pluginBridge". Any other key is a shortcut for features[key].
- * Nested plain objects merge deep; arrays and scalars replace the old value.
- *
- * @param {Record<string, any>} patch
- * @param {string} [path]
- * @returns {Record<string, any>} the persisted raw config
- */
-export function writeConfig(patch, path = CONFIG_PATH) {
-  if (!isPlainObject(patch)) fail("The config patch must be an object.");
-
-  const base = readRawConfig(path);
-  if (!isPlainObject(base)) fail(`The config root must be a JSON object. ${migrationHint(path)}`);
-
-  const next = cloneValue(base);
-  for (const [key, value] of Object.entries(patch)) {
-    if (key === "version") {
-      setOwn(next, key, value);
-      continue;
-    }
-    if (key === "stateDbPath") {
-      setOwn(next, key, value);
-      continue;
-    }
-    if (key === "runtime" || key === "pluginBridge" || key === "features") {
-      if (!isPlainObject(value)) fail(`The "${key}" patch must be an object.`);
-      setOwn(next, key, mergeDeep(next[key], value));
-      continue;
-    }
-    // A bare feature name is the shortcut form.
-    const features = isPlainObject(next.features) ? next.features : {};
-    setOwn(features, key, mergeDeep(features[key], value));
-    setOwn(next, "features", features);
-  }
-  if (next.version === undefined) setOwn(next, "version", CONFIG_VERSION);
-
-  // Validate before the write. A bad patch must not damage the file.
-  validateConfig(next, { path });
-
-  const directory = dirname(path);
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const temporary = join(directory, `.${basename(path)}.tmp-${process.pid}-${Date.now()}`);
-  try {
-    writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, path);
-  } catch (error) {
-    try {
-      unlinkSync(temporary);
-    } catch {}
-    throw error;
-  }
-  return next;
-}
-
-/** One line per feature: state, name, source, summary. */
-export function describeConfig(config = loadConfig()) {
-  const features = config?.features ?? {};
-  const sources = config?.sources ?? {};
-  return Object.entries(features).map(([name, entry]) => {
-    const summary = FEATURE_CATALOG[name]?.summary ?? "";
-    const source = `source=${sources[name] ?? "default"}`;
-    return `${entry.enabled ? "on " : "off"}  ${name.padEnd(20)} ${source.padEnd(14)} ${summary}`.trimEnd();
-  });
 }
