@@ -62,6 +62,17 @@ export async function readErrorVerdict(response) {
 
 /** The attempt that owns the current request. */
 const attemptStorage = new AsyncLocalStorage();
+const gatewayRequestRejections = new WeakSet();
+
+/** Mark an intentional gateway policy 400, never an upstream or caller claim. */
+export function markGatewayRequestRejected() {
+  const attempt = currentAttempt();
+  if (attempt) gatewayRequestRejections.add(attempt);
+}
+
+export function isGatewayRequestRejected(attempt) {
+  return gatewayRequestRejections.has(attempt);
+}
 
 /** Run `fn` with `attempt` visible to every outbound call it starts. */
 export function runAttempt(attempt, fn) {

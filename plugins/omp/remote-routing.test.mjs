@@ -7,7 +7,8 @@ import { createRemoteGateway } from "./remote.mjs";
 import { excludeBlockedAccounts, unpackRoutingResponse, packRoutingResponse, prioritizeDirectAccounts,
   antigravitySchedulable, planWithDirectRoutes, dropPrivateHeaders,
   planProvidersOfRoutes, createAccountCooldowns } from "./remote-routing.mjs";
-import { VERDICT_SOURCE } from "./router/attempt.mjs";
+import { markGatewayRequestRejected, VERDICT_SOURCE } from "./router/attempt.mjs";
+import { GatewayDispatcher } from "./router/dispatcher.mjs";
 import { formatForPath } from "./router/formats.mjs";
 import { HealthRegistry } from "./router/health.mjs";
 import { LazyRouter } from "./router/router.mjs";
@@ -510,6 +511,50 @@ test("router avoids duplicate provider prefix, skips same model on local 400, an
     expect(text).not.toContain("sk-secret1234567890");
   } finally {
     router.dispose();
+  }
+});
+
+test("trusted Opus policy rejection stays 400 without retrying another account or blocking model fallback", async () => {
+  const calls = [];
+  const opus = "antigravity-cli/claude-opus-5-5";
+  const gateway = new GatewayDispatcher({ headerTimeoutMs: 1000 });
+  gateway.bind(async request => {
+    const { model } = await request.json();
+    calls.push(model);
+    if (model === opus) {
+      markGatewayRequestRejected();
+      return Response.json({ error: {
+        type: "invalid_request_error",
+        message: "AGY Opus 5.5 requires either XML tool prompts or a native tools list, not both.",
+      } }, { status: 400 });
+    }
+    return Response.json({ choices: [{ message: { role: "assistant", content: "fallback output" }, finish_reason: "stop" }] });
+  });
+  const primary = [
+    { routeId: "lazy/test", provider: "antigravity-cli", account: "default", unitKey: "antigravity-cli/a1", model: opus, effort: "default" },
+    { routeId: "lazy/test", provider: "antigravity-cli", account: "default", unitKey: "antigravity-cli/a2", model: opus, effort: "default" },
+  ];
+  const backup = { routeId: "lazy/test", provider: "backup", account: "default", unitKey: "backup/default", model: "backup/ok", effort: "default" };
+  for (const withBackup of [false, true]) {
+    const { router } = buildTestRouter({
+      candidates: withBackup ? [...primary, backup] : primary,
+      catalogMap: {
+        [opus]: { contextWindow: 128_000, input: ["text"], baseUrl: "http://ag.invalid" },
+        "backup/ok": { contextWindow: 128_000, input: ["text"], baseUrl: "http://backup.invalid" },
+      },
+      runAttemptFn: (...args) => gateway.run(...args),
+    });
+    try {
+      calls.length = 0;
+      const response = await serveTestRouter(router);
+      expect(response.status).toBe(withBackup ? 200 : 400);
+      expect(calls).toEqual(withBackup ? [opus, "backup/ok"] : [opus]);
+      const body = await response.json();
+      if (!withBackup) {
+        expect(body.error.type).toBe("invalid_request_error");
+        expect(body.error.message).toContain("requires either XML tool prompts or a native tools list");
+      }
+    } finally { router.dispose(); }
   }
 });
 

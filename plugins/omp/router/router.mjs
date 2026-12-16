@@ -738,7 +738,7 @@ export class LazyRouter {
       if (tries === 1 && isGatewayRequestRejection(outcome)) {
         // Keep failing over across other models/providers while skipping repeat
         // attempts against the same model and preserving every prior attempt.
-        failure.kind = FAILURE.ADAPTER;
+        if (!outcome.verdict.gatewayRequestRejected) failure.kind = FAILURE.ADAPTER;
         this.emit("rejected", { ...where, ...this.#describe(outcome.verdict) });
         return { failure };
       }

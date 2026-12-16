@@ -24,6 +24,7 @@ import { createRemoteGeminiWeb } from "./remote-gemini-web.mjs";
 import { continueGoogle } from "./remote-google.mjs";
 import { createRawHandoff } from "./remote-handoff.mjs";
 import { createPassthrough } from "./remote-passthrough.mjs";
+import { markGatewayRequestRejected } from "./router/attempt.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
 import { buildPublicSummary, encodePublicSummary } from "./router/status-page/public-summary.mjs";
 import { createTrace, traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
@@ -148,6 +149,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           validateAgyGatewayToolTurn(turn.model, turn.parsed.context);
         } catch (error) {
           if (error?.status !== 400) throw error;
+          markGatewayRequestRejected();
           turn.settle();
           return openaiErrorResponse(400, error.message, { type: "invalid_request_error" });
         }

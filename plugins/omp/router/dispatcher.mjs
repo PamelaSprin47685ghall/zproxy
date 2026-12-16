@@ -16,7 +16,7 @@ import { isDecodeResponse } from "../lib/headers.mjs";
 import { createSseScanner, isEventStream, parseSseFrame, rebuildResponse } from "../lib/sse.mjs";
 import { withCredentialPin } from "../shim/contracts.mjs";
 import { copyBodyCache } from "../shim/inbound.mjs";
-import { readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
+import { isGatewayRequestRejected, readErrorVerdict, runAttempt, VERDICT_SOURCE } from "./attempt.mjs";
 import { classifyThrownFailure, FAILURE } from "./failures.mjs";
 import { STREAM_EVENT } from "./formats.mjs";
 
@@ -332,6 +332,7 @@ export class GatewayDispatcher {
         message: error.message,
         category: error.category,
         detail: error.detail,
+        gatewayRequestRejected: response.status === 400 && !attempt.contacted && isGatewayRequestRejected(attempt),
       });
     }
 
