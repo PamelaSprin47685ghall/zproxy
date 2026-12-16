@@ -1,11 +1,11 @@
 // Reversible runtime hooks into OMP CLI / gateway surfaces for agy-fix:
-// 1. AsyncLocalStorage-scoped default XML tool dialect for antigravity models.
+// 1. AsyncLocalStorage-scoped native/XML tool defaults for AGY models.
 // 2. Direct `streamSimple` XML provider bridge for standard OpenAI/Anthropic clients.
 // 3. Compaction model threshold coordination with agy's server-resolved `max_token_limit`.
 // 4. `ExtensionRunner.emitBeforeAgentStart` system-prompt delta capture.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isAgyModel, isAgyOpus55 } from "./agy-limits.mjs";
+import { isAgyModel, isAgyNonGemini } from "./agy-limits.mjs";
 import { isXmlDialectDefaultEnabled } from "./checkpoint-verifier.mjs";
 import { createAntigravityXmlProviderStream, isAgyOverflowGuardEnabled } from "./xml-bridge.mjs";
 
@@ -49,8 +49,8 @@ export function installOmpHooks({
 		});
 	}
 
-	// 1. In-process omp CLI: default `tools.format="auto"` -> `"xml"` ONLY for
-	//    antigravity requests via AsyncLocalStorage (zero cross-agent leak).
+	// 1. In-process omp CLI: default `tools.format="auto"` by AGY model family
+	//    via AsyncLocalStorage (zero cross-agent leak).
 	if (typeof Agent === "function" && Agent.prototype && cfgToolsFormat && typeof cfgToolsFormat.get === "function") {
 		patchMethod(Agent.prototype, "prompt", (orig) => function patchedAgentPrompt(...args) {
 			return activeDialectModelStorage.run(
@@ -105,6 +105,7 @@ export function installOmpHooks({
 			if (!isXmlDialectDefaultEnabled(env)) return raw;
 			const store = activeDialectModelStorage.getStore();
 			const activeModel = typeof store?.getModel === "function" ? store.getModel() : null;
+			if (isAgyNonGemini(activeModel)) return "native";
 			return isAgyModel(activeModel) ? "xml" : raw;
 		});
 	}
@@ -126,11 +127,11 @@ export function installOmpHooks({
 			encodeInbandToolHistory,
 			wrapInbandToolStream,
 			// OMP's Agent already owns tool formatting and parsing. In particular,
-			// an explicit native Opus 5.5 CLI turn must not be recoded by the
+			// a native non-Gemini AGY CLI turn must not be recoded by the
 			// stateless gateway bridge. A direct gateway turn has no Agent scope.
 			isEnabled: (model) =>
 				isXmlDialectDefaultEnabled(env) &&
-				!(isAgyOpus55(model) && isAgyOpus55(activeDialectModelStorage.getStore()?.getModel?.())),
+				!(isAgyNonGemini(model) && isAgyNonGemini(activeDialectModelStorage.getStore()?.getModel?.())),
 			isOverflowGuardEnabled: () => isAgyOverflowGuardEnabled(env),
 			resolveAgyLimit: (provider, modelId) => limitTracker?.getLimit?.(provider, modelId),
 			resolveObservedUsage,

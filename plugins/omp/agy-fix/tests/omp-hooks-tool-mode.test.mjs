@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { installOmpHooks } from "../src/omp-hooks.mjs";
 
 const opus = { provider: "antigravity-cli", api: "antigravity-acp", id: "claude-opus-5-5-xhigh@default" };
+const sonnet = { ...opus, id: "claude-sonnet-5-5@default" };
 const gemini = { provider: "antigravity-cli", api: "antigravity-acp", id: "gemini-4-neon" };
 const tool = { name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } };
 const nativeContext = { tools: [tool], systemPrompt: ["system"], messages: [{ role: "user", content: "lookup", timestamp: 1 }] };
@@ -69,8 +70,11 @@ test("Opus 5.5 CLI preserves explicit native tools without changing concurrent g
 test("Opus 5.5 CLI keeps its one preformatted XML payload and gateway native opt-out still passes through", async () => {
 	const f = fixture();
 	try {
-		for (const setting of ["auto", "xml"]) {
-			const { format, call } = await new f.Agent(opus, setting).prompt(xmlContext, {});
+		for (const model of [opus, sonnet]) {
+			const auto = await new f.Agent(model, "auto").prompt(nativeContext, {});
+			expect(auto.format).toBe("native");
+			expect(auto.call.context).toBe(nativeContext);
+			const { format, call } = await new f.Agent(model, "xml").prompt(xmlContext, {});
 			expect(format).toBe("xml");
 			expect(call.context).toBe(xmlContext);
 			expect(call.bridgeMeta).toBeUndefined();

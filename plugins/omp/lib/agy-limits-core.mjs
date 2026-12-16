@@ -50,6 +50,12 @@ export function normalizeAgyModelId(modelId) {
   return modelId.trim().toLowerCase().replace(/@default$/u, "");
 }
 
+export function isAgyNonGemini(model) {
+  if (!isAgyModel(model) || model.provider !== "antigravity-cli") return false;
+  const id = normalizeAgyModelId(model.id);
+  return Boolean(id) && !/^gemini(?:-|$)/u.test(id);
+}
+
 export function isAgyOpus55(model) {
   return isAgyModel(model) && model.provider === "antigravity-cli" &&
     normalizeAgyModelId(model.id).replace(/-(?:low|medium|high|xhigh)$/u, "") === "claude-opus-5-5";

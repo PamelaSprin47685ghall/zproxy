@@ -12,6 +12,7 @@ import { createRemoteGateway } from "./remote.mjs";
 
 const provider = "antigravity-cli";
 const opus = "claude-opus-5-5";
+const sonnet = "claude-sonnet-5-5";
 const gemini = "gemini-4-neon";
 const callId = "agy_0123456789abcdef0123456789abcdef";
 const name = "lookup";
@@ -48,6 +49,8 @@ test("zproxy carries Opus 5.5 native vs XML ownership through the real gateway; 
   const dir = await mkdtemp(join(tmpdir(), "zproxy-agy-opus-"));
   const modelsFile = join(dir, "models.yml");
   const oldMode = process.env.AGY_FIX_OPUS_55_TOOL_FORMAT;
+  const oldGeneralMode = process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT;
+  delete process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT;
   const observations = [];
   let gateway, previousHooks;
   try {
@@ -116,6 +119,9 @@ test("zproxy carries Opus 5.5 native vs XML ownership through the real gateway; 
     expect(observations.at(-1).tools).toEqual([]);
 
     process.env.AGY_FIX_OPUS_55_TOOL_FORMAT = "xml";
+    const sonnetNative = await readSse(await request(sonnet, { tools: [tool] }));
+    expect(sonnetNative).toMatchObject({ ids: [callId], name, args: JSON.stringify(args), finish: ["tool_calls"] });
+    expect(observations.at(-1)).toMatchObject({ id: sonnet, tools: [name], sys: "" });
     const xml = await readSse(await request(opus, { tools: [tool], tool_choice: "required" }));
     expect(xml.ids).toHaveLength(1);
     expect(xml).toMatchObject({ indices: [0], name, args: JSON.stringify(args), finish: ["tool_calls"], text: "" });
@@ -125,6 +131,14 @@ test("zproxy carries Opus 5.5 native vs XML ownership through the real gateway; 
     expect(followXml).toMatchObject({ indices: [], text: "received fixture-result", finish: ["stop"] });
     expect(JSON.stringify(observations.at(-1).last)).toContain("<tool_response>");
 
+    process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT = "xml";
+    const sonnetXml = await readSse(await request(sonnet, { tools: [tool], tool_choice: "required" }));
+    expect(sonnetXml).toMatchObject({ indices: [0], name, args: JSON.stringify(args), finish: ["tool_calls"] });
+    expect(observations.at(-1)).toMatchObject({ id: sonnet, tools: [] });
+    expect(observations.at(-1).sys).toContain("<tools>");
+    process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT = "native";
+    const opusNativeOverride = await readSse(await request(opus, { tools: [tool] }));
+    expect(opusNativeOverride.ids).toEqual([callId]);
     process.env.AGY_FIX_OPUS_55_TOOL_FORMAT = "native";
     const neon = await readSse(await request(gemini, { tools: [tool] }));
     expect(neon).toMatchObject({ indices: [0], name, args: JSON.stringify(args), finish: ["tool_calls"] });
@@ -132,6 +146,8 @@ test("zproxy carries Opus 5.5 native vs XML ownership through the real gateway; 
     expect(observations.at(-1).sys).toContain("<tools>");
   } finally {
     if (previousHooks) setProviderHooks(provider, previousHooks);
+    if (oldGeneralMode === undefined) delete process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT;
+    else process.env.AGY_FIX_NON_GEMINI_TOOL_FORMAT = oldGeneralMode;
     if (oldMode === undefined) delete process.env.AGY_FIX_OPUS_55_TOOL_FORMAT;
     else process.env.AGY_FIX_OPUS_55_TOOL_FORMAT = oldMode;
     await gateway?.close();

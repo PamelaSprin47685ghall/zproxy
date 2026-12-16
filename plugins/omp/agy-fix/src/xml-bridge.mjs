@@ -6,6 +6,7 @@ import {
 	AGY_OVERFLOW_GUARD_BUFFER_TOKENS,
 	estimateAgyContextTokens,
 	isAgyModel,
+	isAgyNonGemini,
 	isAgyOpus55,
 	makeAgyContextOverflowError,
 	toOmpCompactionBase,
@@ -43,14 +44,19 @@ const gatewayToolPolicy = new AsyncLocalStorage();
 /** OMP rebuilds ACP options; keep the gateway-only policy outside those options. */
 export function withAgyGatewayToolPolicy(toolChoice, run, env = process.env) {
 	if (env.AGY_FIX_OFF && String(env.AGY_FIX_OFF).trim()) return gatewayToolPolicy.run(null, run);
-	const format = env.AGY_FIX_OPUS_55_TOOL_FORMAT?.trim().toLowerCase() === "xml" ? "xml" : "native";
-	return gatewayToolPolicy.run({ format, toolChoice }, run);
+	const configured = env.AGY_FIX_NON_GEMINI_TOOL_FORMAT?.trim().toLowerCase();
+	const format = configured === "xml" || configured === "native" ? configured : undefined;
+	const opusFormat = env.AGY_FIX_OPUS_55_TOOL_FORMAT?.trim().toLowerCase() === "xml" ? "xml" : "native";
+	return gatewayToolPolicy.run({ format, opusFormat, toolChoice }, run);
 }
 
 export function validateAgyGatewayToolPolicy(model, context, xmlEnabled, ProviderHttpError) {
-	const policy = isAgyOpus55(model) ? gatewayToolPolicy.getStore() : undefined;
+	const policy = isAgyNonGemini(model) ? gatewayToolPolicy.getStore() : undefined;
 	if (!policy) return null;
-	const format = policy.format === "xml" && !xmlEnabled ? "native" : policy.format;
+	const opus55 = isAgyOpus55(model);
+	const label = opus55 ? "AGY Opus 5.5" : "AGY non-Gemini";
+	const requested = policy.format ?? (opus55 ? policy.opusFormat : "native");
+	const format = requested === "xml" && !xmlEnabled ? "native" : requested;
 	const tools = context?.tools;
 	if (Array.isArray(tools) && tools.length > 0) {
 		const invalidRequest = (message) => {
@@ -59,13 +65,13 @@ export function validateAgyGatewayToolPolicy(model, context, xmlEnabled, Provide
 		};
 		const system = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
 		if (hasInbandToolPrompt(system)) {
-			throw invalidRequest("AGY Opus 5.5 requires either XML tool prompts or a native tools list, not both.");
+			throw invalidRequest(`${label} requires either XML tool prompts or a native tools list, not both.`);
 		}
 		const choice = policy.toolChoice;
 		// ACP does not implement tool_choice. Do not silently downgrade an
 		// explicit requirement or switch formats mid-conversation.
 		if (format === "native" && choice != null && choice !== "auto" && choice !== "none") {
-			throw invalidRequest("AGY Opus 5.5 native tools do not support required or named tool_choice; use AGY_FIX_OPUS_55_TOOL_FORMAT=xml for the entire conversation.");
+			throw invalidRequest(`${label} native tools do not support required or named tool_choice; use AGY_FIX_NON_GEMINI_TOOL_FORMAT=xml for the entire conversation.`);
 		}
 	}
 	return { format, toolChoice: policy.toolChoice };
