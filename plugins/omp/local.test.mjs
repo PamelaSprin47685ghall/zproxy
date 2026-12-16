@@ -326,7 +326,7 @@ test("Forge route rejects invalid envelopes without exposing input", async () =>
 test("Forge route retries through a private socket and preserves upstream errors", async () => {
   const directory = await mkdtemp(join(import.meta.dir, "forge-local-"));
   const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
-  let attempts = 0, fail = false;
+  let attempts = 0, fault;
   const usage = attempt => ({
     prompt_tokens: 10 + attempt, completion_tokens: 7, total_tokens: 17 + attempt,
     prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
@@ -338,7 +338,11 @@ test("Forge route retries through a private socket and preserves upstream errors
     req.on("end", () => {
       expect(req.url).toBe("/fixture");
       JSON.parse(Buffer.concat(chunks).toString());
-      if (fail) { res.writeHead(502, { "content-type": "application/json" }); res.end('{"error":{"message":"fixture failure"}}'); return; }
+      if (fault) {
+        res.writeHead(fault.status, { "content-type": "application/json" });
+        res.end(fault.body);
+        return;
+      }
       attempts++;
       const message = attempts === 1 ? { role: "assistant", content: "bare narration" }
         : { role: "assistant", reasoning_content: "final thought", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
@@ -357,10 +361,19 @@ test("Forge route retries through a private socket and preserves upstream errors
     expect(completed.choices[0].message.tool_calls[0].function.name).toBe("lookup");
     expect(completed.usage).toEqual(usage(2));
     expect(attempts).toBe(2);
-    fail = true;
+    fault = { status: 502, body: '{"error":{"message":"fixture failure"}}' };
     const rejected = await send();
     expect(rejected.status).toBe(502);
     expect((await rejected.json()).error.message).toBe("fixture failure");
+    fault = { status: 503, body: "" };
+    const empty = await send();
+    expect(empty.status).toBe(503);
+    expect(await empty.text()).toBe("");
+    fault = { status: 200, body: "not-json-private-fixture" };
+    const invalid = await send();
+    expect(invalid.status).toBe(502);
+    expect((await invalid.json()).error.message).toBe("Invalid Forge request.");
+    expect(attempts).toBe(2);
   } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
 });
 

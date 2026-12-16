@@ -43,6 +43,29 @@ module OmpWorker =
             let text = if masked.Length > 4000 then masked.Substring(0, 4000) + "..." else masked
             lock logLock (fun () -> eprintfn "zproxy: omp[%s/%s] %s" role stream text)
 
+    /// Bun uses Content-Length: 0 rather than chunked when no bytes were written.
+    /// Keep the private protocol strict for every response containing data.
+    let responseFraming (head: HttpWire.Head) =
+        let reject code message =
+            eprintfn "zproxy: omp ipc response rejected code=%s" code
+            raise (InvalidDataException(message))
+        let parts = head.StartLine.Split(' ', 3)
+        let status =
+            match parts with
+            | [| "HTTP/1.1"; value; _ |] ->
+                match Int32.TryParse(value) with true, code when code >= 200 && code <= 599 -> code | _ -> 0
+            | _ -> 0
+        if status = 0 then reject "invalid_status" "Invalid OMP response status."
+        let fields (name: string) =
+            head.Headers
+            |> List.choose (fun (key, value) -> if key.Equals(name, StringComparison.OrdinalIgnoreCase) then Some value else None)
+        let hasBody =
+            match fields "Transfer-Encoding", fields "Content-Length" with
+            | [ encoding ], [] when encoding.Equals("chunked", StringComparison.OrdinalIgnoreCase) -> true
+            | [], [ "0" ] -> false
+            | _ -> reject "invalid_framing" "The OMP worker response must be chunked or explicitly empty."
+        status, hasBody
+
     type Worker(options: Options.OmpOptions, role: string) =
         let folder = Path.Combine(Path.GetTempPath(), "zpx-" + Guid.NewGuid().ToString("N").Substring(0, 12))
         let socketPath = Path.Combine(folder, "worker.sock")
@@ -168,18 +191,10 @@ module OmpWorker =
                 writers[id] <- writing
                 writing.ContinueWith((fun (_: Task) -> writers.TryRemove(id) |> ignore), TaskScheduler.Default) |> ignore
                 let! head = connection.ReadHeadAsync(token)
-                let parts = head.StartLine.Split(' ', 3)
-                let status =
-                    match parts with
-                    | [| "HTTP/1.1"; value; _ |] ->
-                        match Int32.TryParse(value) with true, code when code >= 200 && code <= 599 -> code | _ -> 0
-                    | _ -> 0
-                if status = 0 then raise (InvalidDataException("Invalid OMP response status."))
-                let framing = head.Headers |> List.filter (fun (name, _) -> name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
-                if framing.Length <> 1 || not ((snd framing.Head).Equals("chunked", StringComparison.OrdinalIgnoreCase)) then
-                    raise (InvalidDataException("The OMP worker must stream a chunked response."))
+                let status, hasBody = responseFraming head
                 let response = new HttpResponseMessage(enum<HttpStatusCode> status)
-                response.Content <- new StreamContent(new Flow.OwnedReadStream(connection.Body, close))
+                let body = if hasBody then connection.Body else Stream.Null
+                response.Content <- new StreamContent(new Flow.OwnedReadStream(body, close))
                 HttpUtils.addResponseHeaders response head.Headers
                 return response, head.Headers
             with error ->

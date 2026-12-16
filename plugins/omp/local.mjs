@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // The local worker has no account store, upstream URL, or network fetch path.
 import { chmod, lstat, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { decodeUpstream, errorResponse, jsonResponse } from "./local-codec.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./lib/errors.mjs";
@@ -75,22 +76,37 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
         if (!callback || !correlation) return errorResponse("Missing Forge callback.", 400);
         trace = createTrace("local-forge");
         let failure;
-        const infer = (attempt, { signal }) => new Promise((resolve, reject) => {
+        // Never log the callback capability, payload, transport error text, or provider credentials.
+        const diagnostic = createHash("sha256").update(correlation).digest("hex").slice(0, 16);
+        const infer = (attempt, { attempt: number, signal }) => new Promise((resolve, reject) => {
+          let settled = false;
+          const fail = (kind, status) => {
+            if (settled) return;
+            settled = true;
+            if (!signal?.aborted) console.error(`zproxy-omp forge callback id=${diagnostic} attempt=${number} code=${kind}${status === undefined ? "" : ` status=${status}`}`);
+            reject(new Error("Inference callback failed."));
+          };
           const outbound = unixRequest({ socketPath: callback, path: "/" + correlation, method: "POST", headers: { "content-type": "application/json" }, signal }, response => {
             const chunks = []; let length = 0;
-            response.on("data", chunk => { length += chunk.length; if (length > 16 * 1024 * 1024) outbound.destroy(new Error("Forge response exceeds limit.")); else chunks.push(chunk); });
-            response.on("error", reject);
+            response.on("data", chunk => {
+              length += chunk.length;
+              if (length > 16 * 1024 * 1024) { fail("response_limit"); outbound.destroy(); }
+              else chunks.push(chunk);
+            });
+            response.on("error", () => fail("response_transport"));
             response.on("end", () => {
+              if (settled) return;
               const data = Buffer.concat(chunks);
               if (response.statusCode < 200 || response.statusCode >= 300) {
                 failure = { status: response.statusCode, body: data, contentType: response.headers["content-type"] || "application/json" };
-                reject(new Error("Upstream request failed."));
-              } else {
-                try { resolve(JSON.parse(data.toString("utf8"))); } catch (error) { reject(error); }
+                fail(data.length ? "http_status" : "http_status_empty", response.statusCode);
+                return;
               }
+              try { const decoded = JSON.parse(data.toString("utf8")); settled = true; resolve(decoded); }
+              catch { fail(data.length ? "invalid_json" : "empty_json", response.statusCode); }
             });
           });
-          outbound.on("error", reject);
+          outbound.on("error", () => fail("request_transport"));
           outbound.end(JSON.stringify(attempt));
         });
         let result;

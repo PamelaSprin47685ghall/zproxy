@@ -26,6 +26,19 @@ module PluginTests =
         ({ Response = response; Metadata = metadata }: Contracts.RemoteReply), content
 
     [<Fact>]
+    let ``OMP IPC preserves empty upstream errors without relaxing nonempty framing`` () =
+        let head status fields : HttpWire.Head =
+            { StartLine = status; Headers = fields }
+        let status = "HTTP/1.1 503 Service Unavailable"
+        Assert.Equal((503, false), OmpWorker.responseFraming (head status [ "Content-Length", "0" ]))
+        Assert.Equal((503, true), OmpWorker.responseFraming (head status [ "Transfer-Encoding", "Chunked" ]))
+        for fields in [ []; [ "Content-Length", "1" ]; [ "Content-Length", "0"; "Content-Length", "0" ]
+                        [ "Transfer-Encoding", "chunked"; "Content-Length", "0" ]; [ "Transfer-Encoding", "gzip" ] ] do
+            Assert.Throws<InvalidDataException>(fun () -> OmpWorker.responseFraming (head status fields) |> ignore) |> ignore
+        Assert.Throws<InvalidDataException>(fun () ->
+            OmpWorker.responseFraming (head "HTTP/1.1 101 Switching Protocols" [ "Content-Length", "0" ]) |> ignore) |> ignore
+
+    [<Fact>]
     let portableForgeActivatesLocalWorkerWithoutVenv () = task {
         let directory = Path.Combine(Path.GetTempPath(), "zproxy-forge-prepared-" + Guid.NewGuid().ToString("N"))
         let options: Options.OmpOptions = { Directory = directory; Bun = ""; Config = None; ReasoningOrder = false }

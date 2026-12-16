@@ -6,6 +6,7 @@ open System.IO
 open System.Net.Http
 open System.Runtime.ExceptionServices
 open System.Security.Cryptography
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -116,7 +117,29 @@ module OmpForge =
                 | true, handler ->
                     task {
                         use linked = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, context.RequestAborted)
-                        do! handler context linked.Token
+                        try
+                            do! handler context linked.Token
+                        with
+                        | :? OperationCanceledException when linked.IsCancellationRequested ->
+                            context.Abort()
+                        | error ->
+                            let traceId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))).Substring(0, 16).ToLowerInvariant()
+                            let code =
+                                match error with
+                                | :? InvalidDataException -> "invalid_data"
+                                | :? HttpRequestException -> "upstream_transport"
+                                | :? IOException -> "upstream_io"
+                                | :? OperationCanceledException -> "upstream_timeout"
+                                | _ -> "unexpected"
+                            eprintfn "zproxy: forge callback id=%s code=%s" traceId code
+                            if context.Response.HasStarted then context.Abort()
+                            else
+                                context.Response.Clear()
+                                context.Response.StatusCode <- if code = "upstream_timeout" then 504 else 502
+                                context.Response.ContentType <- "application/json"
+                                do! context.Response.WriteAsync(
+                                    "{\"error\":{\"message\":\"The Forge inference callback failed. It was not replayed.\",\"type\":\"upstream_error\"}}",
+                                    linked.Token)
                     } :> Task
 
         let ensureStartedAsync (ct: CancellationToken) = task {

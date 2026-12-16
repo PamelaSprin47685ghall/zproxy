@@ -199,6 +199,32 @@ module OmpForgeTests =
             else ch))
 
     [<Fact>]
+    let ``CallbackHost returns a diagnosable failure without replaying or exposing the exception`` () = task {
+        if OperatingSystem.IsLinux() then
+            do! withTempFolder (fun folder -> task {
+                let host = new OmpForge.CallbackHost(folder)
+                let mutable calls = 0
+                let fail (_: Microsoft.AspNetCore.Http.HttpContext) (_: CancellationToken) =
+                    calls <- calls + 1
+                    Task.FromException(InvalidDataException("private upstream fixture"))
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+                try
+                    let! struct (socketPath, correlationId, registration) = host.RegisterAsync(fail, deadline.Token)
+                    use _ = registration
+                    use client = createUnixClient socketPath
+                    use! response = sendUnix client HttpMethod.Post ("/" + correlationId) (Some "{}") deadline.Token
+                    Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode)
+                    Assert.Equal("application/json", response.Content.Headers.ContentType.MediaType)
+                    let! body = response.Content.ReadAsStringAsync(deadline.Token)
+                    Assert.Contains("It was not replayed.", body)
+                    Assert.DoesNotContain("private upstream fixture", body)
+                    Assert.Equal(1, calls)
+                finally
+                    (disposeHost host).GetAwaiter().GetResult()
+            })
+    }
+
+    [<Fact>]
     let ``CallbackHost starts lazily, shares one 0600 socket under concurrent registrations, and disposes cleanly when unused`` () = task {
         if OperatingSystem.IsLinux() then
             // Sub-case 1: Dispose without ever registering must stay lazy, idempotent, and reject future registrations.
