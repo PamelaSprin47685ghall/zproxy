@@ -8,13 +8,14 @@ the larger AppImage does not start OMP.
 
 ## Build
 
-Use Ubuntu 24.04 x86-64, Python 3.11 or newer, Git, and the .NET SDK selected by
+Use Ubuntu 24.04 x86-64, Python 3.12 or newer, Git, and the .NET SDK selected by
 `global.json`. Install `clang`, `libzstd-dev`, `zlib1g-dev`, `libssl-dev`, and
 `desktop-file-utils`. Then run from the repository root:
 
 ```sh
 python3 scripts/prepare-omp.py
 python3 scripts/prepare-gemini-web.py
+python3 scripts/prepare-forge.py
 plugins/omp/bin/bun run --cwd plugins/omp test
 dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
   --runtime linux-x64 --self-contained true -p:PublishAot=true \
@@ -51,6 +52,7 @@ The image includes these important paths:
 | `usr/bin/bun` | Pinned baseline x86-64 Bun |
 | `usr/lib/zproxy/omp` | Optional plugin and complete OMP runtime graph |
 | `usr/lib/zproxy/omp/bin/zproxy-gemini-web` | Optional slim static Go Gemini Web protocol worker (when prepared) |
+| `usr/lib/zproxy/omp/forge/site-packages` | Bundled Forge and its pure-Python dependencies |
 | `usr/lib/zproxy/omp/agy-fix` | In-process agy-fix runtime patch (system-prompt demotion, chunked replay, stateless recovery) |
 | `usr/lib/zproxy/lib` | zstd, OpenSSL, and non-glibc dependency closure |
 | `usr/share/zproxy/bundle.json` | Source, lock, binary, library, and platform provenance |
@@ -63,7 +65,9 @@ sets the bundled OMP and Bun paths and then passes every argument to the core.
 The normal `ZPROXY_OMP_DIR`, `ZPROXY_BUN`, `--omp-dir`, and `--bun` overrides
 remain available.
 
-No host Bun or .NET installation is needed at runtime. The host supplies the
+No host Bun or .NET installation is needed at runtime. Forge tool calls require
+Python 3.12 or newer as `python3` on the service's `PATH`. The image ships the
+Forge modules, not the build host's virtual environment. The host supplies the
 Linux kernel, compatible glibc, and CA trust roots. The manifest records the
 maximum GLIBC symbol version used by the ELF files. This is a minimum ABI
 requirement, not a promise about every distribution. Optional outside programs

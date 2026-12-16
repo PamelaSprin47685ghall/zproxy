@@ -52,18 +52,19 @@ python3 scripts/smoke-native.py --binary artifacts/linux-x64/ZProxy
 
 重插件不固定上游版本：每次准备构建时，`scripts/prepare-omp.py` 取样 OMP 的默认分支最新提交，并从官方源取最新的 Bun、native addon 与 AppImage 工具。进程内 `agy-fix` 补丁（`plugins/omp/agy-fix`）随本仓库维护，不随上游取样。共享原语、远端特性、本地解码管线、路由引擎与宿主桥接（`plugins/omp/lib`、`plugins/omp/features`、`plugins/omp/local`、`plugins/omp/router`、`plugins/omp/shim`）均由本仓库维护，来源与许可见 [NOTICE-shims.md](plugins/omp/NOTICE-shims.md)。交接补丁按唯一精确锚点幂等应用，上游一移动就重新校验语义，不会默默套用失效补丁。npm 依赖树随取样源码重新解析，`bun.lock` 在构建时重生成。没有下载摘要固定表；产物把本次实际的 OMP commit、Bun 版本、worker 与 addon 摘要写入随包的 `bundle.json`，供事后追溯。同一份源码重跑构建结果不变，不同日期取样得到不同上游版本，这是预期行为。
 
-在已有 NativeAOT 产物基础上，使用 Python 3.11 或更新版本：
+在已有 NativeAOT 产物基础上，使用 Python 3.12 或更新版本：
 
 ```sh
 sudo apt-get install --no-install-recommends -y desktop-file-utils
 python3 scripts/prepare-omp.py
+python3 scripts/prepare-forge.py
 plugins/omp/bin/bun run --cwd plugins/omp test
 python3 scripts/smoke-omp.py --binary artifacts/linux-x64/ZProxy --omp-dir plugins/omp
 python3 scripts/build-appimage.py --binary artifacts/linux-x64/ZProxy
 python3 scripts/smoke-appimage.py --image artifacts/zproxy-omp-linux-x64.AppImage
 ```
 
-AppImage 包含本体、Bun、OMP 运行所需源码和 production npm 包、native addon、进程内 `agy-fix` 补丁、Zstd/OpenSSL 及非 glibc 动态依赖。它不要求主机安装 Bun、Go 或 .NET；主机仍提供 Linux 内核、glibc 和 CA 信任根。构建用 `readelf` 计算所需 GLIBC 符号下限，并把结果与二进制 hash、源版本、库版本写入随包的 `bundle.json`。Ubuntu 24.04 是构建基线，实际 ABI 下限以该次产物的 manifest 为准。产物不承诺在任意 Linux 发行版上运行。
+AppImage 包含本体、Bun、OMP 运行所需源码和 production npm 包、native addon、进程内 `agy-fix` 补丁、Zstd/OpenSSL 及非 glibc 动态依赖。它不要求主机安装 Bun、Go 或 .NET；主机仍提供 Linux 内核、glibc 和 CA 信任根。Forge 的 Python 依赖随包分发，启用 OMP 工具调用时，服务的 `PATH` 必须能找到 Python 3.12 或更新版本的 `python3`。构建用 `readelf` 计算所需 GLIBC 符号下限，并把结果与二进制 hash、源版本、库版本写入随包的 `bundle.json`。Ubuntu 24.04 是构建基线，实际 ABI 下限以该次产物的 manifest 为准。产物不承诺在任意 Linux 发行版上运行。
 
 安装 FUSE 时可以直接执行 AppImage；也可以解包运行：
 
