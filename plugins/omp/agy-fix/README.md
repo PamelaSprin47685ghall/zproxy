@@ -15,6 +15,12 @@ Standalone `omp` extension fixing Antigravity CLI (`antigravity-cli`) provider l
 omp plugin link /home/kunweiz/Desktop/vibe/agy-fix
 ```
 
+## Opus 5.5 tools
+
+- Direct OMP: `tools.format: native` keeps the standard ACP/MCP tools and results. `tools.format: xml` lets OMP encode and decode its own XML. The extension still defaults `auto` to XML, but does not apply the gateway converter a second time inside the Opus Agent.
+- Through zproxy: standard OpenAI `tools` on the AGY Opus 5.5 route default to native ACP/MCP. Repeat the same `tools` catalog when returning a native tool result so the parked ACP call can receive it. An OMP client that already encoded XML sends no standard `tools`; its XML and tool results stay textual and it owns the decode. Do not mix the rendered OMP XML tool catalog with a standard `tools` list on the same request.
+- To translate standard OpenAI tools to XML on the **server** instead, set `AGY_FIX_OPUS_55_TOOL_FORMAT=xml` on the zproxy server. Use this mode for explicit `tool_choice: required` or a named tool, which AGY ACP's native adapter cannot enforce. Keep the chosen mode for the whole conversation. The global `AGY_FIX_XML_DIALECT=0` still disables the server-side XML bridge. These Opus rules do not change AGY Gemini or Gemini Web.
+
 ## Uninstalling `agy-shim`
 
 Once `agy-fix` is linked, remove `PI_AGY_PATH=/usr/local/bin/agy-shim` from `~/.env` and `~/.omp/.env` (or `~/private/omp/.env`), then optionally remove `/usr/local/bin/agy-shim`.

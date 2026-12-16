@@ -76,7 +76,7 @@ const TEST_MODEL = {
  * unstable_forkSession, closeSession, setSessionConfigOption, prompt, cancel,
  * and MCP tool calls for deterministic end-to-end AgyHost tests.
  */
-function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPromptTurn = null, onCancel = null } = {}) {
+function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPromptTurn = null, onCancel = null, modelId = TEST_MODEL.id } = {}) {
 	let nextSessionSeq = 1;
 	const calls = {
 		newSession: [],
@@ -112,7 +112,7 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 				return {
 					sessionId: id,
 					configOptions: [
-						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "model", type: "select", currentValue: modelId, options: [{ value: modelId }] },
 						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
 					],
 				};
@@ -125,7 +125,7 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 				if (!sessions.has(params.sessionId)) sessions.set(params.sessionId, { prompts: [] });
 				return {
 					configOptions: [
-						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "model", type: "select", currentValue: modelId, options: [{ value: modelId }] },
 						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
 					],
 				};
@@ -139,7 +139,7 @@ function createFakeAcpHarness({ failFork = false, onLoadSession = null, onPrompt
 				return {
 					sessionId: id,
 					configOptions: [
-						{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+						{ id: "model", type: "select", currentValue: modelId, options: [{ value: modelId }] },
 						{ id: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
 					],
 				};
@@ -341,11 +341,12 @@ describe("agy-fix runtime patch integration", () => {
 		await host.dispose();
 	});
 
-	test("Tier 2 cold-ingests >150KB non-agy transcript via prompt+retry-cancel with zero garbage and resumes natively on Turn 2", async () => {
+	test.each([TEST_MODEL, { ...TEST_MODEL, id: "claude-opus-5-5", name: "claude-opus-5-5" }])("Tier 2 cold-ingests and resumes native tools on Turn 2 with $id", async (model) => {
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fix-chunk-"));
 		let realTurns = 0;
 
 		const harness = createFakeAcpHarness({
+			modelId: model.id,
 			onPromptTurn: async ({ sessionId, emitUpdate, onCall }) => {
 				realTurns += 1;
 				if (realTurns === 1) {
@@ -411,9 +412,10 @@ describe("agy-fix runtime patch integration", () => {
 		];
 
 		// Turn 1: Tier 2 ingests prefix chunks via prompt + retry-cancel, then streams final chunk -> toolUse!
-		const w1 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: history, tools }, {}, w1);
+		const w1 = new StepWriter(model, new AssistantMessageEventStream());
+		await host.step(model, { systemPrompt: ompPluginSys, messages: history, tools }, {}, w1);
 		expect(w1.output.stopReason).toBe("toolUse");
+		expect(w1.output.content.find((c) => c.type === "toolCall")).toMatchObject({ name: "echo", arguments: { msg: "ping" } });
 		expect(harness.calls.cancels.length).toBeGreaterThanOrEqual(2); // >= 2 intermediate chunks cancelled!
 		expect(harness.calls.prompts.length).toBeGreaterThanOrEqual(3); // >= 2 pre-chunks + 1 final chunk
 		// FIFO RPC barrier: setSessionConfigOption called both on initial configure and after prefix ingestion!
@@ -438,8 +440,8 @@ describe("agy-fix runtime patch integration", () => {
 			content: [{ type: "text", text: "PONG_42" }],
 			timestamp: 1000,
 		};
-		const w2 = new StepWriter(TEST_MODEL, new AssistantMessageEventStream());
-		await host.step(TEST_MODEL, { systemPrompt: ompPluginSys, messages: [...history, w1.output, tr], tools }, {}, w2);
+		const w2 = new StepWriter(model, new AssistantMessageEventStream());
+		await host.step(model, { systemPrompt: ompPluginSys, messages: [...history, w1.output, tr], tools }, {}, w2);
 
 		expect(w2.output.stopReason).toBe("stop");
 		expect(w2.output.content.find((c) => c.type === "text")?.text).toBe("FINAL:PONG_42");

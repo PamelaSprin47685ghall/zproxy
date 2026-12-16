@@ -5,7 +5,7 @@
 // 4. `ExtensionRunner.emitBeforeAgentStart` system-prompt delta capture.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isAgyModel } from "./agy-limits.mjs";
+import { isAgyModel, isAgyOpus55 } from "./agy-limits.mjs";
 import { isXmlDialectDefaultEnabled } from "./checkpoint-verifier.mjs";
 import { createAntigravityXmlProviderStream, isAgyOverflowGuardEnabled } from "./xml-bridge.mjs";
 
@@ -125,7 +125,12 @@ export function installOmpHooks({
 			renderInbandToolPrompt,
 			encodeInbandToolHistory,
 			wrapInbandToolStream,
-			isEnabled: () => isXmlDialectDefaultEnabled(env),
+			// OMP's Agent already owns tool formatting and parsing. In particular,
+			// an explicit native Opus 5.5 CLI turn must not be recoded by the
+			// stateless gateway bridge. A direct gateway turn has no Agent scope.
+			isEnabled: (model) =>
+				isXmlDialectDefaultEnabled(env) &&
+				!(isAgyOpus55(model) && isAgyOpus55(activeDialectModelStorage.getStore()?.getModel?.())),
 			isOverflowGuardEnabled: () => isAgyOverflowGuardEnabled(env),
 			resolveAgyLimit: (provider, modelId) => limitTracker?.getLimit?.(provider, modelId),
 			resolveObservedUsage,

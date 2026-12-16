@@ -9,6 +9,14 @@
 
 import * as fs from "node:fs";
 import { installAgyFixPatch } from "./patch.mjs";
+import { isXmlDialectDefaultEnabled } from "./checkpoint-verifier.mjs";
+import { validateAgyGatewayToolPolicy } from "./xml-bridge.mjs";
+
+export { withAgyGatewayToolPolicy } from "./xml-bridge.mjs";
+
+export function validateAgyGatewayToolTurn(model, context) {
+	return validateAgyGatewayToolPolicy(model, context, isXmlDialectDefaultEnabled());
+}
 
 const ACTIVATION_SLOT = Symbol.for("agy-fix.extension-activated.v1");
 

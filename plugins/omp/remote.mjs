@@ -27,7 +27,7 @@ import { createPassthrough } from "./remote-passthrough.mjs";
 import { sanitizeDirectResponse } from "./router/direct-guard.mjs";
 import { buildPublicSummary, encodePublicSummary } from "./router/status-page/public-summary.mjs";
 import { createTrace, traceContext, traceHeaders, traceStream, traceUrl } from "./trace.mjs";
-import activateAgyFix from "./agy-fix/src/main.mjs";
+import activateAgyFix, { validateAgyGatewayToolTurn, withAgyGatewayToolPolicy } from "./agy-fix/src/main.mjs";
 
 export { validateConfig };
 
@@ -143,6 +143,14 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       excludeProviders: disabled,
       fetch: testFetch,
       rawResponseHandoff(turn) {
+        // Validate ACP mode before the ordinary stream adapter starts HTTP 200.
+        try {
+          validateAgyGatewayToolTurn(turn.model, turn.parsed.context);
+        } catch (error) {
+          if (error?.status !== 400) throw error;
+          turn.settle();
+          return openaiErrorResponse(400, error.message, { type: "invalid_request_error" });
+        }
         applyProviderRequestPolicy(turn);
         const base = turn.options.fetch ?? chooseFetch(turn.model);
         const custom = features.usesCustomTransport(turn.model);
@@ -281,9 +289,9 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         });
         let result;
         try {
-          result = await (trace
+          result = await withAgyGatewayToolPolicy(body.tool_choice, () => (trace
             ? traceContext.run(trace, () => (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope))
-            : (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope));
+            : (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope)));
           if (!routing) result = await sanitizeDirectResponse(result);
         } catch (error) {
           if (trace) {

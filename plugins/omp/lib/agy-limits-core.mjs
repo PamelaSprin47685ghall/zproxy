@@ -4,6 +4,7 @@
 
 export const AGY_CHECKPOINT_STEP_TYPE = 23;
 
+
 /**
  * Safety headroom subtracted from agy's `max_token_limit` when advertising
  * effective context windows and projecting into `omp` compaction bases.
@@ -47,6 +48,11 @@ export function isAgyModel(model) {
 export function normalizeAgyModelId(modelId) {
   if (typeof modelId !== "string") return "";
   return modelId.trim().toLowerCase().replace(/@default$/u, "");
+}
+
+export function isAgyOpus55(model) {
+  return isAgyModel(model) && model.provider === "antigravity-cli" &&
+    normalizeAgyModelId(model.id).replace(/-(?:low|medium|high|xhigh)$/u, "") === "claude-opus-5-5";
 }
 
 export function toOmpCompactionBase(agyLimit) {

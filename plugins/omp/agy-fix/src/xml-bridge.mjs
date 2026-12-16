@@ -1,13 +1,16 @@
 // `antigravity-cli` XML in-band tool-dialect provider bridge.
 // Neutral XML encoding/canonicalization primitives live in ../../lib/xml-dialect.mjs.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	AGY_OVERFLOW_GUARD_BUFFER_TOKENS,
 	estimateAgyContextTokens,
 	isAgyModel,
+	isAgyOpus55,
 	makeAgyContextOverflowError,
 	toOmpCompactionBase,
 } from "./agy-limits.mjs";
+import { hasInbandToolPrompt } from "./demoter.mjs";
 import {
 	buildXmlDialectContext,
 	canonicalizeXmlAssistantMessage,
@@ -33,6 +36,39 @@ export function isAgyOverflowGuardEnabled(env = process.env) {
 	if (typeof raw !== "string") return true;
 	const norm = raw.trim().toLowerCase();
 	return norm !== "0" && norm !== "false" && norm !== "off";
+}
+
+const gatewayToolPolicy = new AsyncLocalStorage();
+
+/** OMP rebuilds ACP options; keep the gateway-only policy outside those options. */
+export function withAgyGatewayToolPolicy(toolChoice, run, env = process.env) {
+	if (env.AGY_FIX_OFF && String(env.AGY_FIX_OFF).trim()) return gatewayToolPolicy.run(null, run);
+	const format = env.AGY_FIX_OPUS_55_TOOL_FORMAT?.trim().toLowerCase() === "xml" ? "xml" : "native";
+	return gatewayToolPolicy.run({ format, toolChoice }, run);
+}
+
+export function validateAgyGatewayToolPolicy(model, context, xmlEnabled, ProviderHttpError) {
+	const policy = isAgyOpus55(model) ? gatewayToolPolicy.getStore() : undefined;
+	if (!policy) return null;
+	const format = policy.format === "xml" && !xmlEnabled ? "native" : policy.format;
+	const tools = context?.tools;
+	if (Array.isArray(tools) && tools.length > 0) {
+		const invalidRequest = (message) => {
+			if (typeof ProviderHttpError === "function") return new ProviderHttpError(message, 400);
+			return Object.assign(new Error(message), { status: 400 });
+		};
+		const system = Array.isArray(context.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
+		if (hasInbandToolPrompt(system)) {
+			throw invalidRequest("AGY Opus 5.5 requires either XML tool prompts or a native tools list, not both.");
+		}
+		const choice = policy.toolChoice;
+		// ACP does not implement tool_choice. Do not silently downgrade an
+		// explicit requirement or switch formats mid-conversation.
+		if (format === "native" && choice != null && choice !== "auto" && choice !== "none") {
+			throw invalidRequest("AGY Opus 5.5 native tools do not support required or named tool_choice; use AGY_FIX_OPUS_55_TOOL_FORMAT=xml for the entire conversation.");
+		}
+	}
+	return { format, toolChoice: policy.toolChoice };
 }
 
 /**
@@ -92,12 +128,22 @@ export function createAntigravityXmlProviderStream({
 		}
 
 		const tools = context?.tools;
-		if (!isEnabled() || !Array.isArray(tools) || tools.length === 0) {
+		const enabled = isEnabled(model);
+		const policy = validateAgyGatewayToolPolicy(model, context, enabled, ProviderHttpError);
+		if (policy?.format === "native" && Array.isArray(tools) && tools.length > 0) {
+			const choice = policy.toolChoice ?? options?.toolChoice;
+			const nativeContext = choice === "none" ? { ...context, tools: undefined } : context;
+			checkOverflowBeforeSend(model, nativeContext.systemPrompt, nativeContext.messages, options);
+			return streamAntigravityCli(model, nativeContext, options);
+		}
+
+		// Already-encoded XML (no standard tools) is owned by the caller.
+		if (!enabled || !Array.isArray(tools) || tools.length === 0) {
 			checkOverflowBeforeSend(model, context?.systemPrompt, context?.messages, options);
 			return streamAntigravityCli(model, context, options);
 		}
 
-		const built = buildXmlDialectContext(context, options?.toolChoice, {
+		const built = buildXmlDialectContext(context, policy?.toolChoice ?? options?.toolChoice, {
 			renderInbandToolPrompt,
 			encodeInbandToolHistory,
 		});

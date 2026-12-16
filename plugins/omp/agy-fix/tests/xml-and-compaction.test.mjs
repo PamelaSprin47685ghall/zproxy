@@ -276,7 +276,7 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		tmpDir = null;
 	});
 
-	test("encodes downstream standard tools into XML upstream, decodes <invoke> back to standard toolCall, and hits live resume + post-eviction fork across non-canonical XML replies", async () => {
+	test.each([["Gemini Neon", AGY_NEON_MODEL], ["Opus 5.5", AGY_CLAUDE_MODEL]])("%s: encodes standard tools as XML, then resumes and forks without losing the result", async (_label, model) => {
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zproxy-agy-xml-bridge-"));
 		let host = new AgyHost(tmpDir);
 		let turn = 0;
@@ -287,7 +287,7 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 				activeSessionId = sessionId;
 				createFakeAgySqliteDb(conversationStorePath(tmpDir, sessionId), {
 					steps: [{ idx: 0, stepType: 14, payload: "turn1" }],
-					genMetadatas: [{ idx: 0, usedTokens: 15_000, maxTokenLimit: 512_000 }],
+					genMetadatas: [{ idx: 0, usedTokens: 15_000, maxTokenLimit: getVerifiedAgyCompactionLimit(model.id) }],
 					conversationId: sessionId,
 				});
 			},
@@ -360,7 +360,7 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		// Turn 1: downstream sends standard OpenAI tools + third-party system prompt + toolChoice="required".
 		const u1 = { role: "user", content: [{ type: "text", text: "List the files" }], timestamp: 1 };
 		const s1 = hookedStream(
-			AGY_NEON_MODEL,
+			model,
 			{
 				systemPrompt: ["You are opencode, a third-party harness."],
 				messages: [u1],
@@ -402,7 +402,7 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 			timestamp: 3,
 		};
 		const s2 = hookedStream(
-			AGY_NEON_MODEL,
+			model,
 			{
 				systemPrompt: ["You are opencode, a third-party harness."],
 				messages: [u1, clientAssistant1, tr1],
@@ -433,7 +433,7 @@ describe("zproxy agy-fix: downstream standard tools <-> upstream XML mode bridge
 		const clientAssistant2 = { role: "assistant", content: [{ type: "text", text: "Found a.txt." }], timestamp: 4 };
 		const u3 = { role: "user", content: [{ type: "text", text: "Read a.txt" }], timestamp: 5 };
 		const s3 = hookedStream(
-			AGY_NEON_MODEL,
+			model,
 			{
 				systemPrompt: ["You are opencode, a third-party harness."],
 				messages: [u1, clientAssistant1, tr1, clientAssistant2, u3],
