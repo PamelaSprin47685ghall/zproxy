@@ -1,8 +1,10 @@
 // Memory-bounded subprocess governor for Antigravity CLI (`agy`).
 //
-// Each live `agy acp` child consumes ~160-230 MiB RSS. On small VPS hosts,
-// unbounded concurrent requests or upstream's 10-minute idle linger / abandoned
-// `#park` tool calls exhaust RAM+swap and trigger Linux OOM kills.
+// Each live `agy acp` child shows ~290 MiB RSS, but ~145 MiB of that is the
+// shared agy executable mapping. Add ~145-155 MiB private anonymous memory
+// per extra process. On small VPS hosts, unbounded concurrent requests or
+// upstream's 10-minute idle linger / abandoned `#park` tool calls exhaust
+// RAM+swap and trigger Linux OOM kills.
 //
 // Invariants enforced globally across all AgyHost instances in one process:
 // 1. At most `maxActive` requests run `step()` concurrently; excess callers
@@ -20,8 +22,10 @@
 import * as os from "node:os";
 
 const MIB = 1024 * 1024;
+// Fixed resident base (OS, zproxy, Bun worker, one shared agy image) plus the
+// measured private anonymous increment per additional agy process.
 const BASE_RESERVED_MIB = 768;
-const PER_PROCESS_MIB = 320;
+const PER_PROCESS_INCREMENT_MIB = 160;
 const MIN_ACTIVE = 2;
 const MAX_ACTIVE_DEFAULT = 32;
 const MAX_LIVE_DEFAULT = 48;
@@ -80,7 +84,7 @@ export function computeProcessBudget({ totalMemBytes = os.totalmem(), env = proc
 
 	const autoActive = Math.max(
 		MIN_ACTIVE,
-		Math.min(MAX_ACTIVE_DEFAULT, Math.floor((totalMiB - BASE_RESERVED_MIB) / PER_PROCESS_MIB)),
+		Math.min(MAX_ACTIVE_DEFAULT, Math.floor((totalMiB - BASE_RESERVED_MIB) / PER_PROCESS_INCREMENT_MIB)),
 	);
 	const envActive = parsePositiveInt(env?.AGY_MAX_ACTIVE ?? env?.AGY_MAX_CONCURRENT);
 	const maxActive = envActive ?? autoActive;

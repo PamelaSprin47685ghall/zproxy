@@ -210,10 +210,10 @@ describe("agy-fix memory & process governor", () => {
 
 	test("computeProcessBudget scales cleanly from 1 GiB VPS to 32 GiB workstations and honors env overrides", () => {
 		const mib = 1024 * 1024;
-		// 2 GiB VPS (~1950 MiB usable, matching ai.kw92.cyou)
+		// 2 GiB VPS (~1950 MiB usable, matching ai.kw92.cyou): 768 MiB base + 7 * 160 MiB increment
 		const vps2g = computeProcessBudget({ totalMemBytes: 1950 * mib, env: {} });
-		expect(vps2g.maxActive).toBe(3);
-		expect(vps2g.maxLive).toBe(3);
+		expect(vps2g.maxActive).toBe(7);
+		expect(vps2g.maxLive).toBe(7);
 		expect(vps2g.idleStopMs).toBe(30_000);
 		expect(vps2g.parkedStopMs).toBe(60_000);
 		expect(vps2g.maxTipTextBytes).toBe(4 * mib);
