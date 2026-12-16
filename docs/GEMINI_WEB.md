@@ -101,6 +101,7 @@ python3 scripts/prepare-gemini-web.py
   - **最长公共前缀匹配（Longest Matching Prefix）**：每次请求从最新到最早扫描全部 `assistant` 边界（含工具轮通过 `/bind-session` 绑定的规范 XML 键，最多 256 个候选），命中已存的最深公共前缀节点 `k` 后仅发送增量尾部 `messages[k+1:]`；即使中间轮次被编辑、重试或夹入其他模型回复，也能回溯到公共父节点分叉续接。
   - **脏 HEAD 保护与显式父节点分叉**：对已有 `CID` 发起任意上游生成前即将其 HEAD 置脏，仅当本轮完整结束且产出新 `RCID` 才恢复干净；任何兄弟分叉或前序失败/取消/重生成后的续接均强制走显式父节点分叉（`Branch: true`，`inner[2]` + `inner[72]=2`），若父快照缺失 `RID`/`RCID` 锚点则自动降级按完整历史新建会话；遇 `409/1097`（会话失效）或 `1050`（换模型冲突）时亦自动清键并回退全量重建。
   - **单轮控制指令剥离**：`tool_choice: "required"` 与指定工具名约束通过独立 `turn_directive` 字段附着到当轮末尾，不修改稳定 `system` 前缀、不参与历史哈希，避免 `required → auto` 切换导致前缀失配。
+  - **增量轮工具定义**：续接命中并启用客户端工具时，发送增量消息和本轮完整的 XML 工具表，不依赖模型从早期网页上下文记住定义。工具表不额外写入会话前缀或历史；回退到完整上下文时，沿用前缀已有的工具表，不重复注入。无工具轮不注入工具表。
   - **会话存储策略**：`saveHistory` 默认为 `false`（普通对话走 Temporary Chat，实测官网原生支持树状分叉与分支回切；带客户端工具的临时普通会话在过期或进程退出时自动调用上游 `DeleteConversation` 清理）。如需退回每轮新建会话，设为 `"continueSession": false`。
 - 不需要在 `models.yml` 中猜测或手写模型名：远端按每个已登录账号从 Gemini Web 实时发现真实可用的对话模型（如 `gemini-web/gemini-4-hydrogen`、`gemini-web/gemini-4-neon`、`gemini-web/gemini-4-carbon`、`gemini-web/gemini-auto`）并按账号订阅层级维护 `accountAccess`。
 - 需要禁用时设为 `"geminiWeb": false`。

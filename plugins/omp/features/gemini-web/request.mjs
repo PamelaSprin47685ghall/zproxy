@@ -1,7 +1,7 @@
 // Gemini Web request translation, stable session prefix hashing, and stream guarding.
 
 import { createHash } from "node:crypto";
-import { encodeInbandToolHistory, parseInbandToolMessage, renderInbandToolPrompt } from "@oh-my-pi/pi-ai/dialect";
+import { encodeInbandToolHistory, parseInbandToolMessage, renderInbandToolPrompt, renderToolCatalog } from "@oh-my-pi/pi-ai/dialect";
 import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { normalizeOpenAIRequest } from "../../contract.mjs";
 import { GEMINI_WEB_PROVIDER } from "../../gemini-web-auth.mjs";
@@ -224,6 +224,7 @@ export function prepareGeminiWebRequest(body, model) {
     useXmlDecode,
     activeTools,
     allTools,
+    continuationToolCatalog: activeTools.length > 0 ? renderToolCatalog(activeTools) : "",
     turnDirective,
     resumeCandidates,
     resumeKey: resumeCandidates[0]?.key ?? "",

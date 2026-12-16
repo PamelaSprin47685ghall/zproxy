@@ -30,9 +30,10 @@ func escapeChatMLMarkers(text string) string {
 }
 
 type promptOptions struct {
-	TurnDirective string
-	ClientTools   bool
-	Continuing    bool
+	TurnDirective           string
+	ClientTools             bool
+	Continuing              bool
+	ContinuationToolCatalog string
 }
 
 func xmlToolSuffix(continuing bool, turnDirective string) string {
@@ -81,6 +82,8 @@ type chatRequest struct {
 	// appended only to the outgoing prompt and never hashed into history keys.
 	TurnDirective string `json:"turn_directive,omitempty"`
 	ClientTools   bool   `json:"client_tools,omitempty"`
+	// Rendered current XML catalog JSONL, used only for the incremental prompt.
+	ContinuationToolCatalog string `json:"continuation_tool_catalog,omitempty"`
 	// Native tool fields are explicitly forbidden here: OMP owns the tool dialect.
 	Tools             json.RawMessage `json:"tools,omitempty"`
 	Functions         json.RawMessage `json:"functions,omitempty"`
@@ -284,8 +287,13 @@ func buildPromptWithOptions(messages []chatMessage, opts promptOptions) (string,
 	}
 
 	var suffix string
+	var continuationCatalog string
 	if opts.ClientTools {
-		suffix = xmlToolSuffix(opts.Continuing, opts.TurnDirective)
+		if opts.Continuing && strings.TrimSpace(opts.ContinuationToolCatalog) != "" {
+			continuationCatalog = "Use the following tool definitions for this turn. They supersede any earlier tool catalog.\n<tools>\n" +
+				opts.ContinuationToolCatalog + "\n</tools>\n\n"
+		}
+		suffix = xmlToolSuffix(opts.Continuing && continuationCatalog == "", opts.TurnDirective)
 	} else {
 		suffix = strings.TrimSpace(opts.TurnDirective)
 	}
@@ -328,6 +336,14 @@ func buildPromptWithOptions(messages []chatMessage, opts promptOptions) (string,
 	var tailBuilder strings.Builder
 	if suffix != "" {
 		tailBuilder.WriteString("<|im_start|>system\n")
+		// If even the catalog itself cannot fit in the inline prompt, move it
+		// with the increment into the same attachment and keep the directive inline.
+		if continuationCatalog != "" && utf8.RuneCountInString(escapeChatMLMarkers(continuationCatalog+suffix))+256 > gemini.MaxPromptLength {
+			body += "<|im_start|>system\n" + escapeChatMLMarkers(continuationCatalog) + "<|im_end|>\n"
+			tailBuilder.WriteString("The current tool definitions are in the attached message.\n")
+		} else {
+			tailBuilder.WriteString(escapeChatMLMarkers(continuationCatalog))
+		}
 		tailBuilder.WriteString(escapeChatMLMarkers(suffix))
 		tailBuilder.WriteString("\n<|im_end|>\n")
 	}

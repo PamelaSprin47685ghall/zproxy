@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,72 @@ import (
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
+
+func TestBranchCurrentToolCatalogWithoutHistoryReplay(t *testing.T) {
+	const catalog = `{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}`
+	const required = "You MUST call read in this turn."
+	const historyAnchor = "HISTORY_ANCHOR"
+	xmlCall := `<invoke name="read"><parameter name="path">sample.md</parameter></invoke>`
+	var calls []recordedStreamCall
+	fake := &fakeWebClient{
+		email: "catalog@example.test",
+		tier:  "ultra",
+		streamFn: func(_ context.Context, req gemini.GenerateRequest, emit func(gemini.Event) error) error {
+			calls = append(calls, recordedStreamCall{prompt: req.Prompt, snap: req.Conversation.Snapshot(), branch: req.Branch})
+			id := fmt.Sprint(len(calls))
+			text := xmlCall
+			// A model that no longer has the tool schema cannot make the call.
+			if strings.Count(req.Prompt, catalog) != 1 {
+				text = "Here is the plan for the next step."
+			}
+			return emitSimpleReply(req, emit, gemini.ConversationSnapshot{
+				CID: "c_catalog", RID: "r_" + id, RCID: "rc_" + id, Token: "token_" + id, Turns: len(calls),
+			}, text)
+		},
+	}
+	w := newWorker(func(gemini.AccountSource, string, bool) (webClient, error) { return fake, nil })
+	defer w.closeAll()
+	transcript := []map[string]any{
+		{"role": "system", "content": "<tools>\n" + catalog + "\n</tools>"},
+		{"role": "user", "content": historyAnchor},
+	}
+	post := func(messages []map[string]any) {
+		t.Helper()
+		rec := postJSON(t, w, "/chat", map[string]any{
+			"account": fixtureAccount(), "model": "gemini-4-hydrogen", "continue_session": true,
+			"client_tools": true, "continuation_tool_catalog": catalog, "turn_directive": required, "messages": messages,
+		})
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "invoke") {
+			t.Fatalf("turn %d did not use the tool: %d %s", len(calls), rec.Code, rec.Body.String())
+		}
+	}
+	post(transcript)
+	if !strings.Contains(calls[0].prompt, historyAnchor) || strings.Contains(calls[0].prompt, "supersede") {
+		t.Fatal("fresh turn should use its original catalog once")
+	}
+	var fork []map[string]any
+	for i := 1; i <= 3; i++ {
+		tail := fmt.Sprintf("TOOL_RESULT_%d", i)
+		transcript = append(transcript, map[string]any{"role": "assistant", "content": xmlCall},
+			map[string]any{"role": "user", "content": tail})
+		if i == 1 {
+			fork = append([]map[string]any{}, transcript[:3]...)
+		}
+		post(transcript)
+		call := calls[i]
+		if call.snap.CID != "c_catalog" || call.snap.RCID != fmt.Sprintf("rc_%d", i) || call.branch {
+			t.Fatalf("turn %d did not linearly reuse the previous web conversation: %+v", i+1, call)
+		}
+		if strings.Contains(call.prompt, historyAnchor) || !strings.Contains(call.prompt, tail) || !strings.Contains(call.prompt, required) {
+			t.Fatalf("turn %d did not send just the increment, the schema, and current directive: %q", i+1, call.prompt)
+		}
+	}
+	post(append(fork, map[string]any{"role": "user", "content": "FORK_TAIL"}))
+	if call := calls[4]; call.snap.CID != "c_catalog" || call.snap.RCID != "rc_1" || !call.branch ||
+		strings.Contains(call.prompt, historyAnchor) || !strings.Contains(call.prompt, "FORK_TAIL") {
+		t.Fatalf("fork did not reuse the original conversation and current catalog: %+v", call)
+	}
+}
 
 type recordedStreamCall struct {
 	prompt   string

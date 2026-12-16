@@ -208,6 +208,7 @@ export function createRemoteGeminiWeb({
               continue_session: true,
               session_ttl_ms: settings.sessionTtlMs,
               session_scope: scope.name,
+              ...(prepared.continuationToolCatalog ? { continuation_tool_catalog: prepared.continuationToolCatalog } : {}),
               ...(prepared.resumeKey ? { resume_key: prepared.resumeKey } : {}),
               ...(prepared.resumeCandidates.length > 0 ? { resume_candidates: prepared.resumeCandidates } : {}),
             } : {}),

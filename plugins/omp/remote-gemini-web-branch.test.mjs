@@ -479,6 +479,8 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       const sent1 = chatCalls[beforeChat];
       expect(sent1.continue_session).toBe(true);
       expect(sent1.client_tools).toBe(true);
+      expect(sent1.continuation_tool_catalog.split("\n").map(line => JSON.parse(line).function))
+        .toContainEqual(expect.objectContaining({ name: "read", parameters: expect.any(Object) }));
       expect(typeof sent1.turn_directive).toBe("string");
       expect(sent1.turn_directive.trim().length).toBeGreaterThan(0);
       if (tc.mustContain) expect(sent1.turn_directive).toContain(tc.mustContain);
@@ -519,6 +521,7 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       const sent2 = chatCalls[beforeChat + 1];
       expect(sent2.turn_directive).toBeUndefined();
       expect(sent2.continue_session).toBe(true);
+      expect(sent2.continuation_tool_catalog).toBe(sent1.continuation_tool_catalog);
       expect(Array.isArray(sent2.resume_candidates)).toBe(true);
       expect(sent2.resume_candidates).toHaveLength(1);
       expect(sent2.resume_candidates[0].key).toBe(bound1.key);

@@ -363,9 +363,10 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			linear := w.sessions.canLinearContinue(entry.snapshot)
 			if linear || canBranchFrom(entry.snapshot) {
 				incPrompt, incFiles, incErr := buildPromptWithOptions(tail, promptOptions{
-					TurnDirective: input.TurnDirective,
-					ClientTools:   input.ClientTools,
-					Continuing:    true,
+					TurnDirective:           input.TurnDirective,
+					ClientTools:             input.ClientTools,
+					Continuing:              true,
+					ContinuationToolCatalog: input.ContinuationToolCatalog,
 				})
 				if incErr == nil {
 					// Non-blocking CID claim (mirrors upstream SessionIdle): if another
@@ -512,9 +513,10 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		attemptFiles := files
 		if correctionDirective != "" {
 			correctedPrompt, correctedFiles, corrErr := buildPromptWithOptions(activeMessages, promptOptions{
-				TurnDirective: combineDirectives(input.TurnDirective, correctionDirective),
-				ClientTools:   input.ClientTools,
-				Continuing:    continuing,
+				TurnDirective:           combineDirectives(input.TurnDirective, correctionDirective),
+				ClientTools:             input.ClientTools,
+				Continuing:              continuing,
+				ContinuationToolCatalog: input.ContinuationToolCatalog,
 			})
 			if corrErr == nil {
 				attemptPrompt = correctedPrompt
