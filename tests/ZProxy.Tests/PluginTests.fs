@@ -25,6 +25,27 @@ module PluginTests =
         let response = new HttpResponseMessage(HttpStatusCode.OK, Content = content)
         ({ Response = response; Metadata = metadata }: Contracts.RemoteReply), content
 
+    [<Fact>]
+    let portableForgeActivatesLocalWorkerWithoutVenv () = task {
+        let directory = Path.Combine(Path.GetTempPath(), "zproxy-forge-prepared-" + Guid.NewGuid().ToString("N"))
+        let options: Options.OmpOptions = { Directory = directory; Bun = ""; Config = None; ReasoningOrder = false }
+        let add parts =
+            let path = Path.Combine(Array.append [| directory |] parts)
+            Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+            File.WriteAllText(path, "")
+        try
+            use local = new OmpWorker.Worker(options, "local")
+            use remote = new OmpWorker.Worker(options, "remote")
+            Assert.False(local.ForgePrepared)
+            add [| "forge"; "site-packages"; "forge"; "__init__.py" |]
+            Assert.False(local.ForgePrepared)
+            add [| "forge-bridge"; "bootstrap.py" |]
+            Assert.True(local.ForgePrepared)
+            Assert.False(remote.ForgePrepared)
+        finally
+            if Directory.Exists(directory) then Directory.Delete(directory, true)
+    }
+
     [<Theory>]
     [<InlineData("{\"model\":\"MuSe-CoDe/model\",\"tools\":[{}]}", true)>]
     [<InlineData("{\"model\":\"muse-code/\",\"tools\":[{}]}", false)>]

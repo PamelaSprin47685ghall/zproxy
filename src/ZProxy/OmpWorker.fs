@@ -69,7 +69,13 @@ module OmpWorker =
         }
 
         member _.Folder = folder
-        member _.ForgePrepared = role = "local" && File.Exists(Path.Combine(options.Directory, "forge", "venv", "bin", "python"))
+        member _.ForgePrepared =
+            let exists (parts: string array) = File.Exists(Path.Combine(parts))
+            let developmentRuntime = exists [| options.Directory; "forge"; "venv"; "bin"; "python" |]
+            let portableRuntime =
+                exists [| options.Directory; "forge"; "site-packages"; "forge"; "__init__.py" |]
+                && exists [| options.Directory; "forge-bridge"; "bootstrap.py" |]
+            role = "local" && (developmentRuntime || portableRuntime)
         member _.Completion: Task = child.WaitForExitAsync()
 
         member _.StartAsync(ct: CancellationToken) = task {
