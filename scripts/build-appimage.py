@@ -125,6 +125,8 @@ def copy_plugin(destination):
         ignored_names = {".git", ".cache", "__pycache__"}
         if Path(directory) == PLUGIN:
             ignored_names.update(set(names) - included)
+        if Path(directory) == PLUGIN / "forge":
+            ignored_names.add("venv")  # Do not ship host-specific interpreter symlinks.
         return ignored_names.intersection(names)
 
     shutil.copytree(PLUGIN, destination, symlinks=True, ignore=ignored)
@@ -199,6 +201,8 @@ def main():
         raise RuntimeError("Run scripts/prepare-omp.py for the newest omp revision first.")
     if not (PLUGIN / "agy-fix/src/main.mjs").is_file():
         raise RuntimeError("The in-process agy-fix runtime patch is missing (plugins/omp/agy-fix/src/main.mjs).")
+    if not (PLUGIN / "forge/site-packages/forge").is_dir():
+        raise RuntimeError("Run scripts/prepare-forge.py before bundling the OMP runtime.")
     bun = PLUGIN / "bin/bun"
     if not bun.is_file():
         raise RuntimeError("Run scripts/prepare-omp.py to install Bun first.")

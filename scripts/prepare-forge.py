@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 
 from bundle_support import PLUGIN, ROOT, read_upstream_config, run, sha256
+from portable_forge import copy_portable_site
 
 COMMIT = "52154c954a75486e738f306f51701f2b7b2180f2"
 # All transitive runtime dependencies are version locked; no architecture-specific wheels.
@@ -57,6 +58,14 @@ def main():
         shutil.copytree(snapshot / "src/forge", package)
         shutil.copy2(snapshot / "LICENSE", destination / "FORGE-LICENSE")
     run([python, "-m", "unittest", "discover", "-s", PLUGIN / "forge-bridge", "-p", "test_*.py"])
+    with tempfile.TemporaryDirectory(prefix="forge-portable-", dir=destination) as staging:
+        payload = Path(staging) / "site-packages"
+        copy_portable_site(Path(site), payload)
+        old_payload = destination / "site-packages"
+        if old_payload.exists():
+            shutil.rmtree(old_payload)
+        payload.rename(old_payload)
+
     code = '''import hashlib, importlib.metadata as m, json, pathlib
 out = []
 for d in m.distributions():
@@ -67,7 +76,7 @@ for d in m.distributions():
 print(json.dumps(out))'''
     dependencies = json.loads(subprocess.check_output([python, "-c", code], text=True))
     for dep in dependencies:
-        dep["licenseFiles"] = {str(Path(p).relative_to(destination)): sha256(p) for p in dep["licenseFiles"]}
+        dep["licenseFiles"] = {str(Path("site-packages") / Path(p).relative_to(site)): sha256(p) for p in dep["licenseFiles"]}
     manifest = {"schema": 1, "source": {**spec, "license": "MIT", "licenseSha256": sha256(destination / "FORGE-LICENSE")},
                 "sourceSha256": {str(p.relative_to(package)): sha256(p) for p in sorted(package.rglob('*.py'))},
                 "bridgeSha256": {p.name: sha256(p) for p in sorted((PLUGIN / 'forge-bridge').glob('*.py'))},

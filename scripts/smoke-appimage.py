@@ -44,7 +44,7 @@ def main():
         commands.mkdir()
         # AppRun needs these host tools. No host Bun, dotnet, or Go command is
         # available to the extracted bundle.
-        for name in ("dirname", "true"):
+        for name in ("dirname", "true", "python3"):
             executable = shutil.which(name) or shutil.which(name, path="/usr/sbin:/sbin")
             if not executable:
                 raise RuntimeError(f"The extracted AppImage smoke requires {name}.")

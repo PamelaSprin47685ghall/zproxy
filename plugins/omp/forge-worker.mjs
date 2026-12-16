@@ -1,5 +1,6 @@
 // Own a credential-free Python Forge library process and its private socket.
 import { connect } from "node:net";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createPrivateSocketProcess } from "./lib/worker-process.mjs";
 
@@ -7,6 +8,8 @@ const LIMIT = 16 * 1024 * 1024;
 const MAX_REQUESTS = 32;
 const pythonPath = fileURLToPath(new URL("./forge/venv/bin/python", import.meta.url));
 const bridgePath = fileURLToPath(new URL("./forge-bridge/worker.py", import.meta.url));
+const bundleSite = fileURLToPath(new URL("./forge/site-packages/forge", import.meta.url));
+const bootstrapPath = fileURLToPath(new URL("./forge-bridge/bootstrap.py", import.meta.url));
 const FORGE_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH"];
 
 export function createForgeWorker({ python = pythonPath, bridge = bridgePath, onExit } = {}) {
@@ -27,7 +30,15 @@ export function createForgeWorker({ python = pythonPath, bridge = bridgePath, on
     socketName: "forge.sock",
     name: "Forge worker",
     envAllowlist: FORGE_ENV_ALLOWLIST,
-    buildCommand: ({ socketPath }) => [python, bridge, "--socket", socketPath],
+    buildCommand: ({ socketPath }) => {
+      if (python === pythonPath && bridge === bridgePath && existsSync(bundleSite)) {
+        return ["python3", "-I", "-B", bootstrapPath, "--socket", socketPath];
+      }
+      if (python === pythonPath && !existsSync(pythonPath)) {
+        throw new Error("Forge runtime is missing: reinstall an OMP bundle with bundled Forge dependencies.");
+      }
+      return [python, bridge, "--socket", socketPath];
+    },
     onExit: () => {
       if (!stopping) {
         failAll(new Error("Forge worker exited."));

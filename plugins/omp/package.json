@@ -88,6 +88,7 @@
     "error-redact.mjs",
     "features",
     "forge-worker.mjs",
+    "forge",
     "forge-bridge",
     "agy-fix",
     "gemini-web-auth.mjs",

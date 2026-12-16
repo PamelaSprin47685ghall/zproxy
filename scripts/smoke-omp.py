@@ -636,7 +636,10 @@ finally:
             original_size = len(request_bytes) + legacy_count * len(legacy_bytes) + len(followup_bytes)
             require(row["requestBytes"] == original_size, "The request byte count changed.")
             require(row["responseBytes"] == raw_bytes[0], "The report did not count the remote raw response bytes.")
-            if (omp_dir / "forge/venv/bin/python").is_file():
+            has_forge = ((omp_dir / "forge/site-packages/forge").is_dir()
+                         or (omp_dir / "forge/venv/bin/python").is_file())
+            require(has_forge, "Forge runtime missing; smoke test cannot accept a bundle without tools.")
+            if has_forge:
                 phase = "exercising Forge retry over the real tunnel"
                 for streaming in (False, True):
                     body = json.dumps({"model": "muse-code/model", "messages": [{"role": "user", "content": "forge-smoke"}],
