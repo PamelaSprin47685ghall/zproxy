@@ -31,7 +31,7 @@
   },
   "forge": {
     "repository": "https://github.com/antoinezambelli/forge",
-    "commit": "8d5c8d936b70d3d01e6ec3ab8c9197dd68f258c7"
+    "commit": "52154c954a75486e738f306f51701f2b7b2180f2"
   },
   "native": {
     "package": "@oh-my-pi/pi-natives-linux-x64"

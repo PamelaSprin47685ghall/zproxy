@@ -72,7 +72,9 @@ export function toModelSpec(entry, accountAccess) {
   if (levels.length > 0) {
     spec.thinking = {
       efforts: levels,
-      defaultEffort: levels.includes("medium") ? "medium" : levels[0],
+      // Align with upstream Gemini-Web2API default ThinkingLow so reasoning models
+      // stay fast unless the caller explicitly requests medium/high effort.
+      defaultEffort: levels.includes("low") ? "low" : levels[0],
     };
   }
   if (accountAccess && Object.keys(accountAccess).length > 0) {

@@ -9,7 +9,7 @@ import { descriptorFor, serializeRecipe } from "./contract.mjs";
 import { createGeminiWebCatalog } from "./features/gemini-web/catalog.mjs";
 import { accountPayload, normalizeGeminiWebConfig } from "./features/gemini-web/config.mjs";
 import {
-  canonicalXmlAssistantReply,
+  canonicalXmlAssistantReplies,
   guardDialectStream,
   hashWorkerHistory,
   prepareGeminiWebRequest,
@@ -217,17 +217,24 @@ export function createRemoteGeminiWeb({
           if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
             const bindAlias =
               settings.continueSession && prepared.useXmlDecode && typeof currentWorker.bindSession === "function"
-                ? ({ turnId, text }) => {
+                ? async ({ turnId, text }) => {
                     try {
-                      const canonicalText = canonicalXmlAssistantReply(text, model.id, prepared.activeTools, prepared.allTools);
-                      const canonicalKey = hashWorkerHistory([...prepared.messages, { role: "assistant", content: canonicalText }]);
-                      void currentWorker.bindSession({
+                      const variants = canonicalXmlAssistantReplies(text, model.id, prepared.activeTools, prepared.allTools);
+                      const canonicalKeys = [...new Set(
+                        variants.map((variantText) => hashWorkerHistory([
+                          ...prepared.messages,
+                          { role: "assistant", content: variantText },
+                        ])),
+                      )];
+                      if (canonicalKeys.length === 0) return;
+                      await currentWorker.bindSession({
                         turnId,
                         handle: handleId,
                         sessionScope: scope.name,
-                        key: canonicalKey,
+                        key: canonicalKeys[0],
+                        keys: canonicalKeys,
                         sessionTtlMs: settings.sessionTtlMs,
-                      }).catch(() => {});
+                      });
                     } catch {}
                   }
                 : undefined;

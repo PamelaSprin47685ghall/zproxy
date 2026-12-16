@@ -7,34 +7,62 @@ import os
 import sys
 from dataclasses import dataclass
 
-from forge.clients.base import TokenUsage, _capture_usage, decode_tool_args, format_tool
+from forge.clients.base import (
+    InferenceRequest,
+    RequestMetadata,
+    TokenUsage,
+    _capture_usage,
+    format_tool,
+)
+from forge.clients.replies import openai_reply
+from forge.clients.requests import request_extras
 from forge.context.manager import ContextManager
 from forge.context.strategies import NoCompact
+from forge.core.codecs import argument_value, render_openai, replay_messages
 from forge.core.inference import run_inference
-from forge.core.workflow import TextResponse, ToolCall, ToolSpec
-from pydantic import BaseModel
+from forge.core.messages import (
+    ConversationState,
+    ReasoningPart,
+    RichMessage,
+    TextPart,
+    ToolCallPart,
+)
+from forge.core.workflow import ToolDefinition
 from forge.errors import ToolCallError
 from forge.guardrails import ErrorTracker, ResponseValidator
-from forge.proxy.convert import (openai_to_messages, text_response_to_openai, text_to_sse_events,
-                                 tool_calls_to_openai, tool_calls_to_sse_events)
-from forge.tools.respond import respond_spec
 from forge.prompts.nudges import retry_nudge
+from forge.proxy.convert import (
+    openai_to_messages,
+    reply_to_openai,
+    reply_to_sse_events,
+    text_response_to_openai,
+    text_to_sse_events,
+)
+from forge.tools.respond import RESPOND_TOOL_NAME, respond_definition
 
 LIMIT = 16 * 1024 * 1024
 MAX_REQUESTS = 32
 
+INJECTED_RESPOND_RETRY_NUDGE = (
+    "Your previous response was not a valid tool call. If more tool work is needed, "
+    "call the appropriate tool. If done or replying to the user with no further tool "
+    "action needed, call respond with your final message to end the turn. "
+    "Do not call ask unless the user must decide a tradeoff; do not use ask just to reply or report completion."
+)
+
 
 class Validator(ResponseValidator):
-    def __init__(self, names):
-        super().__init__(names)
+    def __init__(self, names, retry_nudge_fn=None):
+        super().__init__(names, retry_nudge_fn=retry_nudge_fn)
         self.errors = []
         self.rescued = False
 
-    def validate(self, response):
+    def validate(self, response: RichMessage):
+        had_calls = bool(response.tool_calls)
         result = super().validate(response)
         if result.needs_retry:
             self.errors.append(result.nudge.kind)
-        elif isinstance(response, TextResponse):
+        elif not had_calls and bool(response.tool_calls):
             self.rescued = True
         return result
 
@@ -50,8 +78,10 @@ def normalize_usage(raw):
     details = raw.get("prompt_tokens_details")
     if not isinstance(details, dict):
         details = {}
+
     def count(value):
         return value if type(value) is int and value >= 0 else 0
+
     cache_write = count(raw.get("cache_creation_input_tokens", details.get("cache_write_tokens")))
     cache_read = count(details.get("cached_tokens", raw.get("cache_read_input_tokens")))
     # OpenAI prompt_tokens includes cached input; Forge keeps cache counts separate.
@@ -83,57 +113,66 @@ def restore_usage(output, usage, stream):
     return output
 
 
+def extract_reasoning(reply: RichMessage | None, fallback: str | None = None) -> str | None:
+    if reply is not None:
+        joined = "\n".join(p.text for p in reply.parts if isinstance(p, ReasoningPart) and p.text)
+        if joined:
+            return joined
+    return fallback
+
+
 class Client:
     api_format = "openai"
 
-    def __init__(self, peer, identifier, model, reasoning_replay="full"):
+    def __init__(self, peer, identifier, model, reasoning_replay="full", raw_openai_messages=None, raw_tools=None):
         self.peer, self.identifier, self.model = peer, identifier, model
         self.injected_respond = False
         self.reasoning_replay = reasoning_replay
+        self.raw_openai_messages = raw_openai_messages
+        self.raw_tools = raw_tools if raw_tools is not None else []
         self.attempts = 0
         self.pending = None
         self.reasoning = None
-        self.pending_text_reasoning = None
 
-    async def send(self, messages, tools=None, sampling=None, passthrough=None,
-                   inbound_anthropic_body=None, raw_openai_tools=None, **kwargs):
-        self.attempts += 1
-        if (self.injected_respond and self.attempts > 1 and messages
-                and messages[-1].get("role") == "user" and messages[-1].get("content") == retry_nudge("")):
-            messages = [*messages[:-1], {**messages[-1], "content": (
-                "Your previous response was not a valid tool call. If more tool work is needed, "
-                "call the appropriate tool. If done or replying to the user with no further tool "
-                "action needed, call respond with your final message to end the turn. "
-                "Do not call ask unless the user must decide a tradeoff; do not use ask just to reply or report completion."
-            )}]
-        body = dict(passthrough or {})
-        body.update(sampling or {})
-        # Forge's TextResponse has no reasoning field, so its retry history omits
-        # that trace. Fold it into the failed assistant turn for full replay.
-        if self.pending_text_reasoning:
-            messages = list(messages)
-            for i in range(len(messages) - 1, -1, -1):
-                if messages[i].get("role") == "assistant" and isinstance(messages[i].get("content"), str):
-                    messages[i] = {**messages[i], "content": self.pending_text_reasoning + "\n" + messages[i]["content"]}
-                    break
-            self.pending_text_reasoning = None
-        body.update(messages=messages, stream=False)
+    def render_request(
+        self,
+        state: ConversationState,
+        tools: list[ToolDefinition] | None,
+        metadata: RequestMetadata,
+        *,
+        stream: bool = False,
+    ) -> InferenceRequest:
+        if self.attempts == 0 and self.raw_openai_messages is not None:
+            messages = list(self.raw_openai_messages)
+        else:
+            messages = render_openai(replay_messages(state, metadata.reasoning_replay))
+        body = request_extras(metadata, "openai")
+        body["messages"] = messages
+        body["stream"] = False
         if tools:
             # Keep caller schemas intact on retries as well as the first attempt.
-            body["tools"] = raw_openai_tools if raw_openai_tools is not None else self.raw_tools
+            body["tools"] = self.raw_tools
+        return InferenceRequest(
+            payload=body,
+            url="ipc://forge",
+            tool_names=tuple(t.name for t in tools) if tools else (),
+        )
+
+    async def send(self, request: InferenceRequest) -> RichMessage:
+        self.attempts += 1
         self.pending = asyncio.get_running_loop().create_future()
-        await self.peer.send({"type": "infer", "id": self.identifier, "attempt": self.attempts, "body": body})
+        await self.peer.send({"type": "infer", "id": self.identifier, "attempt": self.attempts, "body": request.payload})
         data = await self.pending
         normalize_usage(data.get("usage"))
         message = data["choices"][0]["message"]
         self.reasoning = message.get("reasoning_content") or message.get("reasoning") or message.get("reasoning_text")
-        calls = message.get("tool_calls")
-        if calls:
-            return [ToolCall(c.get("function", {}).get("name", ""),
-                             decode_tool_args(c.get("function", {}).get("arguments")),
-                             self.reasoning if i == 0 else None) for i, c in enumerate(calls)]
-        self.pending_text_reasoning = self.reasoning if self.reasoning_replay == "full" else None
-        return TextResponse(message.get("content") or "")
+        return openai_reply(message, capture_reasoning=True)
+
+    async def get_context_length(self) -> int | None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
 
 
 def emit_text(text, model, stream, usage, reasoning):
@@ -158,12 +197,18 @@ async def execute(peer, identifier, body, options):
 
 
 async def execute_request(peer, identifier, body, options):
-    client = Client(peer, identifier, body.get("model"), options.get("reasoningReplay", "full"))
+    replay = options.get("reasoningReplay", "full")
+    client = Client(
+        peer,
+        identifier,
+        body.get("model"),
+        replay,
+        raw_openai_messages=body.get("messages"),
+    )
     peer.clients[identifier] = client
     # Forge validates tool names and argument shape, not individual schema fields.
-    # Avoid rebuilding Pydantic models from caller JSON Schema: doing so loses
-    # schema semantics and rejects legal names and nullable/union types.
-    specs = []
+    # Keep caller JSON Schemas untouched via raw_tools so nullable/union types survive.
+    specs: list[ToolDefinition] = []
     for tool in body.get("tools") or []:
         if not isinstance(tool, dict):
             raise TypeError("invalid tool")
@@ -171,58 +216,104 @@ async def execute_request(peer, identifier, body, options):
             function = tool.get("function")
             if not isinstance(function, dict) or not isinstance(function.get("name"), str):
                 raise TypeError("invalid function")
-            specs.append(ToolSpec(name=function["name"], description="", parameters=BaseModel))
-    synthetic = bool(options.get("injectRespondTool", True) and specs and not any(s.name == "respond" for s in specs))
+            specs.append(ToolDefinition(name=function["name"], description="", input_schema={}))
+    synthetic = bool(options.get("injectRespondTool", True) and specs and not any(s.name == RESPOND_TOOL_NAME for s in specs))
     client.injected_respond = synthetic
     raw_tools = list(body.get("tools") or [])
     if synthetic:
-        spec = respond_spec()
+        spec = respond_definition()
         spec.description = ("Deliver the final text reply to the user and end the turn. Use respond when chatting, "
                             "answering, or reporting completion with no further tool action needed. "
                             "Do not use ask just to reply or report results.")
         specs.append(spec)
         raw_tools.append(format_tool(spec))
     client.raw_tools = raw_tools
-    validator = Validator([s.name for s in specs])
+    validator = Validator(
+        [s.name for s in specs],
+        retry_nudge_fn=(lambda _text: INJECTED_RESPOND_RETRY_NUDGE) if synthetic else retry_nudge,
+    )
     model, stream = body.get("model", "forge"), bool(body.get("stream"))
     passthrough = {k: v for k, v in body.items() if k not in ("messages", "tools", "stream", "stream_options")}
-    replay = options.get("reasoningReplay", "full")
     result = None
     usage = None
     exhausted = False
     try:
         if not specs:
+            payload = {
+                **passthrough,
+                "messages": body.get("messages", []),
+                "stream": False,
+                **({"tools": raw_tools} if raw_tools else {}),
+            }
             with _capture_usage() as capture:
-                response = await client.send(body.get("messages", []), passthrough={**passthrough, **({"tools": raw_tools} if raw_tools else {})})
+                reply = await client.send(InferenceRequest(payload=payload, url="ipc://forge"))
             usage = capture.usage
-            output = emit_text(response.content if isinstance(response, TextResponse) else "", model, stream, usage, client.reasoning if replay != "none" else None)
+            text = "\n".join(p.text for p in reply.parts if isinstance(p, TextPart))
+            reasoning = extract_reasoning(reply, client.reasoning) if replay != "none" else None
+            output = emit_text(text, model, stream, usage, reasoning)
         else:
             try:
                 messages = [{**message, "role": "system"} if message.get("role") == "developer" else message
                             for message in body.get("messages", [])]
-                result = await run_inference(messages=openai_to_messages(messages), client=client,
-                    context_manager=ContextManager(NoCompact(), None), validator=validator,
-                    error_tracker=ErrorTracker(max_retries=options.get("maxRetries", 3), max_tool_errors=options.get("maxToolErrors", 2)),
-                    tool_specs=specs, passthrough=passthrough, raw_openai_messages=body.get("messages"),
-                    raw_openai_tools=raw_tools, reasoning_replay=replay)
+                metadata = RequestMetadata(model=model, extra_fields=passthrough, reasoning_replay=replay)
+                result = await run_inference(
+                    state=openai_to_messages(messages),
+                    client=client,
+                    context_manager=ContextManager(NoCompact(), None),
+                    validator=validator,
+                    error_tracker=ErrorTracker(
+                        max_retries=options.get("maxRetries", 3),
+                        max_tool_errors=options.get("maxToolErrors", 2),
+                    ),
+                    tool_definitions=specs,
+                    metadata=metadata,
+                )
             except ToolCallError as exc:
                 exhausted = True
                 usage = getattr(exc, "usage", None)
                 output = emit_text(exc.raw_response or "", model, stream, usage, client.reasoning if replay != "none" else None)
             if result is not None:
                 usage = result.usage
-                calls = result.response
-                stripped = [c for c in calls if synthetic and c.tool == "respond"]
-                calls = [c for c in calls if not (synthetic and c.tool == "respond")]
-                if calls:
-                    output = (tool_calls_to_sse_events(calls, model=model, usage=result.usage, reasoning_replay="none" if replay == "none" else "keep-last") if stream
-                              else tool_calls_to_openai(calls, model=model, usage=result.usage, reasoning_replay="none" if replay == "none" else "keep-last"))
+                reply = result.response
+                calls = reply.tool_calls
+                stripped = [c for c in calls if synthetic and c.name == RESPOND_TOOL_NAME]
+                kept = [c for c in calls if not (synthetic and c.name == RESPOND_TOOL_NAME)]
+                if kept:
+                    out_reply = (
+                        RichMessage(
+                            reply.role,
+                            [p for p in reply.parts if not (isinstance(p, ToolCallPart) and p.name == RESPOND_TOOL_NAME)],
+                            reply.step_index,
+                            reply.kind,
+                        )
+                        if stripped
+                        else reply
+                    )
+                    mode = "none" if replay == "none" else "keep-last"
+                    output = (
+                        reply_to_sse_events(out_reply, model=model, usage=result.usage, reasoning_replay=mode)
+                        if stream
+                        else reply_to_openai(out_reply, model=model, usage=result.usage, reasoning_replay=mode)
+                    )
                 else:
-                    output = emit_text(stripped[0].args.get("message", "") if stripped else "", model, stream, result.usage, client.reasoning if replay != "none" else None)
+                    args = argument_value(stripped[0]) if stripped else {}
+                    text = args.get("message", "") if isinstance(args, dict) else ""
+                    reasoning = extract_reasoning(reply, client.reasoning) if replay != "none" else None
+                    output = emit_text(text, model, stream, result.usage, reasoning)
         output = restore_usage(output, usage, stream)
-        await peer.send({"type": "result", "id": identifier, "response": output,
-            "meta": {"attempts": client.attempts, "retries": max(0, client.attempts - 1), "rescued": validator.rescued,
-                     "validationErrors": validator.errors, "respondStripped": bool(result and synthetic and any(c.tool == 'respond' for c in result.response)), "exhausted": exhausted}})
+        await peer.send({
+            "type": "result",
+            "id": identifier,
+            "response": output,
+            "meta": {
+                "attempts": client.attempts,
+                "retries": max(0, client.attempts - 1),
+                "rescued": validator.rescued,
+                "validationErrors": validator.errors,
+                "respondStripped": bool(result and synthetic and any(c.name == RESPOND_TOOL_NAME for c in result.response.tool_calls)),
+                "exhausted": exhausted,
+            },
+        })
     except asyncio.CancelledError:
         raise
     except Exception as exc:

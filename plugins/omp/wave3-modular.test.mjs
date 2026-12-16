@@ -662,7 +662,7 @@ describe("features/cline-pin.mjs & features/gemini-web/*", () => {
       { "user-a": { available: true } },
     );
     expect(withThinking.reasoning).toBe(true);
-    expect(withThinking.thinking).toEqual({ efforts: ["low", "medium", "high"], defaultEffort: "medium" });
+    expect(withThinking.thinking).toEqual({ efforts: ["low", "medium", "high"], defaultEffort: "low" });
     expect(withThinking.contextWindow).toBe(128000);
     expect(withThinking.accountAccess).toEqual({ "user-a": { available: true } });
 

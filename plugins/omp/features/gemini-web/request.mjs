@@ -6,12 +6,20 @@ import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { normalizeOpenAIRequest } from "../../contract.mjs";
 import { GEMINI_WEB_PROVIDER } from "../../gemini-web-auth.mjs";
 import { validateInlineImageUrl } from "../../lib/media.mjs";
-import { rebuildResponse, transformSseStream } from "../../lib/sse.mjs";
-import { buildXmlDialectContext, canonicalizeXmlAssistantMessage } from "../../lib/xml-dialect.mjs";
+import {
+  createSseScanner,
+  DEFAULT_MAX_BUFFER_BYTES,
+  DEFAULT_MAX_EVENT_BYTES,
+  parseSseFrame,
+  rebuildResponse,
+} from "../../lib/sse.mjs";
+import { buildXmlDialectContext, canonicalizeXmlAssistantMessage, canonicalizeXmlAssistantVariants } from "../../lib/xml-dialect.mjs";
 import { createTextDialectGuard } from "../../text-dialect.mjs";
 
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const MAX_RESUME_CANDIDATES = 256;
+const BIND_SESSION_TIMEOUT_MS = 2_000;
+const utf8 = new TextEncoder();
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -99,8 +107,11 @@ function computeResumeCandidates(messages) {
   return out;
 }
 
-/** Compute the canonical XML-encoded assistant text that next-turn history encoding will produce. */
-export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
+/**
+ * Compute all canonical XML-encoded assistant text variants that next-turn history
+ * encoding may produce (both OMP native `join("\n")` and OpenAI-wire `join("")`).
+ */
+export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools) {
   const seed = {
     role: "assistant",
     content: [{ type: "text", text: rawText }],
@@ -114,11 +125,33 @@ export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allToo
     stopReason: "stop",
     timestamp: 0,
   };
-  const canonical = canonicalizeXmlAssistantMessage(seed, activeTools, allTools, {
+  const primary = canonicalizeXmlAssistantMessage(seed, activeTools, allTools, {
     parseInbandToolMessage,
     encodeInbandToolHistory,
+    requireToolCall: false,
   });
-  return toWorkerAssistantContent(canonical?.content ?? []);
+  const variants = canonicalizeXmlAssistantVariants(seed, activeTools, allTools, {
+    parseInbandToolMessage,
+    encodeInbandToolHistory,
+    requireToolCall: false,
+  });
+  const out = [];
+  const seen = new Set();
+  for (const variant of [primary, ...variants]) {
+    if (!variant) continue;
+    const text = toWorkerAssistantContent(variant?.content ?? []);
+    if (!seen.has(text)) {
+      seen.add(text);
+      out.push(text);
+    }
+  }
+  if (out.length === 0) out.push(rawText);
+  return out;
+}
+
+/** Compute the primary canonical XML-encoded assistant text for backward compatibility. */
+export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
+  return canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools)[0] ?? "";
 }
 
 /**
@@ -197,41 +230,83 @@ export function prepareGeminiWebRequest(body, model) {
   };
 }
 
-/** Guard a Gemini Web SSE response envelope and optionally capture the completed reply for session binding. */
-export function guardDialectStream(response, onComplete) {
+async function settleBounded(promise, timeoutMs) {
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve(promise).catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Guard a Gemini Web SSE response envelope and optionally capture the completed
+ * reply for session binding. Awaits `onComplete` (bounded) before emitting
+ * `data: [DONE]` so fast follow-up turns never race ahead of `/bind-session`.
+ */
+export function guardDialectStream(response, onComplete, { bindTimeoutMs = BIND_SESSION_TIMEOUT_MS } = {}) {
   const guard = createTextDialectGuard();
+  const scanner = createSseScanner({ maxEventBytes: DEFAULT_MAX_EVENT_BYTES });
   let turnId = "";
   let captured = "";
   let captureOverflow = false;
   let completed = false;
-  const complete = () => {
+  const complete = async () => {
     if (completed || !onComplete || !turnId || captureOverflow) return;
     completed = true;
-    onComplete({ turnId, text: captured });
+    try {
+      const pending = onComplete({ turnId, text: captured });
+      if (pending && typeof pending.then === "function") {
+        await settleBounded(pending, bindTimeoutMs);
+      }
+    } catch {}
   };
-  return rebuildResponse(response, transformSseStream(response.body, {
-    onFrame(frame, emit) {
-      guard.check(frame);
-      if (onComplete && frame.data) {
-        if (frame.isDone) {
-          complete();
-        } else {
-          const value = frame.json();
-          if (value && typeof value === "object") {
-            if (!turnId && typeof value.id === "string") turnId = value.id;
-            const delta = value.choices?.[0]?.delta?.content;
-            if (typeof delta === "string" && delta.length > 0 && !captureOverflow) {
-              if (captured.length + delta.length <= MAX_CAPTURED_REPLY_CHARS) captured += delta;
-              else captureOverflow = true;
-            }
+
+  const handleBlock = async (block, controller) => {
+    const frame = parseSseFrame(block);
+    guard.check(frame);
+    if (onComplete && frame.data) {
+      if (frame.isDone) {
+        await complete();
+      } else {
+        const value = frame.json();
+        if (value && typeof value === "object") {
+          if (!turnId && typeof value.id === "string") turnId = value.id;
+          const delta = value.choices?.[0]?.delta?.content;
+          if (typeof delta === "string" && delta.length > 0 && !captureOverflow) {
+            if (captured.length + delta.length <= MAX_CAPTURED_REPLY_CHARS) captured += delta;
+            else captureOverflow = true;
           }
         }
       }
-      emit(frame.raw + "\n\n");
+    }
+    const bytes = utf8.encode(`${frame.raw}\n\n`);
+    if (bytes.byteLength > 0) controller.enqueue(bytes);
+  };
+
+  const transform = new TransformStream({
+    async transform(chunk, controller) {
+      for (const block of scanner.push(chunk)) {
+        await handleBlock(block, controller);
+      }
+      if (scanner.pendingBytes > DEFAULT_MAX_BUFFER_BYTES) {
+        throw new RangeError(`SSE buffer exceeds ${DEFAULT_MAX_BUFFER_BYTES} bytes`);
+      }
     },
-    onFlush() {
+    async flush(controller) {
+      for (const block of scanner.flush()) {
+        await handleBlock(block, controller);
+      }
       guard.finish();
-      complete();
+      await complete();
     },
-  }));
+  });
+
+  return rebuildResponse(response, response.body.pipeThrough(transform));
 }

@@ -100,9 +100,19 @@ def main():
     plugin_catalog = plugin_pkg["workspaces"]["catalog"]
     changed_catalog = False
     for k, v in upstream_catalog.items():
-        if k not in plugin_catalog and not k.startswith("@oh-my-pi/"):
+        if not k.startswith("@oh-my-pi/") and plugin_catalog.get(k) != v:
             plugin_catalog[k] = v
             changed_catalog = True
+    natives_pkg_path = source / "packages/natives/package.json"
+    if natives_pkg_path.is_file():
+        natives_ver = json.loads(natives_pkg_path.read_text()).get("version")
+        if natives_ver:
+            for dep_bucket in ("dependencies", "optionalDependencies"):
+                deps = plugin_pkg.get(dep_bucket)
+                if isinstance(deps, dict) and "@oh-my-pi/pi-natives-linux-x64" in deps:
+                    if deps["@oh-my-pi/pi-natives-linux-x64"] != natives_ver:
+                        deps["@oh-my-pi/pi-natives-linux-x64"] = natives_ver
+                        changed_catalog = True
     if changed_catalog:
         plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n")
     (PLUGIN / "bun.lock").unlink(missing_ok=True)

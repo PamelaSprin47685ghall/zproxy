@@ -1110,9 +1110,12 @@ func TestBranchConcurrentSameCIDRevalidatesHeadAfterLock(t *testing.T) {
 			if reqA.branch || reqA.snap.RCID != "rc_1" {
 				t.Fatalf("first winner expected linear continuation on rc_1, got branch=%v snap=%+v", reqA.branch, reqA.snap)
 			}
-			if !reqB.branch || reqB.snap.CID != "c_race" || reqB.snap.RID != "r_1" || reqB.snap.RCID != "rc_1" {
-				t.Fatalf("second waiter MUST re-check HEAD after acquireCID and switch to Branch=true on (c_race,r_1,rc_1); got branch=%v snap=%+v",
+			if reqB.branch || reqB.snap.CID != "" {
+				t.Fatalf("concurrent request on busy CID MUST fall back non-blockingly to a fresh session; got branch=%v snap=%+v",
 					reqB.branch, reqB.snap)
+			}
+			if !strings.Contains(reqB.prompt, "U1") || !strings.Contains(reqB.prompt, "A1") || !strings.Contains(reqB.prompt, "U2_B") {
+				t.Fatalf("fresh fallback session must send full history, got prompt=%q", reqB.prompt)
 			}
 		})
 	}

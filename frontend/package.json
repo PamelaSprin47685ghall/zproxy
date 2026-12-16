@@ -4,9 +4,9 @@
   "type": "module",
   "version": "0.0.0",
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.2",
-    "svelte": "^5.59.2",
-    "vite": "^8.4.0"
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.61.1",
+    "vite": "^8.4.4"
   },
   "dependencies": {
     "framework7": "^9.4.0",

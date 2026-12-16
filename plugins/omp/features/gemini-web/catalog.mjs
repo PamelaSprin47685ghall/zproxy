@@ -26,6 +26,7 @@ export function createGeminiWebCatalog({
   isInjectedWorker,
 }) {
   let registered = false;
+  const discoveredHandles = new Set();
   const oauthProvider = createGeminiWebOAuthProvider({ getWorker, proxy: settings.proxy });
 
   const activeRows = () =>
@@ -54,7 +55,7 @@ export function createGeminiWebCatalog({
       type: "oauth",
       ...encodeGeminiWebCredential({
         cookies: patch.cookies?.length ? patch.cookies : decoded.cookies,
-        email: patch.email || current.credential.email,
+        email: current.credential.email || patch.email,
         accountId: current.credential.accountId,
         tier: patch.tier || current.credential.tier,
         authUser: decoded.authUser,
@@ -99,6 +100,7 @@ export function createGeminiWebCatalog({
           account: accountPayload(settings, handle, decoded),
           refresh: false,
         });
+        discoveredHandles.add(handle);
         if (
           !isClosed() &&
           Number(reply?.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0) &&
@@ -157,12 +159,17 @@ export function createGeminiWebCatalog({
       if (shouldDiscover) {
         try {
           const handle = geminiWebHandle(row.credential, row.id);
+          // Never force-reset an already discovered/active account on periodic
+          // 5-minute catalog ticks: pass `refresh: false` once active so the
+          // worker serves its live catalog and rotated cookies without stalling /chat.
+          const forceRefresh = config.discovery === "online" && cached.length === 0 && !discoveredHandles.has(handle);
           const reply = await getWorker().models({
             account: accountPayload(settings, handle, decoded),
-            refresh: config.discovery === "online",
+            refresh: forceRefresh,
           });
           if (Array.isArray(reply?.models) && reply.models.length > 0) {
             discovered = reply.models;
+            discoveredHandles.add(handle);
             const changedVersion = Number(reply.cookieVersion ?? 0) > (seenCookieVersion.get(handle) ?? 0);
             if (Number(reply.cookieVersion ?? 0) > 0) seenCookieVersion.set(handle, Number(reply.cookieVersion));
             await persistRowUpdate(row, {
@@ -215,6 +222,7 @@ export function createGeminiWebCatalog({
   };
 
   const close = () => {
+    discoveredHandles.clear();
     if (registered) {
       try { registry.unregisterProvider(GEMINI_WEB_PROVIDER); } catch {}
       try { unregisterOAuthProvider(GEMINI_WEB_PROVIDER); } catch {}

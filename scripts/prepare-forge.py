@@ -12,12 +12,11 @@ import tempfile
 
 from bundle_support import PLUGIN, ROOT, read_upstream_config, run, sha256
 
-COMMIT = "8d5c8d936b70d3d01e6ec3ab8c9197dd68f258c7"
+COMMIT = "52154c954a75486e738f306f51701f2b7b2180f2"
 # All transitive runtime dependencies are version locked; no architecture-specific wheels.
 DEPENDENCIES = (
-    "pydantic==2.12.5", "pydantic-core==2.41.5", "annotated-types==0.7.0",
-    "typing-extensions==4.14.1", "typing-inspection==0.4.1", "httpx==0.28.1",
-    "httpcore==1.0.9", "anyio==4.9.0", "certifi==2025.7.14", "idna==3.10",
+    "httpx==0.29.0", "httpcore==1.0.9", "anyio==4.16.0",
+    "typing-extensions==4.16.0", "certifi==2026.11.20", "idna==3.22",
     "h11==0.16.0", "tomli-w==1.2.0",
 )
 

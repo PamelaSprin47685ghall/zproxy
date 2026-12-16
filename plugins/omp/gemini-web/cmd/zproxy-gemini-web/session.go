@@ -61,8 +61,8 @@ type cidLock struct {
 // it maps user- and account-scoped history fingerprints to Gemini Web
 // ConversationSnapshots, resolves longest matching prefixes for tree branching,
 // tracks dirty CID heads after failed/cancelled turns so subsequent requests
-// branch explicitly from the clean parent RCID, serializes concurrent access to
-// the same CID, and tracks temporary saved chats for cleanup.
+// branch explicitly from the clean parent RCID, coordinates concurrent access to
+// the same CID without deadlocking siblings, and tracks temporary saved chats.
 type sessionStore struct {
 	mu        sync.Mutex
 	entries   map[string]sessionEntry
@@ -172,7 +172,11 @@ func (s *sessionStore) put(entry sessionEntry, ttl time.Duration, keys ...string
 }
 
 func (s *sessionStore) alias(sourceKey, accountHandle, newKey string, ttl time.Duration) bool {
-	if sourceKey == "" || newKey == "" {
+	return s.aliasMany(sourceKey, accountHandle, []string{newKey}, ttl)
+}
+
+func (s *sessionStore) aliasMany(sourceKey, accountHandle string, newKeys []string, ttl time.Duration) bool {
+	if sourceKey == "" || len(newKeys) == 0 {
 		return false
 	}
 	now := time.Now()
@@ -184,7 +188,16 @@ func (s *sessionStore) alias(sourceKey, accountHandle, newKey string, ttl time.D
 	}
 	entry.expiresAt = now.Add(ttl)
 	s.entries[sourceKey] = entry
-	s.entries[newKey] = entry
+	bound := false
+	for _, key := range newKeys {
+		if key != "" {
+			s.entries[key] = entry
+			bound = true
+		}
+	}
+	if !bound {
+		return false
+	}
 	s.evictLocked()
 	return true
 }
@@ -196,6 +209,60 @@ func (s *sessionStore) deleteKey(key string) {
 	s.mu.Lock()
 	delete(s.entries, key)
 	s.mu.Unlock()
+}
+
+// tryAcquireCID claims exclusive access to cid without waiting if another turn
+// is already running on cid, allowing concurrent callers to fall back cleanly
+// to an independent session instead of queueing behind a slow sibling.
+func (s *sessionStore) tryAcquireCID(cid string) (func(), bool) {
+	if cid == "" {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	lock := s.cidLocks[cid]
+	if lock == nil {
+		lock = &cidLock{ch: make(chan struct{}, 1)}
+		s.cidLocks[cid] = lock
+	}
+	lock.refs++
+	s.mu.Unlock()
+
+	releaseRef := func() {
+		s.mu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(s.cidLocks, cid)
+		}
+		s.mu.Unlock()
+	}
+
+	select {
+	case lock.ch <- struct{}{}:
+	default:
+		releaseRef()
+		return nil, false
+	}
+
+	s.mu.Lock()
+	s.active[cid]++
+	s.mu.Unlock()
+
+	released := false
+	return func() {
+		if released {
+			return
+		}
+		released = true
+		s.mu.Lock()
+		if s.active[cid] <= 1 {
+			delete(s.active, cid)
+		} else {
+			s.active[cid]--
+		}
+		s.mu.Unlock()
+		<-lock.ch
+		releaseRef()
+	}, true
 }
 
 func (s *sessionStore) acquireCID(ctx context.Context, cid string) (func(), error) {

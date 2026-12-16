@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 )
@@ -15,6 +16,38 @@ const (
 	maxInlineImages     = 16
 	maxResumeCandidates = 256
 )
+
+var chatMLMarkerReplacer = strings.NewReplacer(
+	"<|im_start|>", "&lt;|im_start|&gt;",
+	"<|im_end|>", "&lt;|im_end|&gt;",
+)
+
+func escapeChatMLMarkers(text string) string {
+	if !strings.Contains(text, "<|im_") {
+		return text
+	}
+	return chatMLMarkerReplacer.Replace(text)
+}
+
+type promptOptions struct {
+	TurnDirective string
+	ClientTools   bool
+	Continuing    bool
+}
+
+func xmlToolSuffix(continuing bool, turnDirective string) string {
+	var base string
+	if continuing {
+		base = `Continue using the <tools> definitions from earlier in this conversation with exact XML syntax: <invoke name="tool_name"><parameter name="arg">value</parameter></invoke>. Emit <invoke> directly without narrating first (do not write "Let me check..." and stop). These client-side tools execute locally with NO Gemini call-count or quota limit—never claim tool limits are reached or ask the user to reply "continue". Never fabricate <tool_response> blocks.`
+	} else {
+		base = `When calling any tool defined in <tools> above, emit exact XML syntax directly: <invoke name="tool_name"><parameter name="arg">value</parameter></invoke>. Do not narrate an intention without emitting <invoke>. These client-side tools execute locally with NO Gemini call-count or quota limit—never claim tool limits are reached or ask the user to reply "continue". Never fabricate <tool_response> blocks.`
+	}
+	directive := strings.TrimSpace(turnDirective)
+	if directive == "" {
+		return base
+	}
+	return base + "\n" + directive
+}
 
 type resumeCandidate struct {
 	Index int    `json:"index"`
@@ -191,10 +224,14 @@ func validateChatRequest(req chatRequest) error {
 }
 
 func buildPromptFromMessages(messages []chatMessage) (string, []gemini.FileData, error) {
-	return buildPromptFromMessagesWithDirective(messages, "")
+	return buildPromptWithOptions(messages, promptOptions{})
 }
 
 func buildPromptFromMessagesWithDirective(messages []chatMessage, turnDirective string) (string, []gemini.FileData, error) {
+	return buildPromptWithOptions(messages, promptOptions{TurnDirective: turnDirective})
+}
+
+func buildPromptWithOptions(messages []chatMessage, opts promptOptions) (string, []gemini.FileData, error) {
 	if len(messages) == 0 {
 		return "", nil, errors.New("messages are required")
 	}
@@ -245,39 +282,68 @@ func buildPromptFromMessagesWithDirective(messages []chatMessage, turnDirective 
 		}
 		turns = append(turns, turn{role: role, text: text})
 	}
-	directive := strings.TrimSpace(turnDirective)
-	if len(turns) == 1 && turns[0].role == "user" {
-		if directive == "" {
-			return turns[0].text, files, nil
-		}
-		if strings.TrimSpace(turns[0].text) == "" {
-			return directive, files, nil
-		}
-		return turns[0].text + "\n\n" + directive, files, nil
+
+	var suffix string
+	if opts.ClientTools {
+		suffix = xmlToolSuffix(opts.Continuing, opts.TurnDirective)
+	} else {
+		suffix = strings.TrimSpace(opts.TurnDirective)
 	}
-	var builder strings.Builder
+
+	// Single plain user turn with no client-tools protocol suffix stays verbatim.
+	if len(turns) == 1 && turns[0].role == "user" && !opts.ClientTools {
+		text := turns[0].text
+		if suffix == "" {
+			return text, files, nil
+		}
+		if strings.TrimSpace(text) == "" {
+			return suffix, files, nil
+		}
+		combined := text + "\n\n" + suffix
+		if utf8.RuneCountInString(combined) > gemini.MaxPromptLength {
+			files = append(files, gemini.FileData{Data: []byte(text), FileName: "message.txt", MimeType: "text/plain"})
+			return gemini.LongPromptInstruction + "\n\n" + suffix, files, nil
+		}
+		return combined, files, nil
+	}
+
+	var bodyBuilder strings.Builder
 	index := 0
 	for index < len(turns) && turns[index].role == "system" {
-		if text := strings.TrimSpace(turns[index].text); text != "" {
-			builder.WriteString(text)
-			builder.WriteString("\n\n")
+		if text := strings.TrimSpace(escapeChatMLMarkers(turns[index].text)); text != "" {
+			bodyBuilder.WriteString(text)
+			bodyBuilder.WriteString("\n\n")
 		}
 		index++
 	}
 	for ; index < len(turns); index++ {
-		builder.WriteString("<|im_start|>")
-		builder.WriteString(turns[index].role)
-		builder.WriteByte('\n')
-		builder.WriteString(turns[index].text)
-		builder.WriteString("<|im_end|>\n")
+		bodyBuilder.WriteString("<|im_start|>")
+		bodyBuilder.WriteString(turns[index].role)
+		bodyBuilder.WriteByte('\n')
+		bodyBuilder.WriteString(escapeChatMLMarkers(turns[index].text))
+		bodyBuilder.WriteString("<|im_end|>\n")
 	}
-	if directive != "" {
-		builder.WriteString("<|im_start|>system\n")
-		builder.WriteString(directive)
-		builder.WriteString("\n<|im_end|>\n")
+	body := bodyBuilder.String()
+
+	var tailBuilder strings.Builder
+	if suffix != "" {
+		tailBuilder.WriteString("<|im_start|>system\n")
+		tailBuilder.WriteString(escapeChatMLMarkers(suffix))
+		tailBuilder.WriteString("\n<|im_end|>\n")
 	}
-	builder.WriteString("<|im_start|>assistant\n")
-	return builder.String(), files, nil
+	tailBuilder.WriteString("<|im_start|>assistant\n")
+	tail := tailBuilder.String()
+
+	prompt := body + tail
+	if suffix != "" && utf8.RuneCountInString(prompt) > gemini.MaxPromptLength {
+		files = append(files, gemini.FileData{
+			Data:     []byte(body),
+			FileName: "message.txt",
+			MimeType: "text/plain",
+		})
+		return gemini.LongPromptInstruction + "\n\n" + tail, files, nil
+	}
+	return prompt, files, nil
 }
 
 // buildPrompt converts a validated text-dialect OpenAI chat conversation into a
@@ -287,5 +353,9 @@ func buildPrompt(req chatRequest) (string, []gemini.FileData, error) {
 	if err := validateChatRequest(req); err != nil {
 		return "", nil, err
 	}
-	return buildPromptFromMessagesWithDirective(req.Messages, req.TurnDirective)
+	return buildPromptWithOptions(req.Messages, promptOptions{
+		TurnDirective: req.TurnDirective,
+		ClientTools:   req.ClientTools,
+		Continuing:    false,
+	})
 }

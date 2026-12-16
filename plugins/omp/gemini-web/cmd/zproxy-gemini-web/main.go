@@ -39,6 +39,7 @@ const (
 	initTimeout               = 45 * time.Second
 	rotateTimeout             = 45 * time.Second
 	deleteChatTimeout         = 10 * time.Second
+	defaultFirstEventTimeout  = 45 * time.Second
 )
 
 // webClient abstracts *gemini.Client so unit tests exercise the full IPC and SSE
@@ -163,8 +164,12 @@ func isRotationTooSoon(err error) bool {
 		return false
 	}
 	var protocolErr *gemini.ProtocolError
-	return errors.As(err, &protocolErr) &&
-		(protocolErr.Code == http.StatusTooManyRequests || protocolErr.HTTPStatus == http.StatusTooManyRequests)
+	if errors.As(err, &protocolErr) &&
+		(protocolErr.Code == http.StatusTooManyRequests || protocolErr.HTTPStatus == http.StatusTooManyRequests) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 429") || strings.Contains(msg, "Too Many Requests")
 }
 
 func (a *managedAccount) rotateOnce(ctx context.Context) (time.Duration, error) {
@@ -263,13 +268,14 @@ func (a *managedAccount) ensureInit(ctx context.Context) error {
 }
 
 type worker struct {
-	mu            sync.Mutex
-	accounts      map[string]*managedAccount
-	factory       clientFactory
-	sessions      *sessionStore
-	cleanupCancel context.CancelFunc
-	cleanupDone   chan struct{}
-	stop          func()
+	mu                sync.Mutex
+	accounts          map[string]*managedAccount
+	factory           clientFactory
+	sessions          *sessionStore
+	firstEventTimeout time.Duration
+	cleanupCancel     context.CancelFunc
+	cleanupDone       chan struct{}
+	stop              func()
 }
 
 func newWorker(factory clientFactory) *worker {
@@ -278,11 +284,12 @@ func newWorker(factory clientFactory) *worker {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &worker{
-		accounts:      make(map[string]*managedAccount),
-		factory:       factory,
-		sessions:      newSessionStore(),
-		cleanupCancel: cancel,
-		cleanupDone:   make(chan struct{}),
+		accounts:          make(map[string]*managedAccount),
+		factory:           factory,
+		sessions:          newSessionStore(),
+		firstEventTimeout: defaultFirstEventTimeout,
+		cleanupCancel:     cancel,
+		cleanupDone:       make(chan struct{}),
 	}
 	go w.runTemporaryCleanup(ctx)
 	return w
@@ -558,12 +565,15 @@ func (w *worker) handleModels(rw http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_credential", err.Error())
 		return
 	}
-	if input.Refresh {
-		account.initMu.Lock()
-		account.initialized = false
-		account.initMu.Unlock()
-	}
-	if err := account.ensureInit(r.Context()); err != nil {
+	// Never reset an already-initialized active account on periodic catalog
+	// refreshes: clearing `initialized` forces Init+FetchUsage+Rotate under
+	// initMu and stalls concurrent /chat traffic while triggering Rotate 429s.
+	// The background runRotator keeps the live session and cookies fresh.
+	if account.isInitialized() {
+		if input.Refresh {
+			account.client.ObserveCatalog()
+		}
+	} else if err := account.ensureInit(r.Context()); err != nil {
 		status, errType, code := classifyUpstreamError(err)
 		writeErrorJSON(rw, status, errType, code, err.Error())
 		return
@@ -604,24 +614,41 @@ func (w *worker) handleCookies(rw http.ResponseWriter, r *http.Request) {
 
 func (w *worker) handleBindSession(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
-		TurnID       string `json:"turnId"`
-		Handle       string `json:"handle"`
-		SessionScope string `json:"sessionScope"`
-		Key          string `json:"key"`
-		SessionTTLMs int64  `json:"sessionTtlMs,omitempty"`
+		TurnID       string   `json:"turnId"`
+		Handle       string   `json:"handle"`
+		SessionScope string   `json:"sessionScope"`
+		Key          string   `json:"key,omitempty"`
+		Keys         []string `json:"keys,omitempty"`
+		SessionTTLMs int64    `json:"sessionTtlMs,omitempty"`
 	}
-	if err := readJSONBody(r.Body, 8192, &input); err != nil {
+	if err := readJSONBody(r.Body, 32768, &input); err != nil {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
 	}
 	turnID := strings.TrimSpace(input.TurnID)
 	handle := strings.TrimSpace(input.Handle)
-	key := scopedResumeKey(input.SessionScope, handle, input.Key)
-	if turnID == "" || handle == "" || key == "" {
-		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "turnId, handle, and key are required")
+	seen := make(map[string]struct{}, len(input.Keys)+1)
+	scopedKeys := make([]string, 0, len(input.Keys)+1)
+	addRaw := func(raw string) {
+		scoped := scopedResumeKey(input.SessionScope, handle, raw)
+		if scoped == "" {
+			return
+		}
+		if _, dup := seen[scoped]; dup {
+			return
+		}
+		seen[scoped] = struct{}{}
+		scopedKeys = append(scopedKeys, scoped)
+	}
+	addRaw(input.Key)
+	for _, raw := range input.Keys {
+		addRaw(raw)
+	}
+	if turnID == "" || handle == "" || len(scopedKeys) == 0 {
+		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "turnId, handle, and key(s) are required")
 		return
 	}
-	bound := w.sessions.alias(turnID, handle, key, clampSessionTTL(input.SessionTTLMs))
+	bound := w.sessions.aliasMany(turnID, handle, scopedKeys, clampSessionTTL(input.SessionTTLMs))
 	writeJSON(rw, http.StatusOK, map[string]any{"bound": bound})
 }
 

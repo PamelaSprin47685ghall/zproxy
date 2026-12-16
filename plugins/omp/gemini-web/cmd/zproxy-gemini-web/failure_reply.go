@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
@@ -9,6 +10,14 @@ import (
 
 // errCannedFailure is the worker's own verdict for a canned refusal.
 var errCannedFailure = errors.New("Gemini Web returned a canned failure reply")
+
+// errorCardPattern matches Google Gemini Web inline error cards emitted in place of a reply.
+var errorCardPattern = regexp.MustCompile(`(?i)https?://googleusercontent\.com/card_content/\d+`)
+
+var errorCardPrefixes = []string{
+	"http://googleusercontent.com/card_content/",
+	"https://googleusercontent.com/card_content/",
+}
 
 // cannedFailures are the refusal wordings Google substitutes for an answer.
 // They mirror the upstream library's list; the upstream file stays untouched.
@@ -39,6 +48,9 @@ var cannedFailures = []string{
 	"我是語言模型，沒有能力幫這個忙。",
 	"我只是個語言模型，這件事幫不上忙。",
 	"這件事我幫不了忙，我只是個語言模型。",
+	"我只是個語言模型，無法理解或回覆這個問題。",
+	"我只是個語言模型，沒辦法幫你處理這件事。",
+	"我沒辦法提供這方面的協助，因為我只是個語言模型。",
 }
 
 func normalizeFailureText(text string) string {
@@ -46,23 +58,29 @@ func normalizeFailureText(text string) string {
 	return strings.Join(strings.Fields(replacer.Replace(text)), " ")
 }
 
-// leadingCannedFailure reports the refusal wording that begins text.
+// leadingCannedFailure reports the refusal wording or error card that begins text.
 //
 // Google appends its own echo after the wording (tool calls, file paths). A
 // whole-body comparison misses that shape, so the failure would be delivered as
 // a normal answer and the echo would ride along in the error text.
 func leadingCannedFailure(text string) (string, bool) {
 	normalized := normalizeFailureText(text)
+	if normalized == "" {
+		return "", false
+	}
 	for _, failure := range cannedFailures {
 		if normalized == failure || strings.HasPrefix(normalized, failure) {
 			return failure, true
 		}
 	}
+	if loc := errorCardPattern.FindStringIndex(normalized); loc != nil && loc[0] == 0 {
+		return normalized[loc[0]:loc[1]], true
+	}
 	return "", false
 }
 
-// isCannedFailurePrefix reports whether text could still grow into a refusal,
-// so a stream stays held until the wording is decided.
+// isCannedFailurePrefix reports whether text could still grow into a refusal
+// or error card URL, so a stream stays held until the wording is decided.
 func isCannedFailurePrefix(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -71,7 +89,12 @@ func isCannedFailurePrefix(text string) bool {
 	normalized := strings.ToLower(normalizeFailureText(trimmed))
 	for _, failure := range cannedFailures {
 		lowered := strings.ToLower(normalizeFailureText(failure))
-		if strings.HasPrefix(lowered, normalized) {
+		if strings.HasPrefix(lowered, normalized) || strings.HasPrefix(normalized, lowered) {
+			return true
+		}
+	}
+	for _, prefix := range errorCardPrefixes {
+		if strings.HasPrefix(prefix, normalized) || strings.HasPrefix(normalized, prefix) {
 			return true
 		}
 	}
