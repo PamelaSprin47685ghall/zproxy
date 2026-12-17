@@ -39,7 +39,7 @@ const (
 	initTimeout               = 45 * time.Second
 	rotateTimeout             = 45 * time.Second
 	deleteChatTimeout         = 10 * time.Second
-	defaultFirstEventTimeout  = 45 * time.Second
+	defaultFirstEventTimeout  = 300 * time.Second
 )
 
 // webClient abstracts *gemini.Client so unit tests exercise the full IPC and SSE
@@ -839,7 +839,9 @@ func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /health":
-		writeJSON(cw, http.StatusOK, map[string]any{"ready": true, "version": upstreamVersion})
+		writeJSON(cw, http.StatusOK, map[string]any{
+			"ready": true, "version": upstreamVersion, "first_event_timeout_ms": w.firstEventTimeout.Milliseconds(),
+		})
 	case "POST /shutdown":
 		writeJSON(cw, http.StatusOK, map[string]any{"stopping": true})
 		if w.stop != nil {

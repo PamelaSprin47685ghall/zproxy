@@ -200,9 +200,9 @@ func TestRootFix_PromptXMLProtocolEscapingAndOversize(t *testing.T) {
 				wantRawImStart: false,
 			},
 			{
-				name:              "R1_R3_oversize_prompt_keeps_xml_suffix_and_directive_outside_message_txt",
-				clientTools:       true,
-				turnDirective:     "You MUST call read tool on this turn.",
+				name:          "R1_R3_oversize_prompt_keeps_xml_suffix_and_directive_outside_message_txt",
+				clientTools:   true,
+				turnDirective: "You MUST call read tool on this turn.",
 				messages: []map[string]any{
 					{"role": "system", "content": "<tools><tool name=\"read\"/></tools>"},
 					{"role": "user", "content": hugeBody},
@@ -860,6 +860,14 @@ func TestRootFix_ContextWindowPrecheckRejectsBeforeStream(t *testing.T) {
 // ============================================================================
 
 func TestRootFix_FirstEventTimeoutRetryAndCallerCancel(t *testing.T) {
+	t.Run("production_first_event_budget_is_five_minutes", func(t *testing.T) {
+		w := newWorker(nil)
+		defer w.closeAll()
+		if got := w.firstEventTimeout; got != 300*time.Second {
+			t.Fatalf("first-event timeout = %s; want 300s", got)
+		}
+	})
+
 	t.Run("stalled_first_attempt_recovers_on_retry", func(t *testing.T) {
 		fake := newRootfixClient()
 		var attempt atomic.Int32

@@ -96,7 +96,7 @@ python3 scripts/prepare-gemini-web.py
 ```
 
 - **并发（`concurrency`，默认 0 为不限并发，或指定正整数）**：每个已登录账号可同时在跑的上游生成数。设为 0 表示不限制并发，请求直接进入上游处理，不再受槽位排队等待限制。
-- **超时（`headerTimeoutMs` / `idleTimeoutMs`，默认均为 600000 即 10 分钟）**：`headerTimeoutMs` 是等待本轮首个可用事件的上限，`idleTimeoutMs` 是流内两个事件之间的上限。Gemini Web 的思考阶段可以静默数分钟，原先沿用网关通用的 120 秒会把仍在工作的请求掐断；Web 因此使用更宽的独立预算。超时会返回 **`504 upstream_timeout`**（`error.type` 为 `upstream_timeout`），`429` 才是配额或限流，`502 upstream_error` 仅表示上游真正故障。
+- **超时**：Go worker 每次生成最多等待 **300 秒**才因缺少首个上游事件而重试；不会把长思考在 45 秒就掐断。外层 `headerTimeoutMs` 与 `idleTimeoutMs` 默认仍为 600000（10 分钟），分别限制请求准入等待和流内空闲，外层预算优先于单次尝试。上游超时返回 **`504 upstream_timeout`**，不是通用 **`502 upstream_error`**。
 - **多轮树状分叉续接（默认开启）**：`continueSession` 默认为 `true`（对应上游 `GEMINI_CONTINUE_SESSION`），按已认证用户与账号隔离记录网页 `ConversationState`（CID/RID/RCID/Token），`sessionTtlMs` 默认 30 分钟（允许 `60000`–`86400000`）：
   - **最长公共前缀匹配（Longest Matching Prefix）**：每次请求从最新到最早扫描全部 `assistant` 边界（含工具轮通过 `/bind-session` 绑定的规范 XML 键，最多 256 个候选），命中已存的最深公共前缀节点 `k` 后仅发送增量尾部 `messages[k+1:]`；即使中间轮次被编辑、重试或夹入其他模型回复，也能回溯到公共父节点分叉续接。
   - **脏 HEAD 保护与显式父节点分叉**：对已有 `CID` 发起任意上游生成前即将其 HEAD 置脏，仅当本轮完整结束且产出新 `RCID` 才恢复干净；任何兄弟分叉或前序失败/取消/重生成后的续接均强制走显式父节点分叉（`Branch: true`，`inner[2]` + `inner[72]=2`），若父快照缺失 `RID`/`RCID` 锚点则自动降级按完整历史新建会话；遇 `409/1097`（会话失效）或 `1050`（换模型冲突）时亦自动清键并回退全量重建。
