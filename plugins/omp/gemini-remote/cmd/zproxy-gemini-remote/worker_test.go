@@ -1653,5 +1653,92 @@ func TestStreamQueryEncodesAgentTaskProtobufFramesWithoutMCPTools(t *testing.T) 
 	}
 }
 
+func TestStreamQueryOpensExecuteRemoteToolsBidiForToollessAgentTask(t *testing.T) {
+	bidiConnected := make(chan struct{})
+	var bidiOnce sync.Once
+	var bidiCalls atomic.Int32
 
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pathProcessQuery:
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			writeNativeTestProcessQueryIdentifiers(w, "c_toolless_bidi", "r_toolless_bidi")
+			if fl != nil {
+				fl.Flush()
+			}
+			// Simulate Robin waiting for ExecuteRemoteTools bidi before completing an AgentTask turn.
+			select {
+			case <-bidiConnected:
+			case <-time.After(3 * time.Second):
+				t.Errorf("timed out waiting for ExecuteRemoteTools bidi connection")
+				return
+			case <-r.Context().Done():
+				return
+			}
+			writeNativeTestProcessQueryText(w, "rc_toolless_bidi", "收到")
+			if fl != nil {
+				fl.Flush()
+			}
+		case pathExecuteRemoteTools:
+			bidiCalls.Add(1)
+			frame, err := readGRPCFrame(r.Body)
+			if err != nil || len(frame) == 0 {
+				t.Errorf("failed reading ExecuteRemoteTools connect frame: %v", err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			ack := proto.NewBuilder()
+			ack.AppendBool(1, true)
+			ev1 := proto.NewBuilder()
+			ev1.AppendMessage(1, ack.Bytes())
+			_, _ = w.Write(frameGRPC(ev1.Bytes()))
+			if fl != nil {
+				fl.Flush()
+			}
+			bidiOnce.Do(func() { close(bidiConnected) })
+			ev2 := proto.NewBuilder()
+			ev2.AppendBool(3, true) // SessionComplete
+			_, _ = w.Write(frameGRPC(ev2.Bytes()))
+			if fl != nil {
+				fl.Flush()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
 
+	cli, err := newRealRobinClient(testCred())
+	if err != nil {
+		t.Fatalf("newRealRobinClient: %v", err)
+	}
+	cli.baseURL = srv.URL
+	cli.h2Client = srv.Client()
+	cli.expiry = time.Now().Add(time.Hour)
+
+	var gotText string
+	var sawTerminal bool
+	res, err := cli.StreamQuery(context.Background(), proto.ChatQueryParams{Text: "只回复两个字：收到"}, func(ev streamEvent) error {
+		gotText += ev.TextDelta
+		if ev.Terminal {
+			sawTerminal = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamQuery failed: %v", err)
+	}
+	if bidiCalls.Load() < 1 {
+		t.Fatalf("expected StreamQuery to open ExecuteRemoteTools bidi, got %d calls", bidiCalls.Load())
+	}
+	if !sawTerminal || res == nil || !res.Terminal || gotText != "收到" || res.Text != "收到" || res.ResponseID != "rc_toolless_bidi" {
+		t.Fatalf("unexpected StreamQuery result: sawTerminal=%v gotText=%q res=%+v", sawTerminal, gotText, res)
+	}
+}

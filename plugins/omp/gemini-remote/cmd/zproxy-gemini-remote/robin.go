@@ -1554,194 +1554,109 @@ func (c *realRobinClient) StreamQuery(ctx context.Context, params proto.ChatQuer
 	if strings.TrimSpace(params.Text) == "" && len(params.Attachments) == 0 {
 		return nil, errors.New("query prompt is empty")
 	}
-	// Strictly forbid AgentTask=false in Mac mode: StreamQuery always sends
-	// AgentTask=true (FeatureModeJanusRemy) with a toolless local device target
-	// and never opens an ExecuteRemoteTools bidi channel.
-	applyAgentTargetParams(&params, c.deviceID, c.locale, nil)
-
-	f1, f2, f3 := proto.EncodeProcessQueryFrames(c.chatMetadata(), params)
-	var bodyBuf bytes.Buffer
-	bodyBuf.Write(frameGRPC(f1))
-	bodyBuf.Write(frameGRPC(f2))
-	bodyBuf.Write(frameGRPC(f3))
-	bodyBytes := bodyBuf.Bytes()
-
-	token, err := c.getAccessToken(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-
-	midTimeout := c.effectiveMidStreamTimeout()
-	postTreeTimeout := c.effectivePostTreeTimeout()
-
-	runOnce := func(tok string) (*streamFinal, bool, bool, error) {
-		reqCtx, cancelReq := context.WithCancel(ctx)
-		defer cancelReq()
-
-		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+pathProcessQuery, bytes.NewReader(bodyBytes))
-		if rerr != nil {
-			return nil, false, false, rerr
+	// Strictly forbid AgentTask=false in Mac mode: every AgentTask=true turn on
+	// Robin requires an ExecuteRemoteTools bidi session even when no client tools
+	// are advertised; without bidi, Robin stalls ~30s and ends without text or RCID.
+	runOnce := func() (*streamFinal, bool, bool, error) {
+		turn, err := c.StartNativeTurn(ctx, params, nil)
+		if err != nil {
+			return nil, false, false, err
 		}
-		c.setRobinHeaders(req, tok)
-		resp, doErr := c.h2Client.Do(req)
-		if doErr != nil {
-			return nil, false, false, doErr
-		}
-		defer resp.Body.Close()
+		defer turn.markClosed()
 
-		if resp.StatusCode == http.StatusUnauthorized {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			return nil, false, true, &httpStatusError{status: http.StatusUnauthorized, message: "ProcessQuery unauthorized"}
-		}
-		if resp.StatusCode != http.StatusOK {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-			return nil, false, false, &httpStatusError{status: resp.StatusCode, message: string(raw)}
-		}
-
-		final := &streamFinal{ConversationID: params.ConversationID}
-		var prevText string
-		thoughts := newRobinThoughtTracker(params.Text)
 		receivedAny := false
-
-		var watchdogFired atomic.Bool
-		var frameWatchdog *time.Timer
-		stopWatchdog := func() {
-			if frameWatchdog != nil {
-				frameWatchdog.Stop()
-			}
-		}
-		defer stopWatchdog()
-		armWatchdog := func(d time.Duration) {
-			if d <= 0 {
-				return
-			}
-			if frameWatchdog == nil {
-				frameWatchdog = time.AfterFunc(d, func() {
-					watchdogFired.Store(true)
-					cancelReq()
-				})
-				return
-			}
-			frameWatchdog.Reset(d)
-		}
-
-		finishTerminal := func() (*streamFinal, bool, bool, error) {
-			final.Terminal = true
-			if emit != nil {
-				if cbErr := emit(streamEvent{
-					ConversationID: final.ConversationID,
-					RequestID:      final.RequestID,
-					ResponseID:     final.ResponseID,
-					TreeCompleted:  final.TreeCompleted,
-					Terminal:       true,
-				}); cbErr != nil {
-					return final, receivedAny, false, cbErr
-				}
-			}
-			return final, receivedAny, false, nil
-		}
-
 		for {
-			frame, ferr := readGRPCFrame(resp.Body)
-			if errors.Is(ferr, io.EOF) {
-				stopWatchdog()
-				grpcStatus := resp.Trailer.Get("Grpc-Status")
-				if grpcStatus == "" {
-					grpcStatus = resp.Header.Get("Grpc-Status")
-				}
-				grpcMsg := resp.Trailer.Get("Grpc-Message")
-				if grpcMsg == "" {
-					grpcMsg = resp.Header.Get("Grpc-Message")
-				}
-				if grpcStatus != "" && grpcStatus != "0" {
-					return final, receivedAny, grpcStatus == "16", newGRPCStatusError("ProcessQuery gRPC error", grpcStatus, grpcMsg)
-				}
-				if !receivedAny && grpcStatus == "" {
-					return final, false, false, io.ErrUnexpectedEOF
-				}
-				return finishTerminal()
-			}
-			if ferr != nil {
-				stopWatchdog()
-				if watchdogFired.Load() && ctx.Err() == nil {
-					// If Robin already marked TreeCompleted with visible output and
-					// merely failed to close the trailing gRPC envelope in time,
-					// settle cleanly rather than hanging the downstream caller.
-					if final.TreeCompleted && strings.TrimSpace(final.Text) != "" {
-						return finishTerminal()
+			select {
+			case <-ctx.Done():
+				return nil, receivedAny, false, ctx.Err()
+			case ev, ok := <-turn.events:
+				if !ok {
+					if ctx.Err() != nil {
+						return nil, receivedAny, false, ctx.Err()
 					}
-					return final, receivedAny, false, errMidStreamIdleTimeout
+					return nil, receivedAny, false, io.ErrUnexpectedEOF
 				}
-				return final, receivedAny, false, ferr
-			}
-			receivedAny = true
-			chunks, derr := proto.DecodeProcessQueryResponseFrame(frame)
-			if derr != nil {
-				armWatchdog(midTimeout)
-				continue
-			}
-			for _, ch := range chunks {
-				if ch.ConversationID != "" {
-					final.ConversationID = ch.ConversationID
-				}
-				if ch.RequestID != "" {
-					final.RequestID = ch.RequestID
-				}
-				if ch.ResponseID != "" {
-					final.ResponseID = ch.ResponseID
-				}
-				if ch.TreeCompleted {
-					final.TreeCompleted = true
-				}
-				var ev streamEvent
-				ev.ConversationID = final.ConversationID
-				ev.RequestID = final.RequestID
-				ev.ResponseID = final.ResponseID
-				ev.TreeCompleted = final.TreeCompleted
-
-				tDelta, totalThoughts := thoughts.observeChunk(ch)
-				if tDelta != "" {
-					ev.ThoughtsDelta = tDelta
-				}
-				if totalThoughts != "" {
-					final.Thoughts = totalThoughts
-				}
-				if ch.Text != "" {
-					if delta := incrementalDelta(prevText, ch.Text); delta != "" {
-						ev.TextDelta = delta
-						prevText = ch.Text
-						final.Text = ch.Text
+				switch ev.Kind {
+				case "thought":
+					receivedAny = true
+					if emit != nil && ev.Delta != "" {
+						snap := turn.snapshotState()
+						if cbErr := emit(streamEvent{
+							ConversationID: snap.CID,
+							RequestID:      snap.RID,
+							ResponseID:     snap.RCID,
+							ThoughtsDelta:  ev.Delta,
+						}); cbErr != nil {
+							return nil, receivedAny, false, cbErr
+						}
 					}
-				}
-				if emit != nil && (ev.TextDelta != "" || ev.ThoughtsDelta != "" || ch.Type == "identifiers") {
-					if cbErr := emit(ev); cbErr != nil {
-						stopWatchdog()
-						return final, receivedAny, false, cbErr
+				case "text":
+					receivedAny = true
+					if emit != nil && ev.Delta != "" {
+						snap := turn.snapshotState()
+						if cbErr := emit(streamEvent{
+							ConversationID: snap.CID,
+							RequestID:      snap.RID,
+							ResponseID:     snap.RCID,
+							TextDelta:      ev.Delta,
+						}); cbErr != nil {
+							return nil, receivedAny, false, cbErr
+						}
 					}
+				case "done":
+					receivedAny = true
+					final := &streamFinal{}
+					if ev.Final != nil {
+						*final = *ev.Final
+					}
+					snap := turn.snapshotState()
+					if final.ConversationID == "" {
+						final.ConversationID = snap.CID
+					}
+					if final.RequestID == "" {
+						final.RequestID = snap.RID
+					}
+					if final.ResponseID == "" {
+						final.ResponseID = snap.RCID
+					}
+					final.Terminal = true
+					if emit != nil {
+						if cbErr := emit(streamEvent{
+							ConversationID: final.ConversationID,
+							RequestID:      final.RequestID,
+							ResponseID:     final.ResponseID,
+							TreeCompleted:  final.TreeCompleted,
+							Terminal:       true,
+						}); cbErr != nil {
+							return final, receivedAny, false, cbErr
+						}
+					}
+					return final, receivedAny, false, nil
+				case "error":
+					err := ev.Err
+					if err == nil {
+						err = errors.New("ProcessQuery stream failed")
+					}
+					var ge *grpcStatusError
+					needRefresh := errors.As(err, &ge) && ge.status == "16"
+					return nil, receivedAny, needRefresh, err
 				}
-			}
-			if final.TreeCompleted {
-				armWatchdog(postTreeTimeout)
-			} else {
-				armWatchdog(midTimeout)
 			}
 		}
 	}
 
 	refreshed := false
 	for attempt := range 2 {
-		final, receivedAny, needRefresh, runErr := runOnce(token)
+		final, receivedAny, needRefresh, runErr := runOnce()
 		if runErr == nil {
 			return final, nil
 		}
 		if needRefresh && !receivedAny && !refreshed {
 			refreshed = true
-			newTok, rerr := c.getAccessToken(ctx, true)
-			if rerr != nil {
+			if _, rerr := c.getAccessToken(ctx, true); rerr != nil {
 				return final, rerr
 			}
-			token = newTok
-			final, _, _, runErr = runOnce(token)
+			final, _, _, runErr = runOnce()
 			return final, runErr
 		}
 		if attempt == 0 && !receivedAny && ctx.Err() == nil && isStreamEOFError(runErr) {

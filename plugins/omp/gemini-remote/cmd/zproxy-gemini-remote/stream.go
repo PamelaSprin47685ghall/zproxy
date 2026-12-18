@@ -786,6 +786,8 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			serr = errFirstEventTimeout
 		}
 		lastErr = serr
+		fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: stream attempt=%d/%d failed contentFlushed=%v sseStarted=%v continuing=%v promptBytes=%d chunks=%d err=%v\n",
+			attempt+1, maxChatRetries, contentFlushed, sse.isStarted(), continuing, len(promptText), len(req.PrefixChunks), lastErr)
 
 		// Fail-closed invariant once visible assistant content has been streamed,
 		// or when retries are exhausted. (Streaming reasoning_content early for
@@ -793,6 +795,8 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		// stream, matching gemini-web's pre-output regeneration contract.)
 		if contentFlushed || attempt+1 >= maxChatRetries || r.Context().Err() != nil {
 			if sse.isStarted() {
+				fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: stream aborted after sse started (model=%s continuing=%v): %v\n",
+					resolvedModel.ID, continuing, lastErr)
 				return
 			}
 			break
@@ -827,6 +831,8 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		if sse.isStarted() {
+			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: stream aborted after sse started (model=%s continuing=%v): %v\n",
+				resolvedModel.ID, continuing, lastErr)
 			return
 		}
 		break
@@ -834,6 +840,8 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 
 	if lastErr != nil || finalRes == nil {
 		if sse.isStarted() {
+			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: stream aborted after sse started (model=%s continuing=%v): %v\n",
+				resolvedModel.ID, continuing, lastErr)
 			return
 		}
 		if lastErr == nil {
