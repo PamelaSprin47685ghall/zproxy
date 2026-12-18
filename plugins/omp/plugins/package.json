@@ -2,6 +2,6 @@
   "name": "zproxy-omp-plugins",
   "private": true,
   "dependencies": {
-    "oh-my-pi-plugin-command-code": "0.3.0"
+    "omp-commandcode-provider": "github:riicodespretty/omp-commandcode-provider#0.3.2"
   }
 }
