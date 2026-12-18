@@ -136,7 +136,7 @@ def main():
     (PLUGIN / "bin/agy-shim").unlink(missing_ok=True)
     # Provider plugins are pinned by exact version in plugins/package.json and install
     # beside the OMP runtime, so the remote plugin bridge finds them without a user directory.
-    run([bun, "install", "--production", "--ignore-scripts"], cwd=PLUGIN / "plugins")
+    run([bun, "install", "--production", "--ignore-scripts", "--omit=peer"], cwd=PLUGIN / "plugins")
     run([bun, PLUGIN / "patch-upstream.mjs", source])
     (PLUGIN / "bin").mkdir(exist_ok=True)
     if bun != (PLUGIN / "bin/bun").resolve():

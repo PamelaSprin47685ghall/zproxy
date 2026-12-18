@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.cache/
+.DS_Store
+*.log
+
+# Local key dumps.
+.commandcode-api-key
+commandcode-api-key.txt
+.env
+.env.local
+.nyc_output/
