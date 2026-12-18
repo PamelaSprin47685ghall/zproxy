@@ -177,7 +177,14 @@ export function replayPrefixedStream(prefixChunks, reader, done = false) {
  */
 export function wrapManagedStream(
   source,
-  { onFinish, signal, idleTimeoutMs = 0, onChunk, errorMessage = "The upstream response ended unexpectedly." } = {},
+  {
+    onFinish,
+    signal,
+    idleTimeoutMs = 0,
+    onChunk,
+    errorMessage = "The upstream response ended unexpectedly.",
+    preserveErrorMessage = false,
+  } = {},
 ) {
   let finished = false;
   const finishOnce = async () => {
@@ -214,7 +221,8 @@ export function wrapManagedStream(
         try { await reader.cancel(error); } catch {}
         try { reader.releaseLock(); } catch {}
         await closing;
-        controller.error(new Error(errorMessage));
+        const msg = preserveErrorMessage && error?.message ? String(error.message) : errorMessage;
+        controller.error(new Error(msg));
       }
     },
     async cancel(reason) {

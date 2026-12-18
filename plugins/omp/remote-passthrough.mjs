@@ -51,7 +51,12 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
     let outgoing;
     let bufferedRecipe;
     if (dialect) {
-      try { outgoing = prepareTextDialectRequest(body, model, scope.name); }
+      try {
+        outgoing = prepareTextDialectRequest(body, model, scope.name);
+        // Always request usage from text-dialect upstreams and forward it downstream
+        // so neither routing telemetry nor clients fly blind.
+        outgoing.stream_options = { ...(outgoing.stream_options ?? {}), include_usage: true };
+      }
       catch (error) { return dialectFailure(400, error.message); }
       if (body.stream !== true) {
         try {

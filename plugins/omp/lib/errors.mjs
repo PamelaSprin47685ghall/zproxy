@@ -17,7 +17,7 @@ const AUTH_SCHEME = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 // A short prefix must be followed by its delimiter, or an ordinary identifier
 // such as "skipValidationError" would read as a secret.
-const PREFIXED_SECRET = /\b(?:(?:sk|pk|rk|ak)[_-][A-Za-z0-9._-]{10,}|(?:ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|ya29|AIza)[A-Za-z0-9._-]{12,})\b/g;
+const PREFIXED_SECRET = /\b(?:(?:sk|pk|rk|ak)[_-][A-Za-z0-9._-]{10,}|(?:ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|ya29|AIza|GOCSPX-)[A-Za-z0-9._-]{12,})\b/g;
 const GOOGLE_REFRESH = /\b1\/\/[A-Za-z0-9_-]{20,}\b/g;
 const COOKIE_VALUE = /(\b(?:cookie|set-cookie)["']?\s*[:=]\s*["']?)([^\r\n"']+)/gi;
 const SENSITIVE_KV = /(["']?(?:access_token|refresh_token|id_token|api_key|apikey|authorization|client_secret|x-api-key|x-goog-api-key|project_number|projectNumber|project_id|projectid)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?)([^"'\s,;}\]]+)/gi;

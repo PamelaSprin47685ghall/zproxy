@@ -94,6 +94,7 @@ export function installAgyFixPatch(
 		setProviderHooks,
 		getProviderHooks,
 		streamAntigravityCli,
+		getDialectDefinition,
 		renderInbandToolPrompt,
 		encodeInbandToolHistory,
 		parseInbandToolMessage,
@@ -421,6 +422,19 @@ export function installAgyFixPatch(
 				: null;
 
 			const canonicalDigests = [];
+			const extraMessagePaths = [];
+			// Native (non-XML) AGY turns such as Opus 5.5 must also register the
+			// thinking-stripped digest: gateways that strip thinking/history
+			// blocks rebuild the transcript without thinking parts, so a
+			// full-only registration would miss on every follow-up turn.
+			if (noThinkingDigest && noThinkingDigest !== fullDigest && Array.isArray(rawInputMessages)) {
+				const rawTranscript = [...rawInputMessages, this.output];
+				if (rawInputMessages !== fullMessages) extraMessagePaths.push(rawTranscript);
+				canonicalDigests.push(
+					{ digest: transcriptDigest(rawTranscript), stripThinking: false, messages: rawTranscript },
+					{ digest: computeNoThinkingDigest(rawTranscript, stableStringifyJson), stripThinking: true, messages: rawTranscript },
+				);
+			}
 			if ((meta?.xmlBridge || meta?.xmlMode) && this.output && Array.isArray(rawInputMessages)) {
 				const decodeTools = meta.xmlBridge?.activeTools ?? meta.xmlTools ?? [];
 				const encodeTools = meta.xmlBridge?.allTools ?? meta.xmlTools ?? [];
@@ -436,16 +450,18 @@ export function installAgyFixPatch(
 						meta?.outerState?.canonicalToRaw?.remember(canonicalSingle, this.output);
 					}
 					const canonicalTranscript = [...rawInputMessages, variant];
+					extraMessagePaths.push(canonicalTranscript);
 					canonicalDigests.push(
-						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false },
-						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true },
+						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false, messages: canonicalTranscript },
+						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true, messages: canonicalTranscript },
 					);
 				}
 				if (variants.length === 0 && rawInputMessages !== fullMessages) {
 					const canonicalTranscript = [...rawInputMessages, this.output];
+					extraMessagePaths.push(canonicalTranscript);
 					canonicalDigests.push(
-						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false },
-						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true },
+						{ digest: transcriptDigest(canonicalTranscript), stripThinking: false, messages: canonicalTranscript },
+						{ digest: computeNoThinkingDigest(canonicalTranscript, stableStringifyJson), stripThinking: true, messages: canonicalTranscript },
 					);
 				}
 			}
@@ -498,7 +514,14 @@ export function installAgyFixPatch(
 					seenCkptDigests.add(item.digest);
 					try {
 						const ck = readConversationCheckpoint(geminiDir, convId, item.digest);
-						if (ck) extraCheckpoints.push({ digest: item.digest, checkpoint: ck, stripThinking: item.stripThinking });
+						if (ck) {
+							extraCheckpoints.push({
+								digest: item.digest,
+								checkpoint: ck,
+								stripThinking: item.stripThinking,
+								messages: item.messages,
+							});
+						}
 					} catch {}
 				}
 				tipRegistry.recordCheckpoint({
@@ -508,8 +531,11 @@ export function installAgyFixPatch(
 					checkpoint: nextPayload.checkpoint,
 					noThinkingCheckpoint,
 					extraCheckpoints,
+					messages: fullTranscript,
+					extraMessagePaths,
 					geminiDir,
 					systemHash,
+					stableStringifyJson,
 				});
 			}
 
@@ -520,10 +546,12 @@ export function installAgyFixPatch(
 					digest: fullDigest,
 					noThinkingDigest,
 					extraDigests,
+					extraMessagePaths,
 					geminiDir,
 					systemHash,
 					messages: fullTranscript,
 					transcriptDigest,
+					stableStringifyJson,
 				});
 			}
 
@@ -557,7 +585,7 @@ export function installAgyFixPatch(
 						// while preserving `cacheRead <= prompt_tokens` (antigravity cost=0).
 						if (ompHooks.xmlProviderBridgeInstalled) {
 							const realIn = (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
-							if (dbState.usedTokens > realIn) {
+							if (realIn > 0 && dbState.usedTokens > realIn) {
 								usage.input = (usage.input || 0) + (dbState.usedTokens - realIn);
 								usage.totalTokens =
 									usage.input + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
@@ -572,6 +600,65 @@ export function installAgyFixPatch(
 						}
 					}
 				} catch {}
+			}
+
+			// Native MCP parked toolUse steps settle before ACP PromptResponse.usage arrives,
+			// leaving usage all-zero (blinding both router token_totals and OMP TUI context meter).
+			// Populate intermediate step usage from live contextTokens + output estimate, and
+			// reconcile parked output when the final ACP PromptResponse.usage arrives.
+			if (this.output?.usage) {
+				const usage = this.output.usage;
+				const reportedIn = (usage.input || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+				const reportedOut = usage.output || 0;
+				const outer = meta?.outerState;
+				if (reportedIn === 0 && reportedOut === 0) {
+					const ctxTokens = typeof usage.contextTokens === "number" && usage.contextTokens > 0 ? usage.contextTokens : 0;
+					let outChars = 0;
+					for (const part of Array.isArray(this.output.content) ? this.output.content : []) {
+						if (part?.type === "text" && typeof part.text === "string") outChars += part.text.length;
+						else if (part?.type === "thinking" && typeof part.thinking === "string") outChars += part.thinking.length;
+						else if (part?.type === "toolCall") {
+							if (typeof part.name === "string") outChars += part.name.length;
+							try {
+								outChars += JSON.stringify(part.arguments ?? {}).length;
+							} catch {}
+						}
+					}
+					const estOut = outChars > 0 ? Math.max(1, Math.ceil(outChars / 4)) : 0;
+					if (ctxTokens > 0 || estOut > 0) {
+						const prevCtx = outer?.lastReportedContextTokens || 0;
+						if (ctxTokens > 0) {
+							if (prevCtx > 0 && ctxTokens > prevCtx) {
+								usage.cacheRead = prevCtx;
+								usage.input = ctxTokens - prevCtx;
+							} else if (prevCtx > 0 && ctxTokens === prevCtx) {
+								usage.cacheRead = ctxTokens;
+								usage.input = 0;
+							} else {
+								usage.input = ctxTokens;
+							}
+						}
+						usage.output = estOut;
+						usage.totalTokens =
+							(usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+						if (outer) {
+							outer.parkedEstimatedOutput = (outer.parkedEstimatedOutput || 0) + estOut;
+							if (ctxTokens > 0) outer.lastReportedContextTokens = ctxTokens;
+						}
+					}
+				} else if (outer) {
+					if (outer.parkedEstimatedOutput > 0 && reportedOut > 0) {
+						usage.output = Math.max(1, reportedOut - outer.parkedEstimatedOutput);
+						usage.totalTokens =
+							(usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+						outer.parkedEstimatedOutput = 0;
+					}
+					const observedCtx = Math.max(
+						typeof usage.contextTokens === "number" ? usage.contextTokens : 0,
+						reportedIn,
+					);
+					if (observedCtx > 0) outer.lastReportedContextTokens = observedCtx;
+				}
 			}
 
 			if (meta?.outerState && Array.isArray(meta.sentMessages) && this.output) {
@@ -616,7 +703,11 @@ export function installAgyFixPatch(
 			return origStep.call(this, model, context, options, writer);
 		}
 
-		const systemText = Array.isArray(context?.systemPrompt) ? context.systemPrompt.join("\n\n") : "";
+		const systemText = Array.isArray(context?.systemPrompt)
+			? context.systemPrompt.join("\n\n")
+			: typeof context?.systemPrompt === "string"
+				? context.systemPrompt
+				: "";
 		const xmlMode = Boolean(xmlBridge) || hasInbandToolPrompt(systemText);
 		const activeStoreTools = xmlMode && !xmlBridge ? ompHooks.getActiveTools?.() : null;
 		const xmlTools =
@@ -786,13 +877,12 @@ export function installAgyFixPatch(
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
 					leadingBytes: 0,
-					stableStringify: stableStringifyJson,
 				});
 				tier1A = {
 					anchorIndex: nativeRestore.anchorIndex,
 					run: async () => {
 						state.controller.armRestore();
-						if (!tailPlan.chunked) {
+						if (!tailPlan.chunked && !tailPlan.hasReplay) {
 							const sanitized = stripStaleCheckpointsAfter(fullMessages, nativeRestore.anchorIndex);
 							return await runInner(sanitized);
 						}
@@ -854,7 +944,6 @@ export function installAgyFixPatch(
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
 					leadingBytes: 0,
-					stableStringify: stableStringifyJson,
 				});
 				tier1A = {
 					anchorIndex: statelessCkpt.anchorIndex,
@@ -872,7 +961,7 @@ export function installAgyFixPatch(
 							},
 						};
 						state.controller.armRestore();
-						if (!tailPlan.chunked) {
+						if (!tailPlan.chunked && !tailPlan.hasReplay) {
 							return await runInner([...prefixBase, ...stripStaleCheckpointsAfter(tail, -1)]);
 						}
 						const sentinel = makeSentinelMessage(state.controller);
@@ -933,11 +1022,10 @@ export function installAgyFixPatch(
 					maxChunkBytes: CHUNK_BUDGET,
 					safeSingleLimit: REPLAY_SAFE_LIMIT,
 					leadingBytes: 0,
-					stableStringify: stableStringifyJson,
 				});
 				state.controller.armFork(usableTip.conversationId);
 				try {
-					if (!tailPlan.chunked) {
+					if (!tailPlan.chunked && !tailPlan.hasReplay) {
 						state.anchor = createAnchor(
 							fullMessages.slice(0, usableTip.anchorIndex + 1),
 							null,
@@ -977,14 +1065,13 @@ export function installAgyFixPatch(
 				}
 			}
 
-			// Tier 2: Universal fallback — fresh session with zero-garbage chunked ingestion.
+			// Tier 2: Universal fallback — fresh session with Pug-like multi-turn replay and chunked ingestion.
 			const fullPlan = buildReplayChunks(fullMessages, {
 				maxChunkBytes: CHUNK_BUDGET,
 				safeSingleLimit: REPLAY_SAFE_LIMIT,
 				leadingBytes: leadingSystemBytes,
-				stableStringify: stableStringifyJson,
 			});
-			if (!fullPlan.chunked) {
+			if (!fullPlan.chunked && !fullPlan.hasReplay) {
 				return await runInner(stripStaleCheckpointsAfter(fullMessages, -1));
 			}
 			const sentinel = makeSentinelMessage(state.controller);
@@ -1003,7 +1090,7 @@ export function installAgyFixPatch(
 			if (state) {
 				inFlightStates.delete(state);
 				state.controller.setStepSignal(null);
-				state.controller.setStepContext?.({ rawSystem: "", model: null });
+				state.controller.setStepContext?.({ rawSystem: undefined, model: null });
 				state.controller.clearArmed?.();
 				if (ephemeral) {
 					liveStates.delete(state);

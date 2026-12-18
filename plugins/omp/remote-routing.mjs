@@ -8,6 +8,7 @@ import { createRemoteAccounts } from "./remote-accounts.mjs";
 import { normalizeCatalogModel } from "./provider-adapters.mjs";
 import { packDecodeResponse as packRoutingResponse, unpackDecodeResponse as unpackRoutingResponse } from "./lib/decode-frame.mjs";
 import { quotaWording } from "./lib/errors.mjs";
+import { TEXT_DIALECT_VARIANT_PROVIDERS } from "./lib/gemini-variants.mjs";
 import { dropPrivateHeaders, PRIVATE_HEADERS } from "./lib/headers.mjs";
 import { loadConfig } from "./shim/config.mjs";
 import { clearProviderBlocks } from "./shim/credentials.mjs";
@@ -28,6 +29,7 @@ import { formatForPath } from "./router/formats.mjs";
 import { HealthRegistry } from "./router/health.mjs";
 import { ModelPerf } from "./router/perf.mjs";
 import { ComposedPolicy, loadPlanData } from "./router/plan.mjs";
+import { rewriteResponseModel } from "./router/protocol-codec.mjs";
 import { ProviderConcurrencyProof } from "./router/provider-concurrency-proof.mjs";
 import { LazyRouter } from "./router/router.mjs";
 import { StateStore } from "./router/state-store.mjs";
@@ -194,7 +196,9 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
   const base = dirname(config.shimsConfig);
   const loaded = loadPlanData(settings.routesFile ? resolve(base, settings.routesFile) : undefined);
   const textDialectProviders = new Set(config.textDialectProviders ?? []);
-  textDialectProviders.add("gemini-web");
+  for (const provider of TEXT_DIALECT_VARIANT_PROVIDERS) {
+    textDialectProviders.add(provider);
+  }
   if ([...planProvidersOfRoutes(loaded)].some(provider => textDialectProviders.has(provider))) {
     throw new Error("Text dialect providers must be selected directly, not through a lazy route.");
   }
@@ -364,10 +368,14 @@ export async function createRemoteRouting({ config, storage, registry, dispatch,
           }
           const directRef = candidate !== undefined && directModels.has(candidate) ? candidate : undefined;
           if (format && directRef !== undefined) {
-            // Preserve the requested effort and limit; only the account may change.
+            // Preserve the requested effort and limit; keep requestUsage active so
+            // streaming direct Antigravity calls always emit usage telemetry.
             const directFormat = {
-              ...format, writeEffort() {}, writeMaxTokens() {}, requestUsage() {} };
+              ...format, writeEffort() {}, writeMaxTokens() {} };
             response = await router.serve(directFormat, { ...body, model: directRef }, request);
+            if (requested && requested !== directRef && response.ok && !response.headers.has(PRIVATE_HEADERS.DECODE)) {
+              response = rewriteResponseModel(format, response, requested);
+            }
           } else if (requested !== undefined && router.handles(requested)) {
             // Injection never shadows a configured route, so these two sets are disjoint.
             response = await router.serve(format, body, request);

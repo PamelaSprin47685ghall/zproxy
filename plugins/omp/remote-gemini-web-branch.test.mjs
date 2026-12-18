@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import {
   GEMINI_WEB_PROVIDER,
+  WEB_XML_PROVIDER,
   encodeGeminiWebCredential,
 } from "./gemini-web-auth.mjs";
 import { decodeUpstream } from "./local-codec.mjs";
@@ -22,7 +23,7 @@ const HEADERS = {
 
 const MODEL_SPEC = {
   id: "gemini-4-hydrogen",
-  provider: GEMINI_WEB_PROVIDER,
+  provider: WEB_XML_PROVIDER,
   api: "openai-completions",
   reasoning: true,
   input: ["text", "image"],
@@ -64,7 +65,7 @@ const SAMPLE_TOOLS = [
   },
 ];
 
-function sseResponse(turnId, deltas, { thought } = {}) {
+function sseResponse(turnId, deltas, { thought, session = null } = {}) {
   const chunks = [
     `data: ${JSON.stringify({
       id: turnId,
@@ -107,6 +108,9 @@ function sseResponse(turnId, deltas, { thought } = {}) {
     choices: [],
     usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 },
   })}\n\n`);
+  if (session) {
+    chunks.push(`data: ${JSON.stringify({ id: turnId, zproxy_session: session })}\n\n`);
+  }
   chunks.push("data: [DONE]\n\n");
   return new Response(chunks.join(""), {
     status: 200,
@@ -159,7 +163,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
       { role: "user", content: "Inspect README.md" },
     ];
     const baseline = prepareGeminiWebRequest(
-      { model: "gemini-web/gemini-4-hydrogen", messages: baseMessages, tools: SAMPLE_TOOLS },
+      { model: "web-xml/gemini-4-hydrogen", messages: baseMessages, tools: SAMPLE_TOOLS },
       MODEL_SPEC,
     );
 
@@ -189,7 +193,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
     for (const tc of cases) {
       const prepared = prepareGeminiWebRequest(
         {
-          model: "gemini-web/gemini-4-hydrogen",
+          model: "web-xml/gemini-4-hydrogen",
           messages: baseMessages,
           tools: SAMPLE_TOOLS,
           ...(tc.toolChoice !== undefined ? { tool_choice: tc.toolChoice } : {}),
@@ -220,7 +224,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
     // Unknown tool_choice name must still fail closed.
     expect(() => prepareGeminiWebRequest(
       {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         messages: baseMessages,
         tools: SAMPLE_TOOLS,
         tool_choice: { type: "function", function: { name: "does_not_exist" } },
@@ -273,7 +277,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
 
     for (const row of shapes) {
       const prepared = prepareGeminiWebRequest(
-        { model: "gemini-web/gemini-4-hydrogen", messages: row.messages },
+        { model: "web-xml/gemini-4-hydrogen", messages: row.messages },
         MODEL_SPEC,
       );
       expect(Array.isArray(prepared.resumeCandidates)).toBe(true);
@@ -289,7 +293,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
     // Partial-prefix edit witness: [S, U1, A1, U2_edited, A2_other, U3] must match A1's key from [S, U1, A1, U2].
     const original = prepareGeminiWebRequest(
       {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         tools: SAMPLE_TOOLS,
         messages: [
           { role: "system", content: "System policy." },
@@ -306,7 +310,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
     );
     const editedWithForeignReply = prepareGeminiWebRequest(
       {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         tools: SAMPLE_TOOLS,
         messages: [
           { role: "system", content: "System policy." },
@@ -336,7 +340,7 @@ describe("R1 & R3 & R5: prepareGeminiWebRequest tool_choice stripping, reverse r
     for (const totalAssistants of [256, 257, 270]) {
       const messages = buildConversation(totalAssistants, { trailingAssistant: false, withSystem: true });
       const prepared = prepareGeminiWebRequest(
-        { model: "gemini-web/gemini-4-hydrogen", messages },
+        { model: "web-xml/gemini-4-hydrogen", messages },
         MODEL_SPEC,
       );
       const expectedLen = Math.min(totalAssistants, 256);
@@ -391,8 +395,19 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
     },
     async chat(payload) {
       chatCalls.push(payload);
-      const turnId = `chatcmpl-gw-branch-${++turnCounter}`;
-      return sseResponse(turnId, nextReplyFactory(payload, turnId));
+      const n = ++turnCounter;
+      const turnId = `chatcmpl-gw-branch-${n}`;
+      const session = {
+        cid: "c_branch_1",
+        rid: `r_branch_${n}`,
+        rcid: `rc_branch_${n}`,
+        token: `tok_branch_${n}`,
+        model_mode: 1,
+        turns: n,
+        saved: false,
+        context_tokens: 20 * n,
+      };
+      return sseResponse(turnId, nextReplyFactory(payload, turnId), { session });
     },
     async close() {},
   };
@@ -447,20 +462,20 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       body: JSON.stringify(body),
     }));
 
-  test("Turn 1 tool_choice=required/named -> Turn 2 auto keeps exact prefix key match via bindSession", async () => {
+  test("Turn 1 tool_choice=required/named -> Turn 2 auto keeps exact prefix match via Prefix Trie session_anchor", async () => {
     for (const tc of [
       { label: "required -> auto", choice: "required", mustContain: "" },
       { label: "named -> auto", choice: { type: "function", function: { name: "read" } }, mustContain: "read" },
     ]) {
       const beforeChat = chatCalls.length;
-      const beforeBind = bindCalls.length;
 
-      // Model wraps XML call in prose + fenced code block to test canonical XML key normalization.
-      const fencedXml = 'Checking file.\n```xml\n\x3cinvoke name="read">\x3cparameter name="path">notes.md\x3c/parameter>\x3cparameter name="limit">5\x3c/parameter>\x3c/invoke>\n```';
-      nextReplyFactory = () => [fencedXml];
+      // Model wraps XML call in prose + fenced code block to test canonical XML alias binding.
+      const fencedXml = 'Checking file.\n```xml\n\x3cinvoke name="read">\x3cparameter name="path">notes.md\x3c/parameter>\x3cparameter name="limit">5\x3c/parameter>\x3cinvoke>\n```';
+      const fencedXmlFixed = 'Checking file.\n```xml\n\x3cinvoke name="read">\x3cparameter name="path">notes.md\x3c/parameter>\x3cparameter name="limit">5\x3c/parameter>\x3c/invoke>\n```';
+      nextReplyFactory = () => [fencedXmlFixed];
 
       const req1 = {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         stream: false,
         tools: SAMPLE_TOOLS,
         tool_choice: tc.choice,
@@ -477,29 +492,15 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       expect(JSON.parse(toolCall.function.arguments)).toEqual({ path: "notes.md", limit: 5 });
 
       const sent1 = chatCalls[beforeChat];
-      expect(sent1.continue_session).toBe(true);
+      expect(sent1.session_anchor).toBeUndefined();
       expect(sent1.client_tools).toBe(true);
-      expect(sent1.continuation_tool_catalog.split("\n").map(line => JSON.parse(line).function))
-        .toContainEqual(expect.objectContaining({ name: "read", parameters: expect.any(Object) }));
-      expect(typeof sent1.turn_directive).toBe("string");
-      expect(sent1.turn_directive.trim().length).toBeGreaterThan(0);
-      if (tc.mustContain) expect(sent1.turn_directive).toContain(tc.mustContain);
-      for (const msg of sent1.messages) {
-        if (msg.role === "system") expect(String(msg.content)).not.toContain("MUST call");
-      }
-      expect(sent1.resume_candidates).toBeUndefined();
-      expect(sent1.resume_key).toBeUndefined();
-
-      await Bun.sleep(15);
-      expect(bindCalls.length).toBe(beforeBind + 1);
-      const bound1 = bindCalls[beforeBind];
-      expect(bound1.sessionScope).toBe(HEADERS["x-zproxy-user-id"]);
-      expect(bound1.key).toMatch(/^[a-f0-9]{32}$/);
+      expect(typeof sent1.prompt).toBe("string");
+      if (tc.mustContain) expect(sent1.prompt).toContain(tc.mustContain);
 
       // Turn 2 switches tool_choice to "auto" and replays assistant.tool_calls + role:"tool".
       nextReplyFactory = () => ["Done summarizing."];
       const req2 = {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         stream: false,
         tools: SAMPLE_TOOLS,
         tool_choice: "auto",
@@ -519,62 +520,54 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       expect(out2.decodedJson.choices[0].finish_reason).toBe("stop");
 
       const sent2 = chatCalls[beforeChat + 1];
-      expect(sent2.turn_directive).toBeUndefined();
-      expect(sent2.continue_session).toBe(true);
-      expect(sent2.continuation_tool_catalog).toBe(sent1.continuation_tool_catalog);
-      expect(Array.isArray(sent2.resume_candidates)).toBe(true);
-      expect(sent2.resume_candidates).toHaveLength(1);
-      expect(sent2.resume_candidates[0].key).toBe(bound1.key);
-      expect(sent2.resume_key).toBe(bound1.key);
-      expect(sent2.messages[sent2.resume_candidates[0].index].role).toBe("assistant");
+      expect(sent2.session_anchor).toMatchObject({ cid: "c_branch_1", branch: false });
+      expect(sent2.session_anchor.rid).toBeTruthy();
+      expect(sent2.session_anchor.rcid).toBeTruthy();
+      expect(typeof sent2.prompt).toBe("string");
+      expect(sent2.prompt).toContain("FILE_CONTENT_OK");
+      expect(sent2.prompt).toContain("\x3ctool_response>");
     }
   });
 
-  test("partial-prefix backtracking and multi-branch tool/plain conversations keep distinct isolated keys", async () => {
+  test("partial-prefix backtracking and multi-branch tool/plain conversations route via Prefix Trie continue/fork/fresh", async () => {
     const sys = { role: "system", content: "Multi-branch test." };
     const u1 = { role: "user", content: "Read target.txt" };
 
-    // Turn 1: tool turn -> binds keyT1
+    // Turn 1: tool turn -> fresh, commits Trie node with assistant anchor.
     const xmlCall = '\x3cinvoke name="read">\x3cparameter name="path">target.txt\x3c/parameter>\x3c/invoke>';
     nextReplyFactory = () => [xmlCall];
-    const b0 = bindCalls.length;
-    const reqT1 = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      tools: SAMPLE_TOOLS,
-      tool_choice: "required",
-      messages: [sys, u1],
-    };
+    const cT1 = chatCalls.length;
+    const reqT1 = { model: "web-xml/gemini-4-hydrogen", stream: false, tools: SAMPLE_TOOLS, tool_choice: "required", messages: [sys, u1] };
     const outT1 = await consumeAndDecode(await post(gateway, reqT1), reqT1);
     const tc1 = outT1.decodedJson.choices[0].message.tool_calls[0];
     const a1Msg = { role: "assistant", content: outT1.decodedJson.choices[0].message.content, tool_calls: [tc1] };
-    await Bun.sleep(15);
-    const keyT1 = bindCalls[b0].key;
+    expect(chatCalls[cT1].session_anchor).toBeUndefined();
 
-    // Branch A (Turn 2A): continues from Turn 1 -> binds keyA
+    // Extract the committed cursor from the worker's zproxy_session (current turn id).
+    const firstWorkerCall = chatCalls[cT1];
+    const turn1Seq = 1;
+    const anchorT1 = { cid: "c_branch_1", rid: "r_branch_1", rcid: "rc_branch_1" };
+    expect(firstWorkerCall.session_anchor).toBeUndefined();
+
+    // Branch A (Turn 2A): continues from Turn 1.
     nextReplyFactory = () => ["Branch A answer."];
+    const cBeforeA = chatCalls.length;
     const req2A = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      tools: SAMPLE_TOOLS,
+      model: "web-xml/gemini-4-hydrogen", stream: false, tools: SAMPLE_TOOLS,
       messages: [sys, u1, a1Msg, { role: "tool", tool_call_id: tc1.id, name: "read", content: "RESULT_A" }],
     };
     await consumeAndDecode(await post(gateway, req2A), req2A);
-    await Bun.sleep(15);
-    const keyA = bindCalls[b0 + 1].key;
-    expect(keyA).not.toBe(keyT1);
+    const sent2A = chatCalls[cBeforeA];
+    expect(sent2A.session_anchor).toMatchObject({ cid: "c_branch_1", branch: false });
+    expect(sent2A.session_anchor.rid).toBeTruthy();
 
-    // Partial-prefix request: intermediate turn edited + foreign assistant reply inserted -> [S, U1, A1, ToolEdited, ForeignA2, U3]
+    // Partial-prefix request: tool result edited + foreign assistant reply inserted -> fork from Turn 1 anchor.
     nextReplyFactory = () => ["Backtracked answer."];
     const cBeforeBacktrack = chatCalls.length;
     const reqBacktrack = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      tools: SAMPLE_TOOLS,
+      model: "web-xml/gemini-4-hydrogen", stream: false, tools: SAMPLE_TOOLS,
       messages: [
-        sys,
-        u1,
-        a1Msg,
+        sys, u1, a1Msg,
         { role: "tool", tool_call_id: tc1.id, name: "read", content: "RESULT_EDITED" },
         { role: "assistant", content: "Foreign model reply never stored in Gemini Web" },
         { role: "user", content: "Now continue cleanly." },
@@ -582,69 +575,23 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
     };
     await consumeAndDecode(await post(gateway, reqBacktrack), reqBacktrack);
     const sentBacktrack = chatCalls[cBeforeBacktrack];
-    expect(sentBacktrack.resume_candidates).toHaveLength(2);
-    expect(sentBacktrack.resume_candidates[0].index).toBeGreaterThan(sentBacktrack.resume_candidates[1].index);
-    // Candidate 0 is ForeignA2 (unknown to worker), candidate 1 MUST match keyT1 so Go worker backtracks to Turn 1!
-    expect(sentBacktrack.resume_candidates[0].key).not.toBe(keyA);
-    expect(sentBacktrack.resume_candidates[1].key).toBe(keyT1);
+    // Trie matches Turn 1's assistant anchor (different tool result does not match 2A), and since 2A advanced HEAD it forks.
+    expect(sentBacktrack.session_anchor).toMatchObject({
+      cid: "c_branch_1", branch: true,
+    });
+    expect(sentBacktrack.session_anchor.rid).toBeTruthy();
 
-    // Branch B from Turn 1 (sibling tool branch): resumes keyT1 and binds an independent keyB.
-    nextReplyFactory = () => ["Branch B answer."];
-    const bBeforeB = bindCalls.length;
-    const cBeforeB = chatCalls.length;
-    const req2B = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      tools: SAMPLE_TOOLS,
-      messages: [sys, u1, a1Msg, { role: "tool", tool_call_id: tc1.id, name: "read", content: "RESULT_B" }],
-    };
-    await consumeAndDecode(await post(gateway, req2B), req2B);
-    await Bun.sleep(15);
-    const sent2B = chatCalls[cBeforeB];
-    expect(sent2B.resume_candidates).toHaveLength(1);
-    expect(sent2B.resume_candidates[0].key).toBe(keyT1);
-    const keyB = bindCalls[bBeforeB].key;
-    expect(keyB).not.toBe(keyA);
-    expect(keyB).not.toBe(keyT1);
-
-    // Resume Branch A (Turn 3A) after Branch B: resume_candidates must carry [keyA, keyT1] in exact descending order.
-    nextReplyFactory = () => ["Branch A turn 3."];
-    const cBefore3A = chatCalls.length;
-    const req3A = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      tools: SAMPLE_TOOLS,
-      messages: [
-        sys,
-        u1,
-        a1Msg,
-        { role: "tool", tool_call_id: tc1.id, name: "read", content: "RESULT_A" },
-        { role: "assistant", content: "Branch A answer." },
-        { role: "user", content: "Follow up on Branch A." },
-      ],
-    };
-    await consumeAndDecode(await post(gateway, req3A), req3A);
-    const sent3A = chatCalls[cBefore3A];
-    expect(sent3A.resume_candidates.map(c => c.key)).toEqual([keyA, keyT1]);
-
-    // Plain-text conversation without tools must NOT collide with tool-catalog prefix keyT1.
+    // Plain-text conversation without tools must NOT reuse tool-turn anchor (catalog hash isolation).
     nextReplyFactory = () => ["Plain reply."];
     const cBeforePlain = chatCalls.length;
     const reqPlain = {
-      model: "gemini-web/gemini-4-hydrogen",
-      stream: false,
-      messages: [
-        sys,
-        u1,
-        { role: "assistant", content: xmlCall },
-        { role: "user", content: "Plain follow-up." },
-      ],
+      model: "web-xml/gemini-4-hydrogen", stream: false,
+      messages: [sys, u1, { role: "assistant", content: xmlCall }, { role: "user", content: "Plain follow-up." }],
     };
     await consumeAndDecode(await post(gateway, reqPlain), reqPlain);
     const sentPlain = chatCalls[cBeforePlain];
     expect(sentPlain.client_tools).toBeUndefined();
-    expect(sentPlain.resume_candidates).toHaveLength(1);
-    expect(sentPlain.resume_candidates[0].key).not.toBe(keyT1);
+    expect(sentPlain.session_anchor).toBeUndefined();
   });
 
   test("continueSession: false omits all session fields and skips bindSession while keeping turn_directive active", async () => {
@@ -657,7 +604,7 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
 
       // Case 1: multi-turn + tool_choice=required -> NO session fields, YES turn_directive + client_tools
       const reqRequired = {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         stream: false,
         tools: SAMPLE_TOOLS,
         tool_choice: "required",
@@ -672,21 +619,19 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       await Bun.sleep(15);
 
       const sentReq = chatCalls[beforeChat];
-      expect(sentReq.continue_session).toBeUndefined();
+      expect(sentReq.session_anchor).toBeUndefined();
       expect(sentReq.session_ttl_ms).toBeUndefined();
       expect(sentReq.session_scope).toBeUndefined();
       expect(sentReq.resume_key).toBeUndefined();
       expect(sentReq.resume_candidates).toBeUndefined();
       expect(sentReq.client_tools).toBe(true);
-      expect(typeof sentReq.turn_directive).toBe("string");
-      expect(sentReq.turn_directive.trim().length).toBeGreaterThan(0);
-      expect(String(sentReq.messages[0].content)).not.toContain("MUST call");
-      expect(bindCalls.length).toBe(beforeBind);
+      expect(typeof sentReq.prompt).toBe("string");
+      expect(sentReq.prompt).toContain("MUST call");
 
       // Case 2: multi-turn + tool_choice=auto -> NO session fields, NO turn_directive
       nextReplyFactory = () => ["plain text"];
       const reqAuto = {
-        model: "gemini-web/gemini-4-hydrogen",
+        model: "web-xml/gemini-4-hydrogen",
         stream: false,
         tools: SAMPLE_TOOLS,
         tool_choice: "auto",
@@ -701,10 +646,9 @@ describe("R1-R4: createRemoteGateway end-to-end branching, tool_choice continuit
       await Bun.sleep(15);
 
       const sentAuto = chatCalls[beforeChat + 1];
-      expect(sentAuto.continue_session).toBeUndefined();
-      expect(sentAuto.resume_key).toBeUndefined();
-      expect(sentAuto.resume_candidates).toBeUndefined();
-      expect(sentAuto.turn_directive).toBeUndefined();
+      expect(sentAuto.session_anchor).toBeUndefined();
+      expect(sentAuto.session_ttl_ms).toBeUndefined();
+      expect(sentAuto.prompt).not.toContain("MUST call");
       expect(bindCalls.length).toBe(beforeBind);
     } finally {
       await off.gw.close();

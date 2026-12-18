@@ -16,6 +16,15 @@
     "headerTimeoutMs": 600000,
     "idleTimeoutMs": 600000
   },
+  "geminiRemote": {
+    "enabled": false,
+    "continueSession": true,
+    "sessionTtlMs": 1800000,
+    "saveHistory": false,
+    "autoAcceptTos": false,
+    "headerTimeoutMs": 600000,
+    "idleTimeoutMs": 600000
+  },
   "headerTimeoutMs": 120000,
   "idleTimeoutMs": 120000,
   "maxRequestBytes": 16777216

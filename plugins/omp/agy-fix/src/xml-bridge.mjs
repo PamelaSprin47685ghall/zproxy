@@ -42,21 +42,30 @@ export function isAgyOverflowGuardEnabled(env = process.env) {
 const gatewayToolPolicy = new AsyncLocalStorage();
 
 /** OMP rebuilds ACP options; keep the gateway-only policy outside those options. */
-export function withAgyGatewayToolPolicy(toolChoice, run, env = process.env) {
+export function withAgyGatewayToolPolicy(toolChoice, run, env = process.env, { formatOverride } = {}) {
 	if (env.AGY_FIX_OFF && String(env.AGY_FIX_OFF).trim()) return gatewayToolPolicy.run(null, run);
 	const configured = env.AGY_FIX_NON_GEMINI_TOOL_FORMAT?.trim().toLowerCase();
 	const format = configured === "xml" || configured === "native" ? configured : undefined;
 	const opusFormat = env.AGY_FIX_OPUS_55_TOOL_FORMAT?.trim().toLowerCase() === "xml" ? "xml" : "native";
-	return gatewayToolPolicy.run({ format, opusFormat, toolChoice }, run);
+	const override = formatOverride === "xml" || formatOverride === "native" ? formatOverride : undefined;
+	return gatewayToolPolicy.run({ format, opusFormat, formatOverride: override, toolChoice }, run);
 }
 
 export function validateAgyGatewayToolPolicy(model, context, xmlEnabled, ProviderHttpError) {
-	const policy = isAgyNonGemini(model) ? gatewayToolPolicy.getStore() : undefined;
-	if (!policy) return null;
+	const policy = gatewayToolPolicy.getStore();
+	const hasExplicitOverride = Boolean(policy?.formatOverride && isAgyModel(model));
+	const nonGemini = isAgyNonGemini(model);
+	if (!policy || (!nonGemini && !hasExplicitOverride)) return null;
 	const opus55 = isAgyOpus55(model);
-	const label = opus55 ? "AGY Opus 5.5" : "AGY non-Gemini";
-	const requested = policy.format ?? (opus55 ? policy.opusFormat : "native");
-	const format = requested === "xml" && !xmlEnabled ? "native" : requested;
+	const label = hasExplicitOverride
+		? `AGY ${policy.formatOverride}`
+		: opus55
+			? "AGY Opus 5.5"
+			: "AGY non-Gemini";
+	const requested = hasExplicitOverride
+		? policy.formatOverride
+		: policy.format ?? (opus55 ? policy.opusFormat : "native");
+	const format = requested === "xml" && !xmlEnabled && !hasExplicitOverride ? "native" : requested;
 	const tools = context?.tools;
 	if (Array.isArray(tools) && tools.length > 0) {
 		const invalidRequest = (message) => {
@@ -71,10 +80,13 @@ export function validateAgyGatewayToolPolicy(model, context, xmlEnabled, Provide
 		// ACP does not implement tool_choice. Do not silently downgrade an
 		// explicit requirement or switch formats mid-conversation.
 		if (format === "native" && choice != null && choice !== "auto" && choice !== "none") {
-			throw invalidRequest(`${label} native tools do not support required or named tool_choice; use AGY_FIX_NON_GEMINI_TOOL_FORMAT=xml for the entire conversation.`);
+			const hint = hasExplicitOverride
+				? "use agy-xml/<model> for required or named tool_choice."
+				: "use AGY_FIX_NON_GEMINI_TOOL_FORMAT=xml for the entire conversation.";
+			throw invalidRequest(`${label} native tools do not support required or named tool_choice; ${hint}`);
 		}
 	}
-	return { format, toolChoice: policy.toolChoice };
+	return { format, explicit: hasExplicitOverride, toolChoice: policy.toolChoice };
 }
 
 /**
@@ -144,7 +156,8 @@ export function createAntigravityXmlProviderStream({
 		}
 
 		// Already-encoded XML (no standard tools) is owned by the caller.
-		if (!enabled || !Array.isArray(tools) || tools.length === 0) {
+		const useXmlBridge = policy?.explicit ? policy.format === "xml" : enabled;
+		if (!useXmlBridge || !Array.isArray(tools) || tools.length === 0) {
 			checkOverflowBeforeSend(model, context?.systemPrompt, context?.messages, options);
 			return streamAntigravityCli(model, context, options);
 		}

@@ -1,6 +1,6 @@
 {
   "$comment": "Official list-price API equivalent policy data, not invoices, subscriptions, or third-party channel bills. Keys are provider/model ids. input, cached, and output are USD per 1,000,000 tokens at the original model vendor's published API reference price. source is the public pricing page; basis states the equivalence and any excluded surcharge. lib/router/official-rate-value.mjs reads this file at module load; change rates here, never in code.",
-  "asOf": "2026-10-29",
+  "asOf": "2026-12-17",
   "note": "按各模型开发商官方 API 价格估算，非订阅或第三方渠道实际账单。历史 DeepSeek 统一按高峰价；OpenAI、xAI 的长上下文附加费、Google 缓存存储费、工具费用及缓存写入费用无法从模型累计 Token 还原，均未计入。",
   "rates": {
     "mistral/zai-glm-5-3-flash": {
@@ -45,6 +45,20 @@
       "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
       "basis": "OpenAI API Standard 等效；Codex 订阅非实际账单；不含 >272K 输入附加费"
     },
+    "openai-codex/gpt-6.2-sol": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "basis": "OpenAI API Standard 等效；Codex 订阅非实际账单"
+    },
+    "openai-codex/gpt-6.3-astra": {
+      "input": 8.0,
+      "cached": 0.4,
+      "output": 40.0,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "basis": "OpenAI API Standard 等效；Codex 订阅非实际账单"
+    },
     "openai-codex/gpt-6-astra": {
       "input": 10.0,
       "cached": 1.0,
@@ -73,7 +87,21 @@
       "source": "https://commandcode.ai/docs/resources/pricing-limits",
       "basis": "Command Code DeepSeek V4.1 Flash 峰时参考价；实际按时段计费"
     },
+    "commandcode/meta/muse-spark-1.3-contributor": {
+      "input": 0.1,
+      "cached": 0.002,
+      "output": 0.2,
+      "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+      "basis": "Meta Model API Contributor 参考价"
+    },
     "ollama-cloud/deepseek-v4.1-flash:1017": {
+      "input": 0.3,
+      "cached": 0.006,
+      "output": 1.2,
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "basis": "DeepSeek 官方高峰参考价；非渠道账单"
+    },
+    "ollama-cloud/deepseek-v4.1-flash:1214": {
       "input": 0.3,
       "cached": 0.006,
       "output": 1.2,
@@ -86,6 +114,55 @@
       "output": 1.2,
       "source": "https://api-docs.deepseek.com/quick_start/pricing/",
       "basis": "DeepSeek 官方高峰参考价；非渠道账单"
+    },
+    "muse-code/muse-ember-1.0": {
+      "input": 0.1,
+      "cached": 0.004,
+      "output": 0.5,
+      "source": "https://dev.meta.ai/docs/muse-ember",
+      "basis": "Meta Model API 标准参考价（不含 >200K 长上下文加价）"
+    },
+    "muse-code/muse-ember-1.1": {
+      "input": 0.07,
+      "cached": 0.002,
+      "output": 0.35,
+      "source": "https://dev.meta.ai/docs/muse-ember",
+      "basis": "Meta Model API 标准参考价"
+    },
+    "muse-code/muse-spark-1.3-contributor": {
+      "input": 0.1,
+      "cached": 0.002,
+      "output": 0.2,
+      "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+      "basis": "Meta Model API Contributor 参考价"
+    },
+    "stepfun/step-5": {
+      "input": 1.0,
+      "cached": 0.05,
+      "output": 2.7,
+      "source": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
+      "basis": "StepFun 官方参考价"
+    },
+    "stepfun/step-5-preview": {
+      "input": 1.0,
+      "cached": 0.05,
+      "output": 2.7,
+      "source": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
+      "basis": "StepFun 官方参考价"
+    },
+    "stepfun/step-3.5-flash-2603": {
+      "input": 0.1,
+      "cached": 0.02,
+      "output": 0.3,
+      "source": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
+      "basis": "StepFun 官方参考价"
+    },
+    "opencode-go/hy4-flash-free": {
+      "input": 0.07,
+      "cached": 0.003,
+      "output": 0.281,
+      "source": "https://cloud.tencent.com/document/product/1729/97731",
+      "basis": "Tencent Hy4 Flash 官方参考价"
     },
     "kiro/claude-sonnet-5-5": {
       "input": 3.0,
@@ -101,12 +178,47 @@
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "basis": "Anthropic API 标准等效"
     },
+    "kuaipao/claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效"
+    },
     "antigravity-cli/claude-opus-5-5": {
       "input": 4.0,
       "cached": 0.2,
       "output": 20.0,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "basis": "Anthropic API 标准等效"
+    },
+    "antigravity-cli/claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效"
+    },
+    "antigravity-cli/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "antigravity-cli/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "antigravity-cli/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价"
     },
     "antigravity-cli/gemini-4-argon": {
       "input": 2.0,
@@ -121,6 +233,300 @@
       "output": 3.75,
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
       "basis": "Google API 2026-12-31 前参考价；不含缓存存储费"
+    },
+    "agy-xml/claude-opus-5-5": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/gemini-4-argon": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://ai.google.dev/gemini-api/docs/latest-model",
+      "basis": "Google API 2026-11-30 前参考价（Antigravity CLI XML 工具模式）"
+    },
+    "agy-xml/gemini-3.8-flash": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "basis": "Google API 2026-12-31 前参考价；不含缓存存储费（Antigravity CLI XML 工具模式）"
+    },
+    "agy-native/claude-opus-5-5": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-4-argon": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://ai.google.dev/gemini-api/docs/latest-model",
+      "basis": "Google API 2026-11-30 前参考价（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-3.8-flash": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "basis": "Google API 2026-12-31 前参考价；不含缓存存储费（Antigravity CLI 原生工具模式）"
+    },
+    "google-antigravity/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "google-antigravity/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "google-antigravity/gemini-4-hydrogen-sonar": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "google-antigravity/gemini-4-argon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价"
+    },
+    "google-antigravity/gemini-3.8-flash": {
+      "input": 0.75,
+      "cached": 0.075,
+      "output": 3.75,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "basis": "Google API 2026-12-31 前参考价；不含缓存存储费"
+    },
+    "google-antigravity/gemini-3.5-flash-lite": {
+      "input": 0.3,
+      "cached": 0.03,
+      "output": 2.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "google-antigravity/gemini-3.1-flash-lite": {
+      "input": 0.25,
+      "cached": 0.03,
+      "output": 1.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
+    "google-antigravity/claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached": 0.1,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效"
+    },
+    "google-antigravity/claude-sonnet-4-6": {
+      "input": 3.0,
+      "cached": 0.3,
+      "output": 15.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效"
+    },
+    "google-antigravity/claude-opus-4-6": {
+      "input": 5.0,
+      "cached": 0.5,
+      "output": 25.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "basis": "Anthropic API 标准等效"
+    },
+    "gemini-remote/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端通道非实际账单）"
+    },
+    "gemini-remote/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端通道非实际账单）"
+    },
+    "gemini-remote/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端通道非实际账单）"
+    },
+    "gemini-web/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页通道非实际账单）"
+    },
+    "gemini-native/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
+    "gemini-native/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
+    "gemini-native/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端原生模式非实际账单）"
+    },
+    "gemini-web/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页通道非实际账单）"
+    },
+    "gemini-web/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（网页通道非实际账单）"
+    },
+    "mac-xml/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-xml/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-xml/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-native/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
+    "mac-native/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
+    "mac-native/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端原生模式非实际账单）"
+    },
+    "web-xml/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页 XML 模式非实际账单）"
+    },
+    "web-xml/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页 XML 模式非实际账单）"
+    },
+    "web-xml/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（网页 XML 模式非实际账单）"
     },
     "xai-oauth/grok-4.7": {
       "input": 2.0,

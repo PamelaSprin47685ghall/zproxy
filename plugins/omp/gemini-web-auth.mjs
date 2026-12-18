@@ -6,8 +6,14 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
+import {
+  GEMINI_AUTH_PROVIDERS,
+  WEB_VARIANT_PROVIDERS,
+  WEB_XML_PROVIDER,
+} from "./lib/gemini-variants.mjs";
 
-export const GEMINI_WEB_PROVIDER = "gemini-web";
+export const GEMINI_WEB_PROVIDER = GEMINI_AUTH_PROVIDERS.WEB;
+export { WEB_VARIANT_PROVIDERS, WEB_XML_PROVIDER };
 export const GEMINI_WEB_URL = "https://gemini.google.com/app";
 const DEFAULT_ROTATE_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_CREDENTIAL_TTL_MS = 6 * 60 * 60_000;

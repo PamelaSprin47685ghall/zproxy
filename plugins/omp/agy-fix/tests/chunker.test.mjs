@@ -60,11 +60,15 @@ describe("chunker (zero-garbage deterministic atomic-turn replay chunking)", () 
 			expect(joined).not.toContain("more-follows");
 		}
 
-		// Every intermediate chunk must contain balanced tool_call / tool_result counts (no half-open tool call!).
+		// Every intermediate chunk must use PI Dialect gemini (zero ChatML / XML wrappers)
+		// and contain balanced tool_code / tool_outputs counts (no half-open tool call!).
 		for (const chunk of plan.prefixChunks) {
 			const joined = chunk.filter((b) => b.type === "text").map((b) => b.text).join("\n");
-			const calls = (joined.match(/<tool_call /g) ?? []).length;
-			const results = (joined.match(/<tool_result /g) ?? []).length;
+			expect(joined).not.toContain("<|im_start|>");
+			expect(joined).not.toContain("<|im_end|>");
+			expect(joined).not.toContain("<conversation-checkpoint>");
+			const calls = (joined.match(/```tool_code/g) ?? []).length;
+			const results = (joined.match(/```tool_outputs/g) ?? []).length;
 			expect(calls).toBe(results);
 		}
 	});
@@ -147,7 +151,7 @@ describe("chunker (zero-garbage deterministic atomic-turn replay chunking)", () 
 		expect(plan.chunked).toBe(true);
 		const allChunks = [...plan.prefixChunks, plan.finalBlocks];
 		const callChunkIdx = allChunks.findIndex((c) =>
-			c.some((b) => b.type === "text" && b.text.includes('id="orphan_call"')),
+			c.some((b) => b.type === "text" && b.text.includes('call.bash') && b.text.includes('cmd="pwd"')),
 		);
 		expect(callChunkIdx).toBeGreaterThanOrEqual(0);
 		const callChunkText = allChunks[callChunkIdx]
@@ -173,5 +177,34 @@ describe("chunker (zero-garbage deterministic atomic-turn replay chunking)", () 
 		const plan = buildReplayChunks(msgs);
 		const images = plan.finalBlocks.filter((b) => b.type === "image");
 		expect(images).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+	});
+
+	test("multi-turn replay uses Pug-like compression for both native and xml variants, verbatim for single-turn", () => {
+		const single = [{ role: "user", content: [{ type: "text", text: "hello only" }] }];
+		const singlePlan = buildReplayChunks(single, { dialect: "gemini" });
+		expect(singlePlan.hasReplay).toBe(false);
+		expect(singlePlan.finalBlocks).toEqual([{ type: "text", text: "hello only" }]);
+
+		const multi = [
+			{ role: "user", content: [{ type: "text", text: "read file" }] },
+			...makeToolTurn(1, 32),
+			{ role: "user", content: [{ type: "text", text: "now summarize" }] },
+		];
+
+		for (const opts of [{ dialect: "gemini" }, { dialect: "xml" }]) {
+			const plan = buildReplayChunks(multi, opts);
+			const joined = plan.finalBlocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+			expect(plan.hasReplay).toBe(true);
+			expect(joined).toContain("messages");
+			expect(joined).toContain("user\n    | read file");
+			expect(joined).toContain("call.read#call_1(path=\"file_1.txt\")");
+			expect(joined).toContain("tool.read#call_1");
+			expect(joined).toContain("now summarize");
+			expect(joined).toContain("semantically it is identical to a multi-turn conversation");
+			expect(joined).not.toContain("<|im_start|>");
+			expect(joined).not.toContain("<conversation-checkpoint>");
+			expect(joined).not.toContain("<start_of_turn>");
+			expect(joined).not.toContain("Human: ");
+		}
 	});
 });

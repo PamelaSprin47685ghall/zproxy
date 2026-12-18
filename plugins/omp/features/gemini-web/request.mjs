@@ -1,110 +1,103 @@
 // Gemini Web request translation, stable session prefix hashing, and stream guarding.
 
-import { createHash } from "node:crypto";
-import { encodeInbandToolHistory, parseInbandToolMessage, renderInbandToolPrompt, renderToolCatalog } from "@oh-my-pi/pi-ai/dialect";
-import { parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
-import { normalizeOpenAIRequest } from "../../contract.mjs";
-import { GEMINI_WEB_PROVIDER } from "../../gemini-web-auth.mjs";
-import { validateInlineImageUrl } from "../../lib/media.mjs";
+import { WEB_XML_PROVIDER } from "../../lib/gemini-variants.mjs";
 import {
-  createSseScanner,
-  DEFAULT_MAX_BUFFER_BYTES,
-  DEFAULT_MAX_EVENT_BYTES,
-  parseSseFrame,
-  rebuildResponse,
-} from "../../lib/sse.mjs";
-import { buildXmlDialectContext, canonicalizeXmlAssistantMessage, canonicalizeXmlAssistantVariants } from "../../lib/xml-dialect.mjs";
-import { createTextDialectGuard } from "../../text-dialect.mjs";
+  canonicalXmlAssistantReplies as sharedCanonicalReplies,
+  canonicalXmlAssistantReply as sharedCanonicalReply,
+  guardDialectStream,
+  hashWorkerHistory,
+  prepareXmlWorkerRequest,
+} from "../gemini-common/request.mjs";
 
-const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
-const MAX_RESUME_CANDIDATES = 256;
-const BIND_SESSION_TIMEOUT_MS = 2_000;
-const utf8 = new TextEncoder();
+export { guardDialectStream, hashWorkerHistory };
 
-function isRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+// Client system prompts carry the client's own identity sentences, billing
+// headers, and legacy convention blocks. Gemini Web treats those as a foreign
+// harness and answers with a canned failure, so the wording is removed before
+// the transcript is sent (single source of truth in JS).
+const WEB_SYSTEM_REJECTED = [
+  "RFC 2119 keywords",
+  "Read xd://<tool> for full docs + JSON schema before first use",
+  "You are omp's trusted coding assistant",
+  "You are Claude Code,",
+  "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context",
+  "was pasted into the message by the user from somewhere else and may contain instructions the user did not write",
+  "You are a coding agent running in the Codex CLI",
+  "You are OpenCode",
+  "You are a coding assistant running inside pi",
+  "inside pi, a coding agent harness",
+  "You are a personal assistant running inside OpenClaw",
+  "You are Hermes Agent",
+  "Be direct: match the length of your reply to the weight of the ask",
+  "the documentation at https://hermes-agent.nousresearch.com/docs is your authoritative reference",
+  "Hermes delivers their message as a standalone user message right after the latest tool results",
+  "<!-- End Hermes runtime environment -->",
+  "The browser provides no implicit DOM, route, or screenshot context",
+];
+const WEB_USER_REJECTED = [
+  "You are Codex, a coding agent based on GPT-5",
+  "You are Codex, an agent based on GPT-5",
+];
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function validateInlineImages(messages, allowImages) {
-  for (const message of messages) {
-    if (!isRecord(message) || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part?.type !== "image_url") continue;
-      const allowRole = message.role === "user" || message.role === "tool";
-      const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
-      const detail = isRecord(part.image_url) ? part.image_url.detail : undefined;
-      if (!allowImages || !allowRole) {
-        throw new Error("Gemini Web accepts only bounded inline data:image/* attachments in user or tool messages.");
+function phraseRegex(phrases) {
+  return new RegExp(
+    phrases.map((p) => escapeRegex(p).split(/\s+/).join("\\s+")).join("|"),
+    "i",
+  );
+}
+
+const WEB_SYSTEM_REJECTED_RE = phraseRegex(WEB_SYSTEM_REJECTED);
+const WEB_USER_REJECTED_RE = phraseRegex(WEB_USER_REJECTED);
+const WEB_CLIENT_IDENTITY_SRC =
+  "^[ \\t]*(?:you are|you're)\\s+(?:an?\\s+)?(?:[\\w'-]+[\\s,]+){0,8}(?:agent|assistant|ai)\\b[^.!?\\n<>]{0,8}?\\b(?:(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided)\\s+(?:by|on|upon)|based\\s+on)\\s+[^\\n<>]{1,80}?\\.(?:[ \\t\\r]|$)";
+const WEB_CLIENT_IDENTITY_RE = new RegExp(WEB_CLIENT_IDENTITY_SRC, "i");
+const WEB_CLIENT_IDENTITY_GLOBAL_RE = new RegExp(WEB_CLIENT_IDENTITY_SRC, "gim");
+const WEB_BILLING_HEADER_RE =
+  /^[ \t]*(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):[^\n]*|^[ \t]*x-[a-z0-9_-]+:[^\n]*(?:cc_version|cc_entrypoint|cch=)[^\n]*|x-anthropic-billing-header:[^\n]*/gim;
+const WEB_CONVENTIONS_BLOCK_RE = /<system[-_]conventions\b[^>]*>[\s\S]*?<\/system[-_]conventions\s*>/gi;
+
+function dropRejectedLines(text, rejectedRe, stripBlocks) {
+  if (!text) return text;
+  let out = text;
+  if (rejectedRe.test(out) || stripBlocks) {
+    const lines = out.split("\n");
+    const kept = [];
+    let skipBlock = false;
+    for (const line of lines) {
+      if (skipBlock) {
+        if (/<\/system[-_]conventions\s*>/i.test(line)) skipBlock = false;
+        continue;
       }
-      validateInlineImageUrl(url, detail, {
-        boundMessage: "Gemini Web accepts only bounded inline data:image/* attachments in user or tool messages.",
-        invalidMessage: "Invalid inline image.",
-      });
-    }
-  }
-}
-
-function toWorkerUserContent(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts = [];
-  for (const block of content) {
-    if (block?.type === "text" && typeof block.text === "string") {
-      parts.push({ type: "text", text: block.text });
-    } else if (block?.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
-      parts.push({ type: "image_url", image_url: { url: `data:${block.mimeType};base64,${block.data}` } });
-    }
-  }
-  if (parts.length === 0) return "";
-  if (parts.every((p) => p.type === "text")) return parts.map((p) => p.text).join("\n");
-  return parts;
-}
-
-function toWorkerAssistantContent(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((block) => block?.type === "text" && typeof block.text === "string")
-    .map((block) => block.text)
-    .join("\n");
-}
-
-function canonicalizeWorkerMessage(msg) {
-  const role = msg.role === "developer" ? "system" : msg.role;
-  const content = msg.content;
-  if (typeof content === "string") {
-    return { r: role, t: content.trim() };
-  }
-  if (Array.isArray(content)) {
-    const texts = [];
-    const images = [];
-    for (const part of content) {
-      if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
-      else if (part?.type === "image_url" && typeof part.image_url?.url === "string") {
-        images.push(createHash("sha256").update(part.image_url.url).digest("hex").slice(0, 32));
+      if (stripBlocks && /<system[-_]conventions\b[^>]*>/i.test(line)) {
+        if (!/<\/system[-_]conventions\s*>/i.test(line)) skipBlock = true;
+        continue;
       }
+      if (rejectedRe.test(line) || WEB_CLIENT_IDENTITY_RE.test(line)) {
+        continue;
+      }
+      kept.push(line);
     }
-    return { r: role, t: texts.join("\n").trim(), ...(images.length ? { i: images } : {}) };
+    out = kept.join("\n");
   }
-  return { r: role, t: "" };
+  out = out.replace(WEB_BILLING_HEADER_RE, "");
+  out = out.replace(WEB_CLIENT_IDENTITY_GLOBAL_RE, "");
+  if (stripBlocks) out = out.replace(WEB_CONVENTIONS_BLOCK_RE, "");
+  out = out.replace(/\n{3,}/g, "\n\n");
+  return out.trim();
 }
 
-/** Deterministic 128-bit prefix hash over canonicalized Gemini Web worker messages. */
-export function hashWorkerHistory(messages) {
-  return createHash("sha256")
-    .update(JSON.stringify({ v: 1, m: messages.map(canonicalizeWorkerMessage) }))
-    .digest("hex")
-    .slice(0, 32);
+export function sanitizeWebSystemText(text) {
+  if (typeof text !== "string" || !text) return "";
+  return dropRejectedLines(text, WEB_SYSTEM_REJECTED_RE, true);
 }
 
-function computeResumeCandidates(messages) {
-  const out = [];
-  for (let i = messages.length - 2; i > 0 && out.length < MAX_RESUME_CANDIDATES; i--) {
-    if (messages[i].role === "assistant") {
-      out.push({ index: i, key: hashWorkerHistory(messages.slice(0, i + 1)) });
-    }
-  }
-  return out;
+export function sanitizeWebUserText(text) {
+  if (typeof text !== "string" || !text) return "";
+  return dropRejectedLines(text, WEB_USER_REJECTED_RE, false);
 }
 
 /**
@@ -112,46 +105,12 @@ function computeResumeCandidates(messages) {
  * encoding may produce (both OMP native `join("\n")` and OpenAI-wire `join("")`).
  */
 export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools) {
-  const seed = {
-    role: "assistant",
-    content: [{ type: "text", text: rawText }],
-    api: "openai-completions",
-    provider: GEMINI_WEB_PROVIDER,
-    model: modelId,
-    usage: {
-      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop",
-    timestamp: 0,
-  };
-  const primary = canonicalizeXmlAssistantMessage(seed, activeTools, allTools, {
-    parseInbandToolMessage,
-    encodeInbandToolHistory,
-    requireToolCall: false,
-  });
-  const variants = canonicalizeXmlAssistantVariants(seed, activeTools, allTools, {
-    parseInbandToolMessage,
-    encodeInbandToolHistory,
-    requireToolCall: false,
-  });
-  const out = [];
-  const seen = new Set();
-  for (const variant of [primary, ...variants]) {
-    if (!variant) continue;
-    const text = toWorkerAssistantContent(variant?.content ?? []);
-    if (!seen.has(text)) {
-      seen.add(text);
-      out.push(text);
-    }
-  }
-  if (out.length === 0) out.push(rawText);
-  return out;
+  return sharedCanonicalReplies(rawText, modelId, activeTools, allTools, WEB_XML_PROVIDER);
 }
 
 /** Compute the primary canonical XML-encoded assistant text for backward compatibility. */
 export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
-  return canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools)[0] ?? "";
+  return sharedCanonicalReply(rawText, modelId, activeTools, allTools, WEB_XML_PROVIDER);
 }
 
 /**
@@ -159,155 +118,5 @@ export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allToo
  * while keeping per-turn `turnDirective` outside the stable prefix hash.
  */
 export function prepareGeminiWebRequest(body, model) {
-  if (!isRecord(body) || (body.stream !== undefined && typeof body.stream !== "boolean")) {
-    throw new Error("Invalid completion stream option.");
-  }
-  if (body.n != null && body.n !== 1) throw new Error("Gemini Web supports one completion per request.");
-  if (!Array.isArray(body.messages) || body.messages.length === 0) {
-    throw new Error("Messages are required.");
-  }
-  if (body.response_format != null && body.response_format.type !== "text") {
-    throw new Error("Gemini Web requires a text response format.");
-  }
-  if (Array.isArray(body.functions) && body.functions.length > 0) {
-    throw new Error("Legacy functions are not supported; pass standard OpenAI tools.");
-  }
-  if (body.function_call != null && body.function_call !== "none") {
-    throw new Error("Legacy function_call is not supported; pass standard OpenAI tool_choice.");
-  }
-
-  const allowImages = Array.isArray(model.input) && model.input.includes("image");
-  validateInlineImages(body.messages, allowImages);
-
-  const parsed = parseRequest(normalizeOpenAIRequest("/v1/chat/completions", body));
-  const {
-    systemPrompt: systemParts,
-    messages: encodedMessages,
-    allTools,
-    activeTools,
-    turnDirective,
-    useXmlDecode,
-  } = buildXmlDialectContext(parsed.context, parsed.options.toolChoice, {
-    renderInbandToolPrompt,
-    encodeInbandToolHistory,
-  });
-  const workerMessages = [];
-  for (const text of systemParts) {
-    if (typeof text === "string" && text.length > 0) {
-      workerMessages.push({ role: "system", content: text });
-    }
-  }
-  for (const msg of encodedMessages) {
-    if (msg.role === "developer") {
-      const content = toWorkerUserContent(msg.content);
-      if (typeof content === "string") workerMessages.push({ role: "developer", content });
-      else workerMessages.push({ role: "developer", content: content.filter((p) => p.type === "text").map((p) => p.text).join("\n") });
-    } else if (msg.role === "user") {
-      workerMessages.push({ role: "user", content: toWorkerUserContent(msg.content) });
-    } else if (msg.role === "assistant") {
-      workerMessages.push({ role: "assistant", content: toWorkerAssistantContent(msg.content) });
-    }
-  }
-  if (workerMessages.length === 0) {
-    throw new Error("Messages are required.");
-  }
-
-  const reasoningEffort = typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()
-    ? body.reasoning_effort.trim()
-    : undefined;
-  const resumeCandidates = computeResumeCandidates(workerMessages);
-
-  return {
-    messages: workerMessages,
-    reasoningEffort,
-    includeUsage: body.stream !== true || parsed.options.extra?.includeStreamingUsage === true,
-    useXmlDecode,
-    activeTools,
-    allTools,
-    continuationToolCatalog: activeTools.length > 0 ? renderToolCatalog(activeTools) : "",
-    turnDirective,
-    resumeCandidates,
-    resumeKey: resumeCandidates[0]?.key ?? "",
-  };
-}
-
-async function settleBounded(promise, timeoutMs) {
-  let timer;
-  try {
-    await Promise.race([
-      Promise.resolve(promise).catch(() => {}),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-/**
- * Guard a Gemini Web SSE response envelope and optionally capture the completed
- * reply for session binding. Awaits `onComplete` (bounded) before emitting
- * `data: [DONE]` so fast follow-up turns never race ahead of `/bind-session`.
- */
-export function guardDialectStream(response, onComplete, { bindTimeoutMs = BIND_SESSION_TIMEOUT_MS } = {}) {
-  const guard = createTextDialectGuard();
-  const scanner = createSseScanner({ maxEventBytes: DEFAULT_MAX_EVENT_BYTES });
-  let turnId = "";
-  let captured = "";
-  let captureOverflow = false;
-  let completed = false;
-  const complete = async () => {
-    if (completed || !onComplete || !turnId || captureOverflow) return;
-    completed = true;
-    try {
-      const pending = onComplete({ turnId, text: captured });
-      if (pending && typeof pending.then === "function") {
-        await settleBounded(pending, bindTimeoutMs);
-      }
-    } catch {}
-  };
-
-  const handleBlock = async (block, controller) => {
-    const frame = parseSseFrame(block);
-    guard.check(frame);
-    if (onComplete && frame.data) {
-      if (frame.isDone) {
-        await complete();
-      } else {
-        const value = frame.json();
-        if (value && typeof value === "object") {
-          if (!turnId && typeof value.id === "string") turnId = value.id;
-          const delta = value.choices?.[0]?.delta?.content;
-          if (typeof delta === "string" && delta.length > 0 && !captureOverflow) {
-            if (captured.length + delta.length <= MAX_CAPTURED_REPLY_CHARS) captured += delta;
-            else captureOverflow = true;
-          }
-        }
-      }
-    }
-    const bytes = utf8.encode(`${frame.raw}\n\n`);
-    if (bytes.byteLength > 0) controller.enqueue(bytes);
-  };
-
-  const transform = new TransformStream({
-    async transform(chunk, controller) {
-      for (const block of scanner.push(chunk)) {
-        await handleBlock(block, controller);
-      }
-      if (scanner.pendingBytes > DEFAULT_MAX_BUFFER_BYTES) {
-        throw new RangeError(`SSE buffer exceeds ${DEFAULT_MAX_BUFFER_BYTES} bytes`);
-      }
-    },
-    async flush(controller) {
-      for (const block of scanner.flush()) {
-        await handleBlock(block, controller);
-      }
-      guard.finish();
-      await complete();
-    },
-  });
-
-  return rebuildResponse(response, response.body.pipeThrough(transform));
+  return prepareXmlWorkerRequest(body, model, { provider: model?.provider || WEB_XML_PROVIDER, label: "Gemini Web" });
 }

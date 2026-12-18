@@ -4,8 +4,7 @@
 // credentials on disk; OMP's AuthStorage (agent.db) stays the single source of truth.
 import { accessSync, constants as fsConstants } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { readBoundedBytes } from "./lib/streams.mjs";
-import { createPrivateSocketProcess, unixHttpRequest } from "./lib/worker-process.mjs";
+import { createPrivateSocketProcess, readWorkerJson, unixHttpRequest } from "./lib/worker-process.mjs";
 
 export { unixHttpRequest };
 
@@ -40,34 +39,6 @@ export function hasGeminiWebBinary(binary = DEFAULT_BINARY) {
   }
 }
 
-async function readWorkerJson(response, limit = MAX_JSON) {
-  if (!response.body) throw new Error("The Gemini Web worker returned no response body.");
-  const bytes = await readBoundedBytes(response.body, limit, {
-    errorMessage: "The Gemini Web worker reply exceeded its byte limit.",
-  });
-  const text = new TextDecoder("utf-8").decode(bytes);
-  let parsed;
-  try {
-    parsed = text ? JSON.parse(text) : undefined;
-  } catch {
-    parsed = undefined;
-  }
-  if (!response.ok) {
-    const errObj = parsed?.error;
-    const message = typeof errObj?.message === "string" && errObj.message
-      ? errObj.message
-      : `Gemini Web worker request failed (HTTP ${response.status}).`;
-    throw Object.assign(new Error(message), {
-      status: response.status,
-      code: errObj?.code,
-      errorType: errObj?.type,
-      retryAfter: response.headers.get("retry-after") ?? undefined,
-    });
-  }
-  if (parsed === undefined) throw new Error("The Gemini Web worker returned invalid JSON.");
-  return parsed;
-}
-
 export function createGeminiWebWorker({ binary = DEFAULT_BINARY, onExit } = {}) {
   const proc = createPrivateSocketProcess({
     prefix: "zpgw-",
@@ -97,7 +68,7 @@ export function createGeminiWebWorker({ binary = DEFAULT_BINARY, onExit } = {}) 
       body: payload === undefined ? undefined : JSON.stringify(payload),
       headers: payload === undefined ? {} : { "content-type": "application/json" },
     });
-    return readWorkerJson(response);
+    return readWorkerJson(response, { label: "Gemini Web worker", limit: MAX_JSON });
   };
 
   return {

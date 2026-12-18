@@ -100,6 +100,7 @@ export default async function activate(pi, options = {}) {
 				setProviderHooks: providerHooksMod.setProviderHooks,
 				getProviderHooks: providerHooksMod.getProviderHooks,
 				streamAntigravityCli: registerBuiltinsMod.streamAntigravityCli,
+				getDialectDefinition: dialectMod.getDialectDefinition,
 				renderInbandToolPrompt: dialectMod.renderInbandToolPrompt,
 				encodeInbandToolHistory: dialectMod.encodeInbandToolHistory,
 				parseInbandToolMessage: dialectMod.parseInbandToolMessage,

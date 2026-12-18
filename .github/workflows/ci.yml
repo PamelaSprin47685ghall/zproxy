@@ -45,6 +45,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/prepare-gemini-web.py
 
+      - name: Prepare the slim Gemini Remote Go worker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/prepare-gemini-remote.py
+
       - name: Prepare the Forge test runtime
         run: python3 scripts/prepare-forge.py
 

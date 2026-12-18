@@ -16,7 +16,7 @@ from bundle_support import (PLUGIN, ROOT, download, read_source_commit, read_ups
 
 
 TEST_PACKAGES = ("./cmd/zproxy-gemini-web",)
-GO_VERSION = re.compile(r"^go version go(\d+\.\d+(?:\.\d+)?) linux/amd64$")
+GO_VERSION = re.compile(r"^go version go(\d+\.\d+(?:\.\d+)?)(?:-[^\s]+)? linux/amd64$")
 TARGETS = {
     "linux-x64": {"GOARCH": "amd64", "GOAMD64": "v1", "manifest": "linux-amd64", "native_machine": "x86_64"},
     "linux-arm64": {"GOARCH": "arm64", "manifest": "linux-arm64", "native_machine": "aarch64"},
@@ -27,12 +27,30 @@ def output(arguments, **options):
     return subprocess.check_output([str(value) for value in arguments], text=True, **options)
 
 
+def find_go_license(binary, environment):
+    candidates = [binary.parent.parent / "LICENSE"]
+    try:
+        goroot = output([binary, "env", "GOROOT"], env=environment).strip()
+        if goroot:
+            candidates.append(Path(goroot) / "LICENSE")
+    except Exception:
+        pass
+    candidates.extend([
+        Path("/usr/share/licenses/go/LICENSE"),
+        Path("/usr/share/doc/golang-go/copyright"),
+    ])
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def go_version(binary, environment):
     report = output([binary, "version"], env=environment).strip()
     matched = GO_VERSION.match(report)
     if not matched:
         raise RuntimeError(f"This worker needs a Go toolchain for Linux amd64, not: {report}")
-    if not (binary.parent.parent / "LICENSE").is_file():
+    if find_go_license(binary, environment) is None:
         raise RuntimeError("The Go toolchain license is missing.")
     return matched.group(1)
 
@@ -51,7 +69,9 @@ def prepare_go(spec, cache, supplied):
                     shutil.rmtree(target)
                 (Path(temporary) / "go").rename(target)
         binary = target / "bin/go"
-    environment = dict(os.environ, GOTOOLCHAIN="local", GOENV="off", GOROOT=str(binary.parent.parent))
+    environment = dict(os.environ, GOTOOLCHAIN="local", GOENV="off")
+    if (binary.parent.parent / "src").is_dir():
+        environment["GOROOT"] = str(binary.parent.parent)
     version = go_version(binary, environment)
     if not supplied and version != spec["version"]:
         raise RuntimeError(f"The downloaded Go toolchain reported {version}, not {spec['version']}.")
@@ -64,7 +84,6 @@ def go_environment(binary, cache, target_name="linux-x64"):
     temporary.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
     environment.update({
-        "GOROOT": str(binary.parent.parent),
         "GOPATH": str(cache / "go-work"),
         "GOCACHE": str(cache / "go-build"),
         "GOMODCACHE": str(cache / "go-mod"),
@@ -75,6 +94,10 @@ def go_environment(binary, cache, target_name="linux-x64"):
         "GOPROXY": "https://proxy.golang.org", "GOSUMDB": "sum.golang.org",
         "GOPRIVATE": "", "GONOPROXY": "", "GONOSUMDB": "", "GOINSECURE": "",
     })
+    if (binary.parent.parent / "src").is_dir():
+        environment["GOROOT"] = str(binary.parent.parent)
+    else:
+        environment.pop("GOROOT", None)
     if "GOAMD64" in target_spec:
         environment["GOAMD64"] = target_spec["GOAMD64"]
     else:
@@ -168,7 +191,14 @@ def dependency_notices(go, staged, source, environment, destination):
             continue  # The main module is the pristine upstream snapshot and carries its own license.
         licenses = copy_licenses(Path(directory), destination / "modules" / name)
         records.append({"module": name, "version": version, "licenses": licenses})
-    copy_licenses(go.parent.parent, destination / "go")
+    go_license = find_go_license(go, environment)
+    if go_license is not None and go_license.parent == go.parent.parent:
+        copy_licenses(go.parent.parent, destination / "go")
+    elif go_license is not None:
+        (destination / "go").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(go_license, destination / "go" / go_license.name)
+    else:
+        copy_licenses(go.parent.parent, destination / "go")
     shutil.copy2(source / "LICENSE", destination / "GEMINI-WEB2API-LICENSE")
     return records
 

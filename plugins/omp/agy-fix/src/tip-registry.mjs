@@ -11,6 +11,7 @@
 
 import { createHash } from "node:crypto";
 import * as os from "node:os";
+import { createPrefixTrieCache } from "../../lib/prefix-trie.mjs";
 import { defaultStableStringify } from "./chunker.mjs";
 
 const MAX_TIPS = 256;
@@ -218,6 +219,24 @@ export function prefixMatchesTip(tip, candidatePrefix, { transcriptDigest }) {
 	return false;
 }
 
+function scopeKey(geminiDir, systemHash) {
+	return `${geminiDir}\u0000${systemHash ?? ""}`;
+}
+
+function messageEdgeKey(message, { stripThinking = false, stableStringify = defaultStableStringify } = {}) {
+	const serialized = stableStringify(serializeMessageContent(message, { stripThinking }));
+	return `${stripThinking ? "nt:" : "fl:"}${createHash("sha256").update(serialized).digest("hex").slice(0, 32)}`;
+}
+
+function messageEdgePath(messages, options) {
+	if (!Array.isArray(messages) || messages.length === 0) return [];
+	const keys = new Array(messages.length);
+	for (let i = 0; i < messages.length; i += 1) {
+		keys[i] = messageEdgeKey(messages[i], options);
+	}
+	return keys;
+}
+
 function digestKey(geminiDir, systemHash, digest) {
 	return `${geminiDir}\u0000${systemHash ?? ""}\u0000${digest}`;
 }
@@ -240,6 +259,11 @@ export function createTipRegistry({
 	const tips = new Map();
 	const tipsByDigest = new Map();
 	const checkpointsByDigest = new Map();
+	const tipTrie = createPrefixTrieCache({ maxNodes: Math.max(maxTips * 2, 256), defaultTtlMs: 24 * 3600_000 });
+	const checkpointTrie = createPrefixTrieCache({
+		maxNodes: Math.max(maxCheckpoints, 512),
+		defaultTtlMs: 24 * 3600_000,
+	});
 	const textBudget = Math.max(0, Number.isFinite(maxTextBytes) ? Math.floor(maxTextBytes) : DEFAULT_MAX_TEXT_BYTES);
 	let totalTextBytes = 0;
 
@@ -263,6 +287,7 @@ export function createTipRegistry({
 	function removeTipDigestKeys(tip) {
 		if (!tip) return;
 		shedTipTexts(tip);
+		if (tip.conversationId) tipTrie.deleteConversation(tip.conversationId);
 		if (!tip.digestKeys) return;
 		for (const key of tip.digestKeys) {
 			if (tipsByDigest.get(key)?.conversationId === tip.conversationId) {
@@ -277,10 +302,12 @@ export function createTipRegistry({
 			digest,
 			noThinkingDigest = null,
 			extraDigests = null,
+			extraMessagePaths = null,
 			geminiDir,
 			systemHash = "",
 			messages,
 			transcriptDigest,
+			stableStringifyJson = defaultStableStringify,
 		}) {
 			if (
 				typeof conversationId !== "string" ||
@@ -344,6 +371,28 @@ export function createTipRegistry({
 			for (const k of keys) {
 				putLru(tipsByDigest, k, record, maxTips * 2);
 			}
+			// Index into the compact Prefix Trie with zero-copy alias edges for
+			// thinking-stripped and canonical XML transcript variants.
+			const scope = scopeKey(geminiDir, systemHash);
+			const fullPath = messageEdgePath(messages, { stripThinking: false, stableStringify: stableStringifyJson });
+			const aliasPaths = [
+				messageEdgePath(messages, { stripThinking: true, stableStringify: stableStringifyJson }),
+			];
+			if (Array.isArray(extraMessagePaths)) {
+				for (const altMessages of extraMessagePaths) {
+					if (!Array.isArray(altMessages) || altMessages.length === 0) continue;
+					aliasPaths.push(
+						messageEdgePath(altMessages, { stripThinking: false, stableStringify: stableStringifyJson }),
+						messageEdgePath(altMessages, { stripThinking: true, stableStringify: stableStringifyJson }),
+					);
+				}
+			}
+			tipTrie.insert(scope, fullPath, record, {
+				conversationId,
+				cursorId: digest,
+				aliasPaths,
+			});
+
 			while (tips.size > maxTips) {
 				const oldestKey = tips.keys().next().value;
 				if (oldestKey === undefined) break;
@@ -362,8 +411,11 @@ export function createTipRegistry({
 			checkpoint,
 			noThinkingCheckpoint = null,
 			extraCheckpoints = null,
+			messages = null,
+			extraMessagePaths = null,
 			geminiDir,
 			systemHash = "",
+			stableStringifyJson = defaultStableStringify,
 		}) {
 			if (
 				typeof conversationId !== "string" ||
@@ -376,46 +428,94 @@ export function createTipRegistry({
 			) {
 				return false;
 			}
+			const fullRec = { conversationId, digest, checkpoint, geminiDir, stripThinking: false };
 			putLru(
 				checkpointsByDigest,
 				digestKey(geminiDir, systemHash, digest),
-				{ conversationId, digest, checkpoint, geminiDir, stripThinking: false },
+				fullRec,
 				maxCheckpoints,
 			);
+			const scope = scopeKey(geminiDir, systemHash);
+			if (Array.isArray(messages) && messages.length > 0) {
+				checkpointTrie.insert(
+					scope,
+					messageEdgePath(messages, { stripThinking: false, stableStringify: stableStringifyJson }),
+					fullRec,
+					{ conversationId, cursorId: digest, advanceHead: false },
+				);
+			}
 			if (
 				typeof noThinkingDigest === "string" &&
 				noThinkingDigest &&
 				noThinkingDigest !== digest &&
 				noThinkingCheckpoint
 			) {
+				const ntRec = {
+					conversationId,
+					digest: noThinkingDigest,
+					checkpoint: noThinkingCheckpoint,
+					geminiDir,
+					stripThinking: true,
+				};
 				putLru(
 					checkpointsByDigest,
 					digestKey(geminiDir, systemHash, noThinkingDigest),
-					{
-						conversationId,
-						digest: noThinkingDigest,
-						checkpoint: noThinkingCheckpoint,
-						geminiDir,
-						stripThinking: true,
-					},
+					ntRec,
 					maxCheckpoints,
 				);
+				if (Array.isArray(messages) && messages.length > 0) {
+					checkpointTrie.insert(
+						scope,
+						messageEdgePath(messages, { stripThinking: true, stableStringify: stableStringifyJson }),
+						ntRec,
+						{ conversationId, cursorId: noThinkingDigest, advanceHead: false },
+					);
+				}
 			}
 			if (Array.isArray(extraCheckpoints)) {
 				for (const item of extraCheckpoints) {
 					if (typeof item?.digest !== "string" || !item.digest || !item.checkpoint) continue;
+					const extraRec = {
+						conversationId,
+						digest: item.digest,
+						checkpoint: item.checkpoint,
+						geminiDir,
+						stripThinking: Boolean(item.stripThinking),
+					};
 					putLru(
 						checkpointsByDigest,
 						digestKey(geminiDir, systemHash, item.digest),
-						{
-							conversationId,
-							digest: item.digest,
-							checkpoint: item.checkpoint,
-							geminiDir,
-							stripThinking: Boolean(item.stripThinking),
-						},
+						extraRec,
 						maxCheckpoints,
 					);
+					if (Array.isArray(item.messages) && item.messages.length > 0) {
+						checkpointTrie.insert(
+							scope,
+							messageEdgePath(item.messages, {
+								stripThinking: Boolean(item.stripThinking),
+								stableStringify: stableStringifyJson,
+							}),
+							extraRec,
+							{ conversationId, cursorId: item.digest, advanceHead: false },
+						);
+					}
+				}
+			}
+			if (Array.isArray(extraMessagePaths) && extraMessagePaths.length > 0 && Array.isArray(messages)) {
+				const primaryNode = checkpointTrie.query(
+					scope,
+					messageEdgePath(messages, { stripThinking: false, stableStringify: stableStringifyJson }),
+					{ touch: false },
+				).node;
+				if (primaryNode) {
+					for (const altMessages of extraMessagePaths) {
+						if (!Array.isArray(altMessages) || altMessages.length === 0) continue;
+						checkpointTrie.bindAliasPath(
+							scope,
+							messageEdgePath(altMessages, { stripThinking: false, stableStringify: stableStringifyJson }),
+							primaryNode,
+						);
+					}
 				}
 			}
 			return true;
@@ -426,6 +526,7 @@ export function createTipRegistry({
 				const existing = tips.get(conversationId);
 				if (existing) removeTipDigestKeys(existing);
 				tips.delete(conversationId);
+				tipTrie.deleteConversation(conversationId);
 			}
 		},
 
@@ -434,6 +535,8 @@ export function createTipRegistry({
 			const existing = tips.get(conversationId);
 			if (existing) removeTipDigestKeys(existing);
 			tips.delete(conversationId);
+			tipTrie.deleteConversation(conversationId);
+			checkpointTrie.deleteConversation(conversationId);
 			for (const [key, rec] of checkpointsByDigest.entries()) {
 				if (rec.conversationId === conversationId) {
 					checkpointsByDigest.delete(key);
@@ -446,9 +549,34 @@ export function createTipRegistry({
 		},
 
 		findRestorableCheckpoint(messages, { geminiDir, systemHash = "", stableStringifyJson = defaultStableStringify }) {
-			if (!Array.isArray(messages) || messages.length === 0 || !geminiDir || checkpointsByDigest.size === 0) {
+			if (!Array.isArray(messages) || messages.length === 0 || !geminiDir) {
 				return null;
 			}
+			// 1. O(N) Prefix Trie walk (primary fast path for recorded transcripts).
+			if (checkpointTrie.size() > 0) {
+				const scope = scopeKey(geminiDir, systemHash);
+				const fullHit = checkpointTrie.query(
+					scope,
+					messageEdgePath(messages, { stripThinking: false, stableStringify: stableStringifyJson }),
+					{ predicate: (_p, idx) => messages[idx]?.role === "assistant" },
+				);
+				const ntHit = checkpointTrie.query(
+					scope,
+					messageEdgePath(messages, { stripThinking: true, stableStringify: stableStringifyJson }),
+					{ predicate: (_p, idx) => messages[idx]?.role === "assistant" },
+				);
+				const best =
+					fullHit.action !== "fresh" && (!ntHit.payload || fullHit.anchorIndex >= ntHit.anchorIndex)
+						? fullHit
+						: ntHit.action !== "fresh"
+							? ntHit
+							: null;
+				if (best?.payload) {
+					return { anchorIndex: best.anchorIndex, ...best.payload };
+				}
+			}
+			if (checkpointsByDigest.size === 0) return null;
+			// 2. Fallback digest scan for checkpoints registered without message arrays.
 			const { fullDigests, noThinkingDigests } = computeRunningPrefixDigests(messages, stableStringifyJson);
 			for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
 				if (messages[idx]?.role !== "assistant") continue;
@@ -476,7 +604,7 @@ export function createTipRegistry({
 		) {
 			if (!Array.isArray(messages) || messages.length === 0) return null;
 
-			// 1. Explicit `providerPayload` lookup (in-process omp sessions; tolerates /shake & prunedAt).
+			// 1. Explicit `providerPayload` lookup (in-process omp sessions).
 			for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
 				const message = messages[idx];
 				if (message?.role !== "assistant") continue;
@@ -496,10 +624,38 @@ export function createTipRegistry({
 				};
 			}
 
-			// 2. Stateless content-addressed lookup scoped by (geminiDir, systemHash) —
-			//    recovers OpenAI / Anthropic gateway clients with zero providerPayload
-			//    and even when the client strips `thinking` blocks.
-			if (!geminiDir || tipsByDigest.size === 0) return null;
+			// 2. O(N) Prefix Trie walk scoped by (geminiDir, systemHash) — resolves
+			//    deepest live ancestor across full, thinking-stripped, and XML alias paths.
+			if (!geminiDir) return null;
+			if (tipTrie.size() > 0) {
+				const scope = scopeKey(geminiDir, systemHash);
+				const fullHit = tipTrie.query(
+					scope,
+					messageEdgePath(messages, { stripThinking: false, stableStringify: stableStringifyJson }),
+					{ predicate: (_p, idx) => messages[idx]?.role === "assistant" },
+				);
+				const ntHit = tipTrie.query(
+					scope,
+					messageEdgePath(messages, { stripThinking: true, stableStringify: stableStringifyJson }),
+					{ predicate: (_p, idx) => messages[idx]?.role === "assistant" },
+				);
+				const best =
+					fullHit.action !== "fresh" && (!ntHit.payload || fullHit.anchorIndex >= ntHit.anchorIndex)
+						? fullHit
+						: ntHit.action !== "fresh"
+							? ntHit
+							: null;
+				if (best?.payload) {
+					return {
+						anchorIndex: best.anchorIndex,
+						conversationId: best.payload.conversationId,
+						digest: best.payload.digest,
+						geminiDir: best.payload.geminiDir,
+					};
+				}
+			}
+
+			if (tipsByDigest.size === 0) return null;
 			const { fullDigests, noThinkingDigests } = computeRunningPrefixDigests(messages, stableStringifyJson);
 			for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
 				if (messages[idx]?.role !== "assistant") continue;

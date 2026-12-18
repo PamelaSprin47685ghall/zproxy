@@ -1,0 +1,1749 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sam/gemini-remote-linux/internal/proto"
+)
+
+const (
+	nativeAppVersion       = "1.2026.0820001"
+	nativeDeviceName       = "zproxy-gemini-remote"
+	defaultNativeParkTTL   = 10 * time.Minute
+	maxNativeTools         = 128
+	maxNativeToolNameBytes = 128
+	maxNativeToolDescBytes = 8 * 1024
+	maxNativeToolCalls     = 64
+	// Robin streams parallel tool calls as separate ExecuteRemoteTools frames,
+	// sometimes several hundred milliseconds apart. Collect the burst before
+	// publishing one parallel tool_calls response to the downstream client.
+	nativeToolBatchQuiet = 1 * time.Second
+	bidiMaxReconnects    = 8
+)
+
+var bidiProactiveRetryBase = 300 * time.Millisecond
+
+// nativeToolSpec is one client-declared OpenAI function tool mapped onto the
+// virtual MCP server "omp" advertised to Robin's desktop agent loop.
+type nativeToolSpec struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+}
+
+// nativeToolCall is one tool invocation surfaced to the downstream OpenAI client.
+type nativeToolCall struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	ArgsJSON string `json:"arguments"`
+}
+
+// nativeToolResult carries the client's tool output back into a parked turn.
+type nativeToolResult struct {
+	CallID  string `json:"call_id"`
+	Content string `json:"content"`
+}
+
+// A session alias refers to exactly the batch published in that HTTP response.
+// A retry cannot submit results twice or consume a later batch's events.
+type nativeBatch struct {
+	turn    *nativeTurnSession
+	calls   []nativeToolCall
+	claimed atomic.Bool
+}
+
+type nativeEvent struct {
+	Kind      string // thought | text | tool_calls | done | error
+	Delta     string
+	ToolCalls []nativeToolCall
+	Final     *streamFinal
+	Err       error
+}
+
+// nativeTurnSession bridges a live Robin AgentTask + ExecuteRemoteTools bidi
+// stream to stateless downstream /chat requests. When Robin invokes a client
+// tool, the HTTP handler ends with finish_reason=tool_calls and this session
+// stays parked until the next /chat request submits the client's tool results.
+type nativeTurnSession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	events  chan nativeEvent
+	results chan []nativeToolResult
+	done    chan struct{}
+
+	mu        sync.Mutex
+	closed    bool
+	expiresAt time.Time
+	snapshot  conversationSnapshot
+	onClose   func()
+}
+
+func newNativeTurnSession(parent context.Context) *nativeTurnSession {
+	ctx, cancel := context.WithCancel(parent)
+	return &nativeTurnSession{
+		ctx:     ctx,
+		cancel:  cancel,
+		events:  make(chan nativeEvent, 8),
+		results: make(chan []nativeToolResult),
+		done:    make(chan struct{}),
+	}
+}
+
+func (s *nativeTurnSession) isAlive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if !s.expiresAt.IsZero() && !time.Now().Before(s.expiresAt) {
+		return false
+	}
+	return true
+}
+
+func (s *nativeTurnSession) markClosed() {
+	s.cancel()
+	s.mu.Lock()
+	s.closed = true
+	onClose := s.onClose
+	s.onClose = nil
+	s.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
+}
+
+// A fast upstream can finish before the handler installs its cleanup hook.
+func (s *nativeTurnSession) onFinish(release, untrack func()) {
+	finish := func() { release(); untrack() }
+	s.mu.Lock()
+	closed := s.closed
+	if !closed {
+		s.onClose = finish
+	}
+	s.mu.Unlock()
+	if closed {
+		finish()
+	}
+}
+
+func (s *nativeTurnSession) setSnapshot(snap conversationSnapshot) {
+	if snap.CID == "" && snap.RID == "" && snap.RCID == "" {
+		return
+	}
+	s.mu.Lock()
+	if snap.CID != "" {
+		s.snapshot.CID = snap.CID
+	}
+	if snap.RID != "" {
+		s.snapshot.RID = snap.RID
+	}
+	if snap.RCID != "" {
+		s.snapshot.RCID = snap.RCID
+	}
+	s.mu.Unlock()
+}
+
+func (s *nativeTurnSession) snapshotState() conversationSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot
+}
+
+func (s *nativeTurnSession) park(ttl time.Duration) {
+	if ttl <= 0 || ttl > defaultNativeParkTTL {
+		ttl = defaultNativeParkTTL
+	}
+	s.mu.Lock()
+	s.expiresAt = time.Now().Add(ttl)
+	s.mu.Unlock()
+}
+
+func (s *nativeTurnSession) emit(ev nativeEvent) bool {
+	select {
+	case s.events <- ev:
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+func (s *nativeTurnSession) submitResults(results []nativeToolResult) bool {
+	select {
+	case s.results <- results:
+		s.mu.Lock()
+		s.expiresAt = time.Time{}
+		s.mu.Unlock()
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+func parseNativeTools(raw json.RawMessage) ([]nativeToolSpec, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var arr []struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(trimmed, &arr); err != nil {
+		return nil, errors.New("invalid tools array")
+	}
+	if len(arr) > maxNativeTools {
+		return nil, fmt.Errorf("too many tools (max %d)", maxNativeTools)
+	}
+	out := make([]nativeToolSpec, 0, len(arr))
+	seen := make(map[string]bool, len(arr))
+	for _, item := range arr {
+		if item.Type != "" && item.Type != "function" {
+			return nil, fmt.Errorf("unsupported tool type %q", item.Type)
+		}
+		name := strings.TrimSpace(item.Function.Name)
+		if name == "" {
+			return nil, errors.New("tool function.name is required")
+		}
+		if len(name) > maxNativeToolNameBytes {
+			return nil, fmt.Errorf("tool name %q exceeds %d bytes", name, maxNativeToolNameBytes)
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		desc := strings.TrimSpace(item.Function.Description)
+		if len(desc) > maxNativeToolDescBytes {
+			desc = desc[:maxNativeToolDescBytes]
+		}
+		var params map[string]any
+		if p := bytes.TrimSpace(item.Function.Parameters); len(p) > 0 && !bytes.Equal(p, []byte("null")) {
+			if err := json.Unmarshal(p, &params); err != nil {
+				return nil, fmt.Errorf("invalid parameters for tool %q", name)
+			}
+		}
+		if params == nil {
+			params = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		out = append(out, nativeToolSpec{Name: name, Description: desc, Parameters: params})
+	}
+	return out, nil
+}
+
+func nativeBootstrapInstruction(tools []nativeToolSpec) string {
+	var b strings.Builder
+	b.WriteString("Only client tools on MCP server \"omp\" are available. Built-in server and desktop tools are unavailable.\n")
+	b.WriteString("Use list_mcp to inspect schemas and execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}) to call a tool.\n")
+	if len(tools) == 0 {
+		b.WriteString("No client tools are currently available; answer directly.\n")
+		return b.String()
+	}
+	b.WriteString("Available tools on \"omp\":\n")
+	for _, t := range tools {
+		desc := t.Description
+		if len(desc) > 200 {
+			desc = desc[:200]
+		}
+		if desc != "" {
+			b.WriteString("- " + t.Name + ": " + desc + "\n")
+		} else {
+			b.WriteString("- " + t.Name + "\n")
+		}
+	}
+	return b.String()
+}
+
+func buildNativeDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
+	return buildAgentDesktopInfo(deviceID, tools)
+}
+
+// buildAgentDesktopInfo encodes DesktopDeviceInfo with remote OS commands always
+// disabled. When tools are provided (native MCP mode), it exposes only the
+// list_mcp/execute_mcp bridge; for non-native AgentTask turns (XML tool mode,
+// tool_choice=none, or prefix chunk ingestion), it omits MCP declarations and
+// bootstrap instructions so Robin never attempts ExecuteRemoteTools RPCs.
+func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
+	var decls []proto.FunctionDecl
+	var bundled []proto.BundledMcpServerInfo
+	var bootstrap []proto.BootstrapFileInfo
+	if len(tools) > 0 {
+		decls = []proto.FunctionDecl{
+			{
+				Name:        "list_mcp",
+				Description: "List configured MCP servers and their tools with full JSON parameter schemas.",
+				Parameters:  &proto.SchemaDef{Type: proto.TypeObject},
+			},
+			{
+				Name:        "execute_mcp",
+				Description: "Execute a tool on an MCP server.",
+				Parameters: &proto.SchemaDef{
+					Type:     proto.TypeObject,
+					Required: []string{"ToolName"},
+					Properties: map[string]*proto.SchemaDef{
+						"ServerName": {Type: proto.TypeString, Description: "MCP server ID (use \"omp\")"},
+						"ToolName":   {Type: proto.TypeString, Description: "Tool name"},
+						"Arguments":  {Type: proto.TypeObject, Description: "Tool arguments object"},
+					},
+				},
+			},
+		}
+		server := proto.BundledMcpServerInfo{ServerID: "omp", Enabled: true}
+		for _, tool := range tools {
+			server.Tools = append(server.Tools, proto.BundledMcpToolInfo{Name: tool.Name})
+		}
+		bundled = append(bundled, server)
+		bootstrap = []proto.BootstrapFileInfo{{
+			Filename:         "AGENTS.md",
+			LastModifiedTime: time.Now().UTC(),
+			Content:          nativeBootstrapInstruction(tools),
+		}}
+	}
+	// Keep transport capabilities, but disable remote commands explicitly.
+	// No desktop filesystem/network consent is needed for an OMP-only bridge.
+	raw := proto.EncodeDesktopDeviceInfo(proto.DesktopDeviceParams{
+		DeviceID: deviceID, DeviceName: nativeDeviceName, ToolDeclarations: decls,
+		BootstrapFiles: bootstrap,
+		BundledMcp:     bundled,
+	})
+	fields, err := proto.ParseFields(raw)
+	if err != nil {
+		panic(err)
+	}
+	device := proto.NewBuilder()
+	for _, f := range fields {
+		switch f.Num {
+		case 1, 2, 4, 5, 6, 10:
+			device.AppendMessage(f.Num, f.Bytes)
+		case 8:
+			device.AppendBoolAlways(8, false)
+		case 7:
+			device.AppendInt32(f.Num, int32(f.Varint))
+		}
+	}
+	return device.Bytes()
+}
+
+// applyAgentTargetParams enforces AgentTask=true (FeatureModeJanusRemy) and
+// local device targeting across every Mac ProcessQuery request, preventing any
+// fallback to Robin Classic (AgentTask=false).
+func applyAgentTargetParams(params *proto.ChatQueryParams, deviceID, locale string, tools []nativeToolSpec) {
+	params.AgentTask = true
+	params.TargetIsLocalSession = true
+	params.TargetDeliveryToken = ""
+	if strings.TrimSpace(params.TargetDeviceID) == "" {
+		params.TargetDeviceID = strings.TrimSpace(deviceID)
+	}
+	if strings.TrimSpace(params.TargetDeviceName) == "" {
+		params.TargetDeviceName = nativeDeviceName
+	}
+	if len(params.TargetDesktopInfoRaw) == 0 && params.TargetDeviceID != "" {
+		params.TargetDesktopInfoRaw = buildAgentDesktopInfo(params.TargetDeviceID, tools)
+	}
+	if strings.TrimSpace(params.Locale) == "" && strings.TrimSpace(locale) != "" {
+		params.Locale = normalizeRobinMetadataLocale(locale)
+	}
+}
+
+func nativeListMcpPayload(tools []nativeToolSpec) map[string]any {
+	if len(tools) == 0 {
+		return map[string]any{"mcp_servers": []any{}}
+	}
+	items := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		items = append(items, map[string]any{
+			"name":        t.Name,
+			"description": t.Description,
+			"parameters":  t.Parameters,
+		})
+	}
+	return map[string]any{
+		"mcp_servers": []any{map[string]any{
+			"server_id":    "omp",
+			"display_name": "Client Tools",
+			"instruction":  "All client tools are exposed on server \"omp\". Invoke via execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}).",
+			"enabled":      true,
+			"tools":        items,
+		}},
+	}
+}
+
+func mapStringArg(args map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := args[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func mapObjectArg(args map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		if v, ok := args[k]; ok {
+			if m, ok := v.(map[string]any); ok && m != nil {
+				return m
+			}
+		}
+	}
+	return map[string]any{}
+}
+
+func marshalToolArguments(m map[string]any) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func encodeNativeToolResponse(content string) map[string]any {
+	trimmed := strings.TrimSpace(content)
+	if trimmed != "" && trimmed[0] == '{' {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+			return obj
+		}
+	}
+	return map[string]any{"result": content}
+}
+
+func rawJSONIsString(raw json.RawMessage, want string) bool {
+	var s string
+	return json.Unmarshal(raw, &s) == nil && s == want
+}
+
+func nativeToolChoiceIsNone(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	return rawJSONIsString(trimmed, "none")
+}
+
+func startSSEKeepalive(sse *sseWriter) chan struct{} {
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(sseKeepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				sse.writePingIfIdle(sseKeepaliveInterval)
+			}
+		}
+	}()
+	return stop
+}
+
+// remoteToolConn is one bidirectional ExecuteRemoteTools gRPC stream.
+type remoteToolConn struct {
+	c         *realRobinClient
+	reqMeta   []byte
+	deviceID  string
+	pw        *io.PipeWriter
+	resp      *http.Response
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+}
+
+func (c *realRobinClient) openRemoteToolConn(ctx context.Context, token, cid string) (*remoteToolConn, error) {
+	pr, pw := io.Pipe()
+	reqMeta := c.requestMetadata()
+	conn := &remoteToolConn{c: c, reqMeta: reqMeta, deviceID: c.deviceID, pw: pw}
+	go func() {
+		_ = conn.send(proto.EncodeRemoteToolConnectRequest(reqMeta, cid, c.deviceID, ""))
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+pathExecuteRemoteTools, pr)
+	if err != nil {
+		_ = pw.Close()
+		return nil, err
+	}
+	c.setRobinHeaders(req, token)
+	resp, err := c.h2Client.Do(req)
+	if err != nil {
+		_ = pw.Close()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		_ = pw.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, &httpStatusError{status: http.StatusUnauthorized, message: "ExecuteRemoteTools unauthorized"}
+		}
+		return nil, &httpStatusError{status: resp.StatusCode, message: string(raw)}
+	}
+	conn.resp = resp
+	return conn, nil
+}
+
+func (rc *remoteToolConn) send(payload []byte) error {
+	rc.writeMu.Lock()
+	defer rc.writeMu.Unlock()
+	_, err := rc.pw.Write(frameGRPC(payload))
+	return err
+}
+
+func (rc *remoteToolConn) sendResults(responses []proto.FunctionResponseInput) error {
+	return rc.send(proto.EncodeRemoteToolResultRequest(rc.reqMeta, responses))
+}
+
+func (rc *remoteToolConn) next() (*proto.RemoteToolServerEvent, string, string, error) {
+	frame, err := readGRPCFrame(rc.resp.Body)
+	if err != nil {
+		st := rc.resp.Trailer.Get("Grpc-Status")
+		if st == "" {
+			st = rc.resp.Header.Get("Grpc-Status")
+		}
+		msg := rc.resp.Trailer.Get("Grpc-Message")
+		if msg == "" {
+			msg = rc.resp.Header.Get("Grpc-Message")
+		}
+		return nil, st, msg, err
+	}
+	ev, derr := proto.DecodeExecuteRemoteToolsResponse(frame)
+	return ev, "", "", derr
+}
+
+func (rc *remoteToolConn) closeWrite() {
+	if rc.pw != nil {
+		_ = rc.pw.Close()
+	}
+}
+
+func (rc *remoteToolConn) close() {
+	rc.closeOnce.Do(func() {
+		if rc.pw != nil {
+			_ = rc.pw.Close()
+		}
+		if rc.resp != nil {
+			_ = rc.resp.Body.Close()
+		}
+	})
+}
+
+type nativePQItem struct {
+	chunks []proto.ChatStreamChunk
+	err    error
+	status string
+	msg    string
+}
+
+type nativeBidiItem struct {
+	conn   *remoteToolConn
+	ev     *proto.RemoteToolServerEvent
+	err    error
+	status string
+	msg    string
+}
+
+// StartNativeTurn launches an AgentTask ProcessQuery plus ExecuteRemoteTools
+// session on a detached context so it can survive across parked HTTP requests.
+func (c *realRobinClient) StartNativeTurn(parent context.Context, params proto.ChatQueryParams, tools []nativeToolSpec) (*nativeTurnSession, error) {
+	sess := newNativeTurnSession(parent)
+	applyAgentTargetParams(&params, c.deviceID, c.locale, tools)
+	go c.runNativeTurn(sess.ctx, sess, params, tools)
+	return sess, nil
+}
+
+func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSession, params proto.ChatQueryParams, tools []nativeToolSpec) {
+	defer close(sess.done)
+	defer close(sess.events)
+	defer sess.markClosed()
+
+	emitError := func(err error) {
+		if err == nil {
+			err = errors.New("native turn failed")
+		}
+		sess.emit(nativeEvent{Kind: "error", Err: err})
+	}
+
+	token, err := c.getAccessToken(ctx, false)
+	if err != nil {
+		emitError(err)
+		return
+	}
+
+	f1, f2, f3 := proto.EncodeProcessQueryFrames(c.chatMetadata(), params)
+	var body bytes.Buffer
+	body.Write(frameGRPC(f1))
+	body.Write(frameGRPC(f2))
+	body.Write(frameGRPC(f3))
+	bodyBytes := body.Bytes()
+
+	doPQ := func(tok string) (*http.Response, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+pathProcessQuery, bytes.NewReader(bodyBytes))
+		if rerr != nil {
+			return nil, rerr
+		}
+		c.setRobinHeaders(req, tok)
+		return c.h2Client.Do(req)
+	}
+	resp, err := doPQ(token)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if newTok, rerr := c.getAccessToken(ctx, true); rerr == nil {
+			token = newTok
+			resp, err = doPQ(token)
+		}
+	}
+	if err != nil {
+		emitError(err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		emitError(&httpStatusError{status: resp.StatusCode, message: string(raw)})
+		return
+	}
+
+	pqCh := make(chan nativePQItem, 1)
+	go func() {
+		for {
+			frame, ferr := readGRPCFrame(resp.Body)
+			if ferr != nil {
+				st := resp.Trailer.Get("Grpc-Status")
+				if st == "" {
+					st = resp.Header.Get("Grpc-Status")
+				}
+				msg := resp.Trailer.Get("Grpc-Message")
+				if msg == "" {
+					msg = resp.Header.Get("Grpc-Message")
+				}
+				select {
+				case pqCh <- nativePQItem{err: ferr, status: st, msg: msg}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			chunks, derr := proto.DecodeProcessQueryResponseFrame(frame)
+			if derr != nil {
+				continue
+			}
+			select {
+			case pqCh <- nativePQItem{chunks: chunks}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var (
+		turnStartedAt       = time.Now()
+		isContinuation      = strings.TrimSpace(params.ConversationID) != ""
+		bidi                *remoteToolConn
+		bidiCancel          context.CancelFunc
+		bidiCh              chan nativeBidiItem
+		bidiStarted         bool
+		bidiConnected       bool
+		bidiSessionComplete bool
+		bidiSawCalls        bool
+		bidiStarts          int
+		bidiAcks            int
+		bidiInternalCalls   int
+		bidiClientCalls     int
+		bidiReconnects      int
+		bidiLastStatus      string
+		bidiLastErr         error
+		bidiRetryTimer      *time.Timer
+		bidiRetryC          <-chan time.Time
+		batchFrames         []nativeBatchFrame
+		batchCalls          []nativeToolCall
+		batchTimer          *time.Timer
+		batchTimerC         <-chan time.Time
+		prevText            string
+		thoughts            = newRobinThoughtTracker(params.Text)
+		final               streamFinal
+		receivedAny         bool
+		pqFrames            int
+		pqChunks            int
+		artifactCount       int
+		lastCompleteness    int32
+		seenToolActs        = make(map[string]struct{})
+		watchdog            *time.Timer
+		watchdogC           <-chan time.Time
+		firstTimer          = time.NewTimer(defaultFirstEventTimeout)
+		firstTimerC         = firstTimer.C
+		stopWatchdog        func()
+		resetWatchdog       func(time.Duration)
+	)
+	stopBidiRetry := func() {
+		if bidiRetryTimer != nil {
+			if !bidiRetryTimer.Stop() {
+				select {
+				case <-bidiRetryTimer.C:
+				default:
+				}
+			}
+			bidiRetryTimer = nil
+		}
+		bidiRetryC = nil
+	}
+	resetBidi := func() {
+		if bidiCancel != nil {
+			bidiCancel()
+			bidiCancel = nil
+		}
+		if bidi != nil {
+			bidi.close()
+			bidi = nil
+		}
+		bidiCh = nil
+		bidiStarted = false
+	}
+	stopWatchdog = func() {
+		if watchdog != nil {
+			if !watchdog.Stop() {
+				select {
+				case <-watchdog.C:
+				default:
+				}
+			}
+			watchdog = nil
+		}
+		watchdogC = nil
+	}
+	resetWatchdog = func(d time.Duration) {
+		if d <= 0 {
+			stopWatchdog()
+			return
+		}
+		if watchdog == nil {
+			watchdog = time.NewTimer(d)
+		} else {
+			if !watchdog.Stop() {
+				select {
+				case <-watchdog.C:
+				default:
+				}
+			}
+			watchdog.Reset(d)
+		}
+		watchdogC = watchdog.C
+	}
+	stopFirstTimer := func() {
+		if firstTimer != nil {
+			firstTimer.Stop()
+			firstTimer = nil
+			firstTimerC = nil
+		}
+	}
+	stopBatchTimer := func() {
+		if batchTimer != nil {
+			if !batchTimer.Stop() {
+				select {
+				case <-batchTimer.C:
+				default:
+				}
+			}
+			batchTimer = nil
+		}
+		batchTimerC = nil
+	}
+	flushBatch := func() error {
+		if len(batchCalls) == 0 {
+			return nil
+		}
+		frames := batchFrames
+		calls := batchCalls
+		batchFrames = nil
+		batchCalls = nil
+		stopBatchTimer()
+		if !sess.emit(nativeEvent{Kind: "tool_calls", ToolCalls: calls}) {
+			return sess.ctx.Err()
+		}
+		timer := time.NewTimer(defaultNativeParkTTL)
+		defer timer.Stop()
+		select {
+		case <-sess.ctx.Done():
+			return sess.ctx.Err()
+		case <-timer.C:
+			return errors.New("native tool turn expired while waiting for client tool results")
+		case results := <-sess.results:
+			responses, err := fillNativeBatchResponses(frames, calls, results)
+			if err != nil {
+				return err
+			}
+			if bidi == nil {
+				return errors.New("native tool stream is unavailable")
+			}
+			for _, response := range responses {
+				if err := bidi.sendResults(response); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	defer func() {
+		stopWatchdog()
+		stopFirstTimer()
+		stopBatchTimer()
+		stopBidiRetry()
+		resetBidi()
+	}()
+
+	startBidi := func(cid, tok string) {
+		if bidiStarted || cid == "" {
+			return
+		}
+		stopBidiRetry()
+		bidiStarted = true
+		bidiStarts++
+		bctx, bcancel := context.WithCancel(ctx)
+		bidiCancel = bcancel
+		bidiCh = make(chan nativeBidiItem, 1)
+		ch := bidiCh
+		go func() {
+			conn, berr := c.openRemoteToolConn(bctx, tok, cid)
+			if berr != nil {
+				var herr *httpStatusError
+				if errors.As(berr, &herr) && herr.status == http.StatusUnauthorized {
+					if nt, rerr := c.getAccessToken(bctx, true); rerr == nil {
+						conn, berr = c.openRemoteToolConn(bctx, nt, cid)
+					}
+				}
+			}
+			if berr != nil {
+				select {
+				case ch <- nativeBidiItem{err: berr}:
+				case <-bctx.Done():
+				}
+				return
+			}
+			select {
+			case ch <- nativeBidiItem{conn: conn}:
+			case <-bctx.Done():
+				conn.close()
+				return
+			}
+			for {
+				ev, st, msg, rerr := conn.next()
+				if rerr != nil {
+					select {
+					case ch <- nativeBidiItem{err: rerr, status: st, msg: msg}:
+					case <-bctx.Done():
+					}
+					return
+				}
+				select {
+				case ch <- nativeBidiItem{ev: ev}:
+				case <-bctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	scheduleBidiReconnect := func(delay time.Duration) bool {
+		if bidiSessionComplete || final.TreeCompleted || final.ConversationID == "" || bidiReconnects >= bidiMaxReconnects {
+			return false
+		}
+		bidiReconnects++
+		resetBidi()
+		if delay <= 0 {
+			startBidi(final.ConversationID, token)
+			return true
+		}
+		stopBidiRetry()
+		bidiRetryTimer = time.NewTimer(delay)
+		bidiRetryC = bidiRetryTimer.C
+		return true
+	}
+
+	midTimeout := c.effectiveMidStreamTimeout()
+	postTreeTimeout := c.effectivePostTreeTimeout()
+
+	drainBidiBeforeDone := func() {
+		if !bidiStarted || bidiSessionComplete || bidiCh == nil {
+			return
+		}
+		limit := 2 * time.Second
+		if postTreeTimeout > 0 && postTreeTimeout < limit {
+			limit = postTreeTimeout
+		}
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		for !bidiSessionComplete {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				return
+			case item := <-bidiCh:
+				if item.conn != nil {
+					bidi = item.conn
+					continue
+				}
+				if item.err != nil {
+					bidiSessionComplete = true
+					return
+				}
+				if item.ev != nil && len(item.ev.FunctionCalls) > 0 {
+					bidiSawCalls = true
+					frame, calls, perr := parseNativeToolFrame(item.ev.FunctionCalls, tools, len(batchCalls))
+					if perr == nil {
+						if len(calls) > 0 {
+							bidiClientCalls += len(calls)
+							batchFrames = append(batchFrames, frame)
+							batchCalls = append(batchCalls, calls...)
+							if ferr := flushBatch(); ferr != nil {
+								return
+							}
+							timer.Reset(limit)
+							continue
+						} else if bidi != nil {
+							bidiInternalCalls += len(item.ev.FunctionCalls)
+							if serr := bidi.sendResults(frame.responses()); serr != nil {
+								return
+							}
+							timer.Reset(limit)
+							continue
+						}
+					}
+				}
+				if item.ev != nil && item.ev.SessionComplete {
+					bidiSessionComplete = true
+					if bidi != nil {
+						bidi.closeWrite()
+					}
+					return
+				}
+			}
+		}
+	}
+
+	finishDone := func() {
+		drainBidiBeforeDone()
+		if strings.TrimSpace(final.Text) == "" && bidiClientCalls == 0 {
+			acts := make([]string, 0, len(seenToolActs))
+			for k := range seenToolActs {
+				acts = append(acts, k)
+			}
+			slices.Sort(acts)
+			fmt.Fprintf(os.Stderr,
+				"zproxy-gemini-remote: native empty-done elapsedMs=%d pqFrames=%d pqChunks=%d textLen=%d thoughtLen=%d artifacts=%d completeness=%d treeCompleted=%v bidiStarts=%d bidiAcks=%d bidiReconnects=%d bidiInternal=%d bidiClient=%d bidiComplete=%v bidiLastStatus=%q bidiLastErr=%v acts=%v\n",
+				time.Since(turnStartedAt).Milliseconds(), pqFrames, pqChunks, len(final.Text), len(final.Thoughts), artifactCount, lastCompleteness, final.TreeCompleted,
+				bidiStarts, bidiAcks, bidiReconnects, bidiInternalCalls, bidiClientCalls, bidiSessionComplete, bidiLastStatus, bidiLastErr, acts)
+		}
+		final.Terminal = true
+		finalCopy := final
+		sess.setSnapshot(conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID})
+		sess.emit(nativeEvent{Kind: "done", Final: &finalCopy})
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-bidiRetryC:
+			bidiRetryTimer = nil
+			bidiRetryC = nil
+			if !bidiSessionComplete && !final.TreeCompleted && final.ConversationID != "" {
+				startBidi(final.ConversationID, token)
+			}
+		case <-firstTimerC:
+			emitError(errFirstEventTimeout)
+			return
+		case <-watchdogC:
+			watchdog = nil
+			watchdogC = nil
+			if final.TreeCompleted && strings.TrimSpace(final.Text) != "" {
+				finishDone()
+				return
+			}
+			emitError(errMidStreamIdleTimeout)
+			return
+		case <-batchTimerC:
+			batchTimer = nil
+			batchTimerC = nil
+			if err := flushBatch(); err != nil {
+				emitError(err)
+				return
+			}
+			resetWatchdog(midTimeout)
+		case item := <-pqCh:
+			if item.err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if item.status != "" && item.status != "0" {
+					if final.TreeCompleted && strings.TrimSpace(final.Text) != "" {
+						finishDone()
+						return
+					}
+					emitError(newGRPCStatusError("ProcessQuery gRPC error", item.status, item.msg))
+					return
+				}
+				if errors.Is(item.err, io.EOF) {
+					if !receivedAny && item.status == "" {
+						emitError(io.ErrUnexpectedEOF)
+						return
+					}
+					finishDone()
+					return
+				}
+				emitError(item.err)
+				return
+			}
+			receivedAny = true
+			pqFrames++
+			stopFirstTimer()
+			for _, ch := range item.chunks {
+				pqChunks++
+				if ch.CompletenessState != 0 {
+					lastCompleteness = ch.CompletenessState
+				}
+				if len(ch.Artifacts) > 0 {
+					artifactCount += len(ch.Artifacts)
+				}
+				for _, act := range ch.ToolActivities {
+					label := act.Name
+					if act.ToolName != "" {
+						label = act.Namespace + ":" + act.ToolName
+					}
+					if act.PolicyBlocked {
+						label += "[blocked]"
+					}
+					if label != "" {
+						seenToolActs[label] = struct{}{}
+					}
+				}
+				if ch.ConversationID != "" {
+					final.ConversationID = ch.ConversationID
+				}
+				if ch.RequestID != "" {
+					final.RequestID = ch.RequestID
+				}
+				if ch.ResponseID != "" {
+					final.ResponseID = ch.ResponseID
+				}
+				if final.ConversationID != "" || final.RequestID != "" || final.ResponseID != "" {
+					sess.setSnapshot(conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID})
+				}
+				// On continuation turns, ProcessQuery first echoes the existing CID
+				// before allocating the new turn's RequestID. Wait for RequestID so
+				// ExecuteRemoteTools attaches to the new turn instead of catching a
+				// stale SessionComplete from the previous turn.
+				if final.ConversationID != "" && bidiRetryC == nil && !bidiSessionComplete && (!isContinuation || final.RequestID != "") {
+					startBidi(final.ConversationID, token)
+				}
+				if ch.TreeCompleted {
+					final.TreeCompleted = true
+				}
+				tDelta, totalThoughts := thoughts.observeChunk(ch)
+				if tDelta != "" {
+					final.Thoughts = totalThoughts
+					if !sess.emit(nativeEvent{Kind: "thought", Delta: tDelta}) {
+						return
+					}
+				}
+				if ch.Text != "" {
+					if delta := incrementalDelta(prevText, ch.Text); delta != "" {
+						prevText = ch.Text
+						final.Text = ch.Text
+						if !sess.emit(nativeEvent{Kind: "text", Delta: delta}) {
+							return
+						}
+					}
+				}
+			}
+			if final.TreeCompleted {
+				resetWatchdog(postTreeTimeout)
+			} else {
+				resetWatchdog(midTimeout)
+			}
+		case item := <-bidiCh:
+			if item.conn != nil {
+				bidi = item.conn
+				stopFirstTimer()
+				resetWatchdog(midTimeout)
+				continue
+			}
+			if item.err != nil {
+				bidiLastStatus = item.status
+				bidiLastErr = item.err
+				if ctx.Err() != nil {
+					return
+				}
+				if bidiSessionComplete || final.TreeCompleted {
+					resetBidi()
+					continue
+				}
+				isRecoverableBidi := item.status == "5" ||
+					(errors.Is(item.err, io.EOF) && (item.status == "" || item.status == "0")) ||
+					item.status == "1" || item.status == "4" || item.status == "13" || item.status == "14" ||
+					isTransientUpstreamError(item.err)
+				if isRecoverableBidi && len(batchCalls) == 0 {
+					shift := min(bidiReconnects, 3)
+					delay := min(bidiProactiveRetryBase<<shift, 2*time.Second)
+					if scheduleBidiReconnect(delay) {
+						continue
+					}
+				}
+				if item.status != "" && item.status != "0" && item.status != "5" {
+					emitError(newGRPCStatusError("ExecuteRemoteTools gRPC error", item.status, item.msg))
+					return
+				}
+				resetBidi()
+				continue
+			}
+			ev := item.ev
+			if ev == nil {
+				continue
+			}
+			stopFirstTimer()
+			if ev.ConnectAck {
+				if !ev.Connected {
+					bidiLastStatus = "connect_ack_false"
+					if !bidiConnected && !bidiSawCalls && !final.TreeCompleted {
+						shift := min(bidiReconnects, 3)
+						delay := min(bidiProactiveRetryBase<<shift, 2*time.Second)
+						if scheduleBidiReconnect(delay) {
+							continue
+						}
+					}
+					emitError(errors.New("native tool session was rejected by upstream"))
+					return
+				}
+				bidiConnected = true
+				bidiAcks++
+			}
+			if len(ev.FunctionCalls) > 0 {
+				bidiSawCalls = true
+				stopWatchdog()
+				frame, calls, err := parseNativeToolFrame(ev.FunctionCalls, tools, len(batchCalls))
+				if err != nil {
+					emitError(err)
+					return
+				}
+				if len(batchFrames) > 0 || len(calls) > 0 {
+					bidiClientCalls += len(calls)
+					batchFrames = append(batchFrames, frame)
+					batchCalls = append(batchCalls, calls...)
+					stopBatchTimer()
+					batchTimer = time.NewTimer(nativeToolBatchQuiet)
+					batchTimerC = batchTimer.C
+				} else if bidi != nil {
+					bidiInternalCalls += len(ev.FunctionCalls)
+					if err := bidi.sendResults(frame.responses()); err != nil {
+						emitError(err)
+						return
+					}
+				}
+			}
+			if ev.SessionComplete {
+				if len(batchCalls) > 0 {
+					if err := flushBatch(); err != nil {
+						emitError(err)
+						return
+					}
+				}
+				// If a continuation turn's first ExecuteRemoteTools stream immediately
+				// catches a leftover SessionComplete from the prior turn (before any
+				// calls or TreeCompleted), reconnect once to attach to the new turn.
+				if isContinuation && !bidiSawCalls && !final.TreeCompleted && bidiReconnects == 0 && final.ConversationID != "" {
+					bidiSessionComplete = false
+					if scheduleBidiReconnect(0) {
+						resetWatchdog(midTimeout)
+						continue
+					}
+				}
+				bidiSessionComplete = true
+				if bidi != nil {
+					bidi.closeWrite()
+				}
+			}
+			if len(batchCalls) == 0 {
+				resetWatchdog(midTimeout)
+			}
+		}
+	}
+}
+
+type nativeBatchSlot struct {
+	response  proto.FunctionResponseInput
+	callIndex int
+}
+
+type nativeBatchFrame struct {
+	slots []nativeBatchSlot
+}
+
+func (f nativeBatchFrame) responses() []proto.FunctionResponseInput {
+	out := make([]proto.FunctionResponseInput, len(f.slots))
+	for i, slot := range f.slots {
+		out[i] = slot.response
+	}
+	return out
+}
+
+// Keep Robin's original slots (including empty IDs and internal calls). Only
+// execute_mcp calls on the advertised server cross the HTTP boundary.
+func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSpec, base int) (nativeBatchFrame, []nativeToolCall, error) {
+	if len(frame) > maxNativeToolCalls {
+		return nativeBatchFrame{}, nil, errors.New("too many native tool calls in a frame")
+	}
+	out := nativeBatchFrame{slots: make([]nativeBatchSlot, len(frame))}
+	var calls []nativeToolCall
+	for i, fc := range frame {
+		resp := proto.FunctionResponseInput{Name: fc.Name, ID: fc.ID}
+		slot := nativeBatchSlot{callIndex: -1}
+		switch strings.TrimPrefix(fc.Name, "client:") {
+		case "list_mcp":
+			resp.Response = nativeListMcpPayload(tools)
+		case "execute_mcp":
+			server := mapStringArg(fc.Args, "ServerName", "server_name", "server")
+			name := mapStringArg(fc.Args, "ToolName", "tool_name", "tool")
+			if (server != "" && server != "omp") || !slices.ContainsFunc(tools, func(t nativeToolSpec) bool { return t.Name == name }) {
+				resp.Response = map[string]any{"error": "Only declared tools on MCP server omp are available."}
+			} else {
+				args := mapObjectArg(fc.Args, "Arguments", "arguments")
+				slot.callIndex = base + len(calls)
+				calls = append(calls, nativeToolCall{ID: randomID("call_"), Name: name, ArgsJSON: marshalToolArguments(args)})
+			}
+		default:
+			resp.Response = map[string]any{"error": "Desktop tools are disabled. Use execute_mcp on server omp."}
+		}
+		slot.response = resp
+		out.slots[i] = slot
+	}
+	return out, calls, nil
+}
+
+func fillNativeBatchResponses(frames []nativeBatchFrame, calls []nativeToolCall, results []nativeToolResult) ([][]proto.FunctionResponseInput, error) {
+	if len(results) != len(calls) {
+		return nil, errors.New("incomplete native tool batch")
+	}
+	for i := range calls {
+		if results[i].CallID != calls[i].ID {
+			return nil, errors.New("native tool result does not match the outstanding call")
+		}
+	}
+	out := make([][]proto.FunctionResponseInput, 0, len(frames))
+	for _, frame := range frames {
+		response := make([]proto.FunctionResponseInput, len(frame.slots))
+		for i, slot := range frame.slots {
+			r := slot.response
+			if slot.callIndex >= 0 {
+				if slot.callIndex >= len(results) {
+					return nil, errors.New("native tool result index out of range")
+				}
+				r.Response = encodeNativeToolResponse(results[slot.callIndex].Content)
+			}
+			response[i] = r
+		}
+		out = append(out, response)
+	}
+	return out, nil
+}
+
+type nativeStreamState struct {
+	attempt                int
+	contentFlushed         bool
+	toolCallsFlushed       bool
+	emittedAnyThoughts     bool
+	thoughtEndsWithNewline bool
+	emittedThoughtLines    map[string]struct{}
+}
+
+func (w *worker) emitNativeThoughtDelta(sse *sseWriter, st *nativeStreamState, delta string) error {
+	if delta == "" || st.contentFlushed || st.toolCallsFlushed {
+		return nil
+	}
+	out := filterRetryThoughtDelta(st.attempt, st.emittedAnyThoughts, st.thoughtEndsWithNewline, st.emittedThoughtLines, delta)
+	if out == "" {
+		return nil
+	}
+	st.emittedAnyThoughts = true
+	st.thoughtEndsWithNewline = strings.HasSuffix(out, "\n")
+	return sse.writeDelta("reasoning_content", out)
+}
+
+type nativeConsumeOutcome struct {
+	parked    bool
+	done      bool
+	err       error
+	retryable bool
+}
+
+func (w *worker) consumeNativeTurn(
+	rw http.ResponseWriter,
+	r *http.Request,
+	sse *sseWriter,
+	turn *nativeTurnSession,
+	req chatRequest,
+	account *managedAccount,
+	model advertisedModel,
+	scope string,
+	ttl time.Duration,
+	st *nativeStreamState,
+	promptTokensEst int,
+	cachedTokensEst int,
+) nativeConsumeOutcome {
+	var (
+		openingBuf     strings.Builder
+		flushedOpening bool
+		blankFilter    = newBlankRunFilter()
+		textAccum      strings.Builder
+		thoughtAccum   strings.Builder
+	)
+	writeFilteredContent := func(chunk string) error {
+		filtered, ferr := blankFilter.filter(chunk)
+		if ferr != nil {
+			return fmt.Errorf("%w: %v", errRetryWhitespaceDegeneration, ferr)
+		}
+		if filtered == "" {
+			return nil
+		}
+		st.contentFlushed = true
+		textAccum.WriteString(filtered)
+		return sse.writeDelta("content", filtered)
+	}
+	flushOpening := func() error {
+		if flushedOpening {
+			return nil
+		}
+		flushedOpening = true
+		if openingBuf.Len() > 0 {
+			return writeFilteredContent(openingBuf.String())
+		}
+		return nil
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			turn.markClosed()
+			return nativeConsumeOutcome{err: r.Context().Err()}
+		case ev, ok := <-turn.events:
+			if !ok {
+				turn.markClosed()
+				return nativeConsumeOutcome{
+					err:       errors.New("native turn ended without a terminal event"),
+					retryable: !st.contentFlushed && !st.toolCallsFlushed,
+				}
+			}
+			switch ev.Kind {
+			case "thought":
+				if err := w.emitNativeThoughtDelta(sse, st, ev.Delta); err != nil {
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err}
+				}
+				thoughtAccum.WriteString(ev.Delta)
+			case "text":
+				if ev.Delta == "" {
+					continue
+				}
+				if flushedOpening {
+					if err := writeFilteredContent(ev.Delta); err != nil {
+						retryable := !st.contentFlushed && !st.toolCallsFlushed
+						turn.markClosed()
+						return nativeConsumeOutcome{err: err, retryable: retryable}
+					}
+					continue
+				}
+				openingBuf.WriteString(ev.Delta)
+				buffered := openingBuf.String()
+				trimmed := strings.TrimSpace(buffered)
+				if trimmed == "" {
+					if len(buffered) >= maxLeadingWhitespaceBytes {
+						turn.markClosed()
+						return nativeConsumeOutcome{err: errRetryWhitespaceDegeneration, retryable: true}
+					}
+					continue
+				}
+				if isActionCard(buffered) {
+					continue
+				}
+				if looksLikeFailureReply(buffered) {
+					turn.markClosed()
+					return nativeConsumeOutcome{err: errRetryFailureReply, retryable: true}
+				}
+				if len(trimmed) < openingHoldBytes {
+					continue
+				}
+				if err := flushOpening(); err != nil {
+					retryable := !st.contentFlushed && !st.toolCallsFlushed
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err, retryable: retryable}
+				}
+			case "tool_calls":
+				if isActionCard(openingBuf.String()) {
+					openingBuf.Reset()
+				}
+				if len(ev.ToolCalls) == 0 {
+					continue
+				}
+				if !flushedOpening {
+					if openingBuf.Len() > 0 {
+						if err := flushOpening(); err != nil {
+							turn.markClosed()
+							return nativeConsumeOutcome{err: err}
+						}
+					} else {
+						flushedOpening = true
+					}
+				}
+				st.toolCallsFlushed = true
+				if err := sse.writeToolCalls(ev.ToolCalls); err != nil {
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err}
+				}
+				textTokens := estimateTokens(textAccum.String())
+				reasoningTokens := estimateTokens(thoughtAccum.String())
+				toolTokens := 0
+				for _, c := range ev.ToolCalls {
+					toolTokens += estimateTokens(c.ArgsJSON)
+				}
+				completionTokens := textTokens + reasoningTokens + toolTokens
+				// Bind before flushing [DONE]. A tool call can precede the final
+				// response ID; resuming the live stream needs no branch snapshot.
+				turn.park(ttl)
+				snap := turn.snapshotState()
+				w.sessions.putParked(sse.id, parkedEntry{
+					accountHandle: account.handle,
+					modelID:       model.ID,
+					contextTokens: promptTokensEst + textTokens + toolTokens,
+					batch:         &nativeBatch{turn: turn, calls: ev.ToolCalls},
+				}, ttl)
+				if snap.CID != "" && !req.Account.SaveHistory {
+					w.sessions.markTemporary(snap.CID, account.handle, ttl)
+				}
+				if err := sse.writeFinish(req.IncludeUsage, "tool_calls", promptTokensEst, cachedTokensEst, completionTokens, reasoningTokens); err != nil {
+					w.sessions.deleteByParked(turn)
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err}
+				}
+				_ = sse.writeSessionAndDone(map[string]any{
+					"cid":            snap.CID,
+					"rid":            snap.RID,
+					"rcid":           snap.RCID,
+					"context_tokens": promptTokensEst + textTokens + toolTokens,
+					"parked_turn_id": sse.id,
+					"parked_calls":   ev.ToolCalls,
+				})
+				return nativeConsumeOutcome{parked: true}
+			case "done":
+				final := ev.Final
+				if final == nil {
+					final = &streamFinal{}
+				}
+				if !flushedOpening && (isActionCard(openingBuf.String()) || isActionCard(final.Text)) {
+					flushedOpening = true
+					if err := sse.writeDelta("action_card", "cancel"); err != nil {
+						turn.markClosed()
+						return nativeConsumeOutcome{err: err}
+					}
+					textAccum.WriteString(cancelledCard)
+				}
+				if !flushedOpening && openingBuf.Len() > 0 {
+					if err := flushOpening(); err != nil {
+						turn.markClosed()
+						return nativeConsumeOutcome{err: err}
+					}
+				}
+				if !st.contentFlushed && !st.toolCallsFlushed && textAccum.Len() == 0 {
+					if strings.TrimSpace(final.Text) == "" {
+						turn.markClosed()
+						return nativeConsumeOutcome{err: errRetryEmptyReply, retryable: true}
+					}
+					if looksLikeFailureReply(final.Text) {
+						turn.markClosed()
+						return nativeConsumeOutcome{err: errRetryFailureReply, retryable: true}
+					}
+				}
+				textTokens := estimateTokens(textAccum.String())
+				reasoningTokens := estimateTokens(thoughtAccum.String())
+				completionTokens := textTokens + reasoningTokens
+				snap := conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID}
+				if snap.CID == "" || snap.RID == "" || snap.RCID == "" {
+					prev := turn.snapshotState()
+					if snap.CID == "" {
+						snap.CID = prev.CID
+					}
+					if snap.RID == "" {
+						snap.RID = prev.RID
+					}
+					if snap.RCID == "" {
+						snap.RCID = prev.RCID
+					}
+				}
+				w.sessions.deleteByParked(turn)
+				turn.markClosed()
+				if err := sse.writeFinish(req.IncludeUsage, "stop", promptTokensEst, cachedTokensEst, completionTokens, reasoningTokens); err != nil {
+					return nativeConsumeOutcome{err: err}
+				}
+				var sessionMeta map[string]any
+				if snap.CID != "" && snap.RID != "" && snap.RCID != "" {
+					if !req.Account.SaveHistory {
+						w.sessions.markTemporary(snap.CID, account.handle, ttl)
+					}
+					sessionMeta = map[string]any{
+						"cid":            snap.CID,
+						"rid":            snap.RID,
+						"rcid":           snap.RCID,
+						"context_tokens": promptTokensEst + textTokens,
+					}
+				}
+				_ = sse.writeSessionAndDone(sessionMeta)
+				return nativeConsumeOutcome{done: true}
+			case "error":
+				err := ev.Err
+				if err == nil {
+					err = errors.New("native turn failed")
+				}
+				retryable := !st.contentFlushed && !st.toolCallsFlushed &&
+					(isPreContentRetryable(err) || isStreamEOFError(err) || isTransientUpstreamError(err) || isSessionStaleError(err))
+				turn.markClosed()
+				return nativeConsumeOutcome{err: err, retryable: retryable}
+			}
+		}
+	}
+}
+
+func (w *worker) handleNativeChat(
+	rw http.ResponseWriter,
+	r *http.Request,
+	req chatRequest,
+	account *managedAccount,
+	model advertisedModel,
+	thinkingLevel int32,
+	skipThinking bool,
+	ttl time.Duration,
+	tools []nativeToolSpec,
+	files []fileAttachment,
+) {
+	sse := newSSEWriter(rw, randomID("chatcmpl-"), model.ID)
+	keepaliveStop := startSSEKeepalive(sse)
+	defer close(keepaliveStop)
+	st := &nativeStreamState{emittedThoughtLines: make(map[string]struct{}, 8)}
+
+	uploadedFiles := func(list []fileAttachment) ([]proto.ChatAttachment, bool) {
+		out := make([]proto.ChatAttachment, 0, len(list))
+		for _, f := range list {
+			att, uerr := account.client.UploadAttachment(r.Context(), f)
+			if uerr != nil {
+				if !sse.isStarted() {
+					status, errType, code := classifyUpstreamError(uerr)
+					writeErrorJSON(rw, status, errType, code, uerr.Error())
+				}
+				return nil, false
+			}
+			out = append(out, att)
+		}
+		return out, true
+	}
+
+	// Fast path: resume a live parked native batch directly from JS-supplied tool_results.
+	if parkedTurnID := strings.TrimSpace(req.ParkedTurnID); parkedTurnID != "" {
+		if peek, ok := w.sessions.peekParked(parkedTurnID, account.handle, model.ID); ok {
+			if len(req.ToolResults) != len(peek.batch.calls) {
+				writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "incomplete native tool batch")
+				return
+			}
+			seen := make(map[string]bool, len(req.ToolResults))
+			for _, res := range req.ToolResults {
+				seen[res.CallID] = true
+			}
+			for _, call := range peek.batch.calls {
+				if !seen[call.ID] {
+					writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "incomplete native tool batch")
+					return
+				}
+			}
+		}
+		entry, ok := w.sessions.claimParked(parkedTurnID, account.handle, model.ID)
+		if !ok {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "parked_gone", "Parked native tool turn is no longer available.")
+			return
+		}
+		if !entry.batch.turn.submitResults(req.ToolResults) {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", "Parked native tool stream closed.")
+			return
+		}
+		cached := entry.contextTokens
+		prompt := cached
+		for _, result := range req.ToolResults {
+			prompt += estimateTokens(result.Content)
+		}
+		outcome := w.consumeNativeTurn(rw, r, sse, entry.batch.turn, req, account, model, "", ttl, st, prompt, cached)
+		if outcome.err != nil && !sse.isStarted() {
+			if outcome.retryable || isTransientUpstreamError(outcome.err) || isSessionStaleError(outcome.err) {
+				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", outcome.err.Error())
+				return
+			}
+			status, errType, code := classifyUpstreamError(outcome.err)
+			writeErrorJSON(rw, status, errType, code, outcome.err.Error())
+		}
+		return
+	}
+
+	anchorSnap := req.Anchor.snapshot()
+	continuing := req.Anchor.valid()
+	releaseCID := func() {}
+	if continuing {
+		var locked bool
+		releaseCID, locked = w.sessions.tryAcquireCID(anchorSnap.CID)
+		if !locked {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "cid_busy", "Conversation anchor is busy on another stream.")
+			return
+		}
+	}
+	defer func() { releaseCID() }()
+
+	uploaded, ok := uploadedFiles(files)
+	if !ok {
+		return
+	}
+
+	var correctionDirective string
+	buildAttemptPrompt := func() string {
+		base := req.Prompt
+		if correctionDirective == "" {
+			return base
+		}
+		if base == "" {
+			return correctionDirective
+		}
+		return base + "\n\n" + correctionDirective
+	}
+
+	var lastErr error
+
+	for attempt := range maxChatRetries {
+		st.attempt = attempt
+		promptText := buildAttemptPrompt()
+
+		var prefixTokens int
+		activeSnap := conversationSnapshot{}
+		if continuing {
+			activeSnap = anchorSnap
+		}
+		if len(req.PrefixChunks) > 0 {
+			chunkSnap, ptok, ierr := ingestPrefixChunks(r.Context(), account.client, model, req.Account.SaveHistory, activeSnap, req.PrefixChunks)
+			if chunkSnap.CID != "" && !req.Account.SaveHistory {
+				w.sessions.markTemporary(chunkSnap.CID, account.handle, ttl)
+			}
+			if ierr != nil {
+				lastErr = ierr
+				fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: prefix chunk ingestion failed attempt=%d/%d chunks=%d err=%v\n",
+					attempt+1, maxChatRetries, len(req.PrefixChunks), ierr)
+				if continuing && isSessionStaleError(ierr) {
+					writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", ierr.Error())
+					return
+				}
+				break
+			}
+			activeSnap = chunkSnap
+			prefixTokens = ptok
+		}
+
+		uncachedEst := prefixTokens + estimateTokens(promptText) + estimateFileTokens(files)
+		var promptTokensEst, cachedTokensEst int
+		if continuing {
+			cachedTokensEst = req.Anchor.ContextTokens
+			promptTokensEst = cachedTokensEst + uncachedEst
+		} else {
+			promptTokensEst = uncachedEst
+		}
+
+		params := proto.ChatQueryParams{
+			Text:                 promptText,
+			Temporary:            !req.Account.SaveHistory,
+			ModeVariantID:        model.ModeVariantID,
+			ModeCategory:         model.ModeCategory,
+			ThinkingLevel:        thinkingLevel,
+			SkipThinking:         skipThinking,
+			Attachments:          uploaded,
+		}
+		applyAgentTargetParams(&params, account.client.DeviceID(), "", tools)
+		if activeSnap.CID != "" {
+			params.ConversationID = activeSnap.CID
+			params.ParentRequestID = activeSnap.RID
+			params.ParentResponseID = activeSnap.RCID
+		}
+
+		turn, serr := account.client.StartNativeTurn(context.Background(), params, tools)
+		if serr != nil {
+			lastErr = serr
+			if continuing && !sse.isStarted() && isSessionStaleError(serr) {
+				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", serr.Error())
+				return
+			}
+			if !st.contentFlushed && !st.toolCallsFlushed && r.Context().Err() == nil && attempt+1 < maxChatRetries && isTransientUpstreamError(serr) {
+				if !waitRetryBackoff(r.Context(), attempt) {
+					break
+				}
+				continue
+			}
+			break
+		}
+		w.trackNativeTurn(turn)
+		turn.onFinish(releaseCID, func() {
+			w.sessions.deleteByParked(turn)
+			w.untrackNativeTurn(turn)
+		})
+		releaseCID = func() {}
+
+		outcome := w.consumeNativeTurn(rw, r, sse, turn, req, account, model, "", ttl, st, promptTokensEst, cachedTokensEst)
+		if outcome.parked || outcome.done {
+			return
+		}
+		lastErr = outcome.err
+		if lastErr == nil {
+			lastErr = errors.New("native turn ended without response")
+		}
+		fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native attempt=%d/%d failed retryable=%v sseStarted=%v continuing=%v promptBytes=%d chunks=%d err=%v\n",
+			attempt+1, maxChatRetries, outcome.retryable, sse.isStarted(), continuing, len(promptText), len(req.PrefixChunks), lastErr)
+		if continuing && !sse.isStarted() && isSessionStaleError(lastErr) {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", lastErr.Error())
+			return
+		}
+		if !outcome.retryable || st.contentFlushed || st.toolCallsFlushed || r.Context().Err() != nil || attempt+1 >= maxChatRetries {
+			break
+		}
+		switch {
+		case errors.Is(lastErr, errRetryFailureReply), errors.Is(lastErr, errRetryToolClaimIssue):
+			correctionDirective = `Call execute_mcp(ServerName="omp", ToolName="...", Arguments={...}) to invoke the required tool.`
+		case errors.Is(lastErr, errRetryWhitespaceDegeneration), errors.Is(lastErr, errRetryEmptyReply):
+			correctionDirective = `Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`
+		default:
+			if isTransientUpstreamError(lastErr) && !waitRetryBackoff(r.Context(), attempt) {
+				break
+			}
+		}
+	}
+
+	if lastErr != nil && !sse.isStarted() {
+		status, errType, code := classifyUpstreamError(lastErr)
+		writeErrorJSON(rw, status, errType, code, lastErr.Error())
+	} else if lastErr != nil {
+		fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native stream aborted after sse started (model=%s continuing=%v): %v\n",
+			model.ID, continuing, lastErr)
+	}
+}

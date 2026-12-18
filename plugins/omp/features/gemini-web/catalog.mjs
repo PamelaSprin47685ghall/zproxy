@@ -4,6 +4,7 @@ import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import {
   GEMINI_WEB_PROVIDER,
+  WEB_VARIANT_PROVIDERS,
   createGeminiWebOAuthProvider,
   decodeGeminiWebCredential,
   encodeGeminiWebCredential,
@@ -121,11 +122,30 @@ export function createGeminiWebCatalog({
     }
   };
 
+  const registerProviders = (models) => {
+    for (const provider of WEB_VARIANT_PROVIDERS) {
+      registry.registerProvider(provider, {
+        api: "openai-completions",
+        baseUrl: "https://gemini.google.com",
+        // Shares the backing `gemini-web` cookie credential pool in agent.db;
+        // the custom handler resolves keys against GEMINI_WEB_PROVIDER and never sends this marker.
+        apiKey: "zproxy-gemini-web-shared",
+        models: models.map((spec) => ({ ...spec })),
+      }, SOURCE_ID);
+    }
+  };
+
+  const unregisterProviders = () => {
+    for (const provider of WEB_VARIANT_PROVIDERS) {
+      try { registry.unregisterProvider(provider); } catch {}
+    }
+    try { unregisterOAuthProvider(GEMINI_WEB_PROVIDER); } catch {}
+  };
+
   const refresh = async () => {
     if (!isEnabled()) {
       if (registered) {
-        registry.unregisterProvider(GEMINI_WEB_PROVIDER);
-        unregisterOAuthProvider(GEMINI_WEB_PROVIDER);
+        unregisterProviders();
         registered = false;
       }
       return;
@@ -135,12 +155,7 @@ export function createGeminiWebCatalog({
 
     const rows = activeRows();
     if (rows.length === 0) {
-      registry.registerProvider(GEMINI_WEB_PROVIDER, {
-        api: "openai-completions",
-        baseUrl: "https://gemini.google.com",
-        models: [],
-        oauth: oauthProvider,
-      }, SOURCE_ID);
+      registerProviders([]);
       return;
     }
 
@@ -209,12 +224,7 @@ export function createGeminiWebCatalog({
     }
 
     const models = [...byId.values()].map((entry) => toModelSpec(entry, accessById.get(entry.id)));
-    registry.registerProvider(GEMINI_WEB_PROVIDER, {
-      api: "openai-completions",
-      baseUrl: "https://gemini.google.com",
-      models,
-      oauth: oauthProvider,
-    }, SOURCE_ID);
+    registerProviders(models);
 
     if (pendingWarmup.length > 0) {
       void warmupAccounts(pendingWarmup);
@@ -224,8 +234,7 @@ export function createGeminiWebCatalog({
   const close = () => {
     discoveredHandles.clear();
     if (registered) {
-      try { registry.unregisterProvider(GEMINI_WEB_PROVIDER); } catch {}
-      try { unregisterOAuthProvider(GEMINI_WEB_PROVIDER); } catch {}
+      unregisterProviders();
       registered = false;
     }
   };

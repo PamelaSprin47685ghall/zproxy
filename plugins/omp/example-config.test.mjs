@@ -348,6 +348,7 @@ describe("Wave 1 poka-yoke: remote.example.json contract", () => {
       idleTimeoutMs: rawJson.idleTimeoutMs,
       maxRequestBytes: rawJson.maxRequestBytes,
       geminiWeb: rawJson.geminiWeb,
+      geminiRemote: rawJson.geminiRemote,
     });
     expect(normalized.refreshMs).toBe(300000);
     expect(normalized.providerOrder).toEqual([]);
@@ -385,6 +386,15 @@ describe("Wave 1 poka-yoke: remote.example.json contract", () => {
       }),
       baseDir: OMP_DIR,
       expectError: /Unknown geminiWeb configuration field: antigravity2api/,
+    },
+    {
+      name: "R1+R2: smuggling retired key under geminiRemote is rejected",
+      mutate: (base) => ({
+        ...base,
+        geminiRemote: { ...(base.geminiRemote ?? {}), antigravity2api: false },
+      }),
+      baseDir: OMP_DIR,
+      expectError: /Unknown geminiRemote configuration field: antigravity2api/,
     },
     {
       name: "R1+R3: relative paths derived from example resolve against provided base",

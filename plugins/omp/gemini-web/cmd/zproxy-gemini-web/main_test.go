@@ -88,8 +88,80 @@ func fixtureAccount() accountCredentials {
 	}
 }
 
+func adaptLegacyWebChatPayload(payload any) any {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	rawMsgs, hasMessages := m["messages"]
+	if !hasMessages {
+		return m
+	}
+	if _, hasPrompt := m["prompt"]; hasPrompt {
+		return m
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch k {
+		case "messages", "continue_session", "session_scope", "resume_key", "resume_candidates",
+			"inline_safe_limit", "inline_chunk_budget", "turn_directive", "continuation_tool_catalog":
+			continue
+		default:
+			out[k] = v
+		}
+	}
+	var lines []string
+	var images []string
+	if list, ok := rawMsgs.([]map[string]any); ok {
+		for _, msg := range list {
+			role, _ := msg["role"].(string)
+			content := ""
+			switch c := msg["content"].(type) {
+			case string:
+				content = c
+			case []map[string]any:
+				var parts []string
+				for _, part := range c {
+					ptype, _ := part["type"].(string)
+					switch ptype {
+					case "text":
+						if t, ok := part["text"].(string); ok {
+							parts = append(parts, t)
+						}
+					case "image_url":
+						if img, ok := part["image_url"].(map[string]any); ok {
+							if u, ok := img["url"].(string); ok {
+								images = append(images, u)
+								parts = append(parts, "[Image]")
+							}
+						}
+					}
+				}
+				content = strings.Join(parts, "\n")
+			}
+			lines = append(lines, role+"\n| "+content)
+		}
+	}
+	prompt := strings.Join(lines, "\n\n")
+	if td, ok := m["turn_directive"].(string); ok && strings.TrimSpace(td) != "" {
+		prompt += "\n\n" + strings.TrimSpace(td)
+	}
+	if cat, ok := m["continuation_tool_catalog"].(string); ok && strings.TrimSpace(cat) != "" {
+		prompt = "Use the following tool definitions for this turn. They supersede any earlier tool catalog.\n<tools>\n" +
+			strings.TrimSpace(cat) + "\n</tools>\n\n" + prompt
+	}
+	out["prompt"] = prompt
+	if len(images) > 0 {
+		out["images"] = images
+	}
+	return out
+}
+
 func postJSON(t *testing.T, handler http.Handler, path string, payload any) *httptest.ResponseRecorder {
 	t.Helper()
+	if path == "/chat" {
+		payload = adaptLegacyWebChatPayload(payload)
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
@@ -309,26 +381,16 @@ func TestChatRejectsNativeToolsAndRemoteImages(t *testing.T) {
 
 	cases := []map[string]any{
 		{
-			"account":  fixtureAccount(),
-			"model":    "gemini-4-hydrogen",
-			"messages": []map[string]any{{"role": "user", "content": "hi"}},
-			"tools":    []map[string]any{{"type": "function", "function": map[string]any{"name": "read"}}},
+			"account": fixtureAccount(),
+			"model":   "gemini-4-hydrogen",
+			"prompt":  "hi",
+			"tools":   []map[string]any{{"type": "function", "function": map[string]any{"name": "read"}}},
 		},
 		{
 			"account": fixtureAccount(),
 			"model":   "gemini-4-hydrogen",
-			"messages": []map[string]any{
-				{"role": "tool", "tool_call_id": "call_1", "content": "ok"},
-			},
-		},
-		{
-			"account": fixtureAccount(),
-			"model":   "gemini-4-hydrogen",
-			"messages": []map[string]any{
-				{"role": "user", "content": []map[string]any{
-					{"type": "image_url", "image_url": map[string]any{"url": "https://example.invalid/pic.png"}},
-				}},
-			},
+			"prompt":  "describe image",
+			"images":  []string{"https://example.invalid/pic.png"},
 		},
 	}
 	for i, tc := range cases {
@@ -485,7 +547,6 @@ func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
 				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Alice"})
 				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
 			case 3:
-				// Branching from turn 1 (rc_1 while latest is rc_2) must set Branch=true.
 				if snap.CID != "c_1" || snap.RCID != "rc_1" || !req.Branch {
 					t.Errorf("turn 3 expected Branch=true from rc_1, got snap=%+v branch=%v", snap, req.Branch)
 				}
@@ -498,12 +559,11 @@ func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
 				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Joke"})
 				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
 			default:
-				// Different session_scope must NOT inherit user-a's conversation.
-				if snap.CID != "" {
-					t.Errorf("different user scope leaked conversation %+v", snap)
+				if snap.CID != "" || req.Branch {
+					t.Errorf("turn 4 expected fresh conversation, got snap=%+v branch=%v", snap, req.Branch)
 				}
 				if !strings.Contains(req.Prompt, "My name is Alice") {
-					t.Errorf("different user scope must send full prompt, got %q", req.Prompt)
+					t.Errorf("turn 4 expected full prompt, got %q", req.Prompt)
 				}
 				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "Isolated"})
 				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
@@ -514,26 +574,25 @@ func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
 	defer w.closeAll()
 
 	rec1 := postJSON(t, w, "/chat", map[string]any{
-		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
-		"continue_session": true, "session_scope": "user-a", "include_usage": true,
-		"messages": []map[string]any{
-			{"role": "system", "content": "Be concise."},
-			{"role": "user", "content": "My name is Alice."},
-		},
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen", "include_usage": true,
+		"prompt": "Be concise.\n\nMy name is Alice.",
 	})
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("turn 1 failed: %d %s", rec1.Code, rec1.Body.String())
 	}
+	snap1 := extractZproxySession(t, rec1.Body.String())
+	if snap1["cid"] != "c_1" || snap1["rid"] != "r_1" || snap1["rcid"] != "rc_1" || snap1["token"] != "tok_1" {
+		t.Fatalf("missing zproxy_session from turn 1: %#v", snap1)
+	}
 
+	anchor1 := map[string]any{
+		"cid": snap1["cid"], "rid": snap1["rid"], "rcid": snap1["rcid"],
+		"token": snap1["token"], "context_tokens": snap1["context_tokens"],
+	}
 	rec2 := postJSON(t, w, "/chat", map[string]any{
-		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
-		"continue_session": true, "session_scope": "user-a", "include_usage": true,
-		"messages": []map[string]any{
-			{"role": "system", "content": "Be concise."},
-			{"role": "user", "content": "My name is Alice."},
-			{"role": "assistant", "content": "Hello Alice"},
-			{"role": "user", "content": "What is my name?"},
-		},
+		"account": fixtureAccount(), "model": "gemini-4-hydrogen", "include_usage": true,
+		"session_anchor": anchor1,
+		"prompt":         "What is my name?",
 	})
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "Alice") {
 		t.Fatalf("turn 2 failed: %d %s", rec2.Code, rec2.Body.String())
@@ -541,13 +600,10 @@ func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
 
 	rec3 := postJSON(t, w, "/chat", map[string]any{
 		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
-		"continue_session": true, "session_scope": "user-a",
-		"messages": []map[string]any{
-			{"role": "system", "content": "Be concise."},
-			{"role": "user", "content": "My name is Alice."},
-			{"role": "assistant", "content": "Hello Alice"},
-			{"role": "user", "content": "Tell me a joke."},
+		"session_anchor": map[string]any{
+			"cid": "c_1", "rid": "r_1", "rcid": "rc_1", "token": "tok_1", "branch": true,
 		},
+		"prompt": "Tell me a joke.",
 	})
 	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "Joke") {
 		t.Fatalf("turn 3 branch failed: %d %s", rec3.Code, rec3.Body.String())
@@ -555,22 +611,31 @@ func TestMultiTurnContinueSessionBranchAndScopeIsolation(t *testing.T) {
 
 	rec4 := postJSON(t, w, "/chat", map[string]any{
 		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
-		"continue_session": true, "session_scope": "user-b",
-		"messages": []map[string]any{
-			{"role": "system", "content": "Be concise."},
-			{"role": "user", "content": "My name is Alice."},
-			{"role": "assistant", "content": "Hello Alice"},
-			{"role": "user", "content": "What is my name?"},
-		},
+		"prompt": "Be concise.\n\nMy name is Alice.\n\nHello Alice\n\nWhat is my name?",
 	})
 	if rec4.Code != http.StatusOK || !strings.Contains(rec4.Body.String(), "Isolated") {
-		t.Fatalf("turn 4 isolation failed: %d %s", rec4.Code, rec4.Body.String())
+		t.Fatalf("turn 4 fresh failed: %d %s", rec4.Code, rec4.Body.String())
 	}
 }
 
-func TestContinueSessionRebuildsOnLostOrModelMismatchAndDeletesTempToolsChat(t *testing.T) {
-	const xmlCall = "\x3cinvoke name=\"read\">\x3cparameter name=\"path\">a.txt\x3c/parameter>\x3c/invoke>"
-	const toolResult = "\x3ctool_response>tool result\x3c/tool_response>"
+func extractZproxySession(t *testing.T, wire string) map[string]any {
+	t.Helper()
+	for _, line := range strings.Split(wire, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) == nil {
+			if s, ok := chunk["zproxy_session"].(map[string]any); ok {
+				return s
+			}
+		}
+	}
+	t.Fatalf("missing zproxy_session frame in SSE:\n%s", wire)
+	return nil
+}
+
+func TestContinueSessionStaleReturns409AndDeletesTempToolsChat(t *testing.T) {
 	calls := 0
 	fake := &fakeWebClient{
 		email: "alice@example.test",
@@ -588,29 +653,13 @@ func TestContinueSessionRebuildsOnLostOrModelMismatchAndDeletesTempToolsChat(t *
 					req.OnSession(next)
 				}
 				_ = emit(gemini.Event{Kind: gemini.EventSession, Session: next})
-				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "```xml\n" + xmlCall + "\n```"})
+				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "turn1-ok"})
 				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
 			case 2:
-				// Simulate 1050 model mismatch when continuing c_temp_1 with another model.
 				if req.Conversation.Snapshot().CID != "c_temp_1" {
-					t.Errorf("call 2 expected continuation via bound alias key on c_temp_1, got %+v", req.Conversation.Snapshot())
+					t.Errorf("call 2 expected continuation on c_temp_1, got %+v", req.Conversation.Snapshot())
 				}
 				return &gemini.ProtocolError{HTTPStatus: 400, Code: 1050, Message: "model mismatch (1050)"}
-			case 3:
-				// Transparent fallback must rebuild as fresh conversation with full prompt.
-				if req.Conversation.Snapshot().CID != "" {
-					t.Errorf("call 3 fallback must start fresh CID, got %+v", req.Conversation.Snapshot())
-				}
-				if !strings.Contains(req.Prompt, "Initial user turn") || !strings.Contains(req.Prompt, "tool result") {
-					t.Errorf("call 3 fallback must include full conversation history, got %q", req.Prompt)
-				}
-				next := gemini.ConversationSnapshot{CID: "c_temp_2", RID: "r_2", RCID: "rc_2", Token: "tok_2", Turns: 1, Saved: true}
-				req.Conversation.Update(next)
-				if req.OnSession != nil {
-					req.OnSession(next)
-				}
-				_ = emit(gemini.Event{Kind: gemini.EventText, Operation: gemini.SnapshotAppend, Delta: "REBUILT_OK"})
-				return emit(gemini.Event{Kind: gemini.EventDone, FinishReason: gemini.FinishStop})
 			default:
 				t.Fatalf("unexpected stream call %d", calls)
 				return nil
@@ -622,44 +671,32 @@ func TestContinueSessionRebuildsOnLostOrModelMismatchAndDeletesTempToolsChat(t *
 	// Turn 1 with ClientTools=true -> creates saved temporary chat c_temp_1.
 	rec1 := postJSON(t, w, "/chat", map[string]any{
 		"account": fixtureAccount(), "model": "gemini-4-hydrogen",
-		"continue_session": true, "session_scope": "u1", "client_tools": true,
-		"messages": []map[string]any{{"role": "user", "content": "Initial user turn"}},
+		"client_tools": true, "prompt": "Initial user turn",
 	})
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("turn 1 failed: %d %s", rec1.Code, rec1.Body.String())
 	}
-	turnID := extractSSEID(t, rec1.Body.String())
-	if turnID == "" {
-		t.Fatal("missing response id in SSE")
+	snap1 := extractZproxySession(t, rec1.Body.String())
+	anchor1 := map[string]any{
+		"cid": snap1["cid"], "rid": snap1["rid"], "rcid": snap1["rcid"],
+		"token": snap1["token"], "context_tokens": snap1["context_tokens"],
 	}
 
-	// Bind canonical XML alias key (different from raw fenced markdown emitted on turn 1).
-	bindRec := postJSON(t, w, "/bind-session", map[string]any{
-		"turnId": turnID, "handle": "acct-handle-1", "sessionScope": "u1", "key": "canonical-xml-key-1",
-	})
-	if bindRec.Code != http.StatusOK || !strings.Contains(bindRec.Body.String(), `"bound":true`) {
-		t.Fatalf("bind-session failed: %d %s", bindRec.Code, bindRec.Body.String())
-	}
-
-	// Turn 2 resumes via resume_key, hits 1050, transparently rebuilds full prompt -> REBUILT_OK.
+	// Turn 2 continues via session_anchor, hits 1050 -> 409 session_stale so JS evicts Trie node and retries fresh.
 	rec2 := postJSON(t, w, "/chat", map[string]any{
 		"account": fixtureAccount(), "model": "gemini-4-carbon",
-		"continue_session": true, "session_scope": "u1", "client_tools": true,
-		"resume_key": "canonical-xml-key-1",
-		"messages": []map[string]any{
-			{"role": "user", "content": "Initial user turn"},
-			{"role": "assistant", "content": xmlCall},
-			{"role": "user", "content": toolResult},
-		},
+		"client_tools":   true,
+		"session_anchor": anchor1,
+		"prompt":         "follow up",
 	})
-	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "REBUILT_OK") {
-		t.Fatalf("turn 2 rebuild failed: %d %s", rec2.Code, rec2.Body.String())
+	if rec2.Code != http.StatusConflict || !strings.Contains(rec2.Body.String(), "session_stale") {
+		t.Fatalf("turn 2 expected 409 session_stale, got %d %s", rec2.Code, rec2.Body.String())
 	}
 
-	// Closing the worker must clean up all tracked temporary saved chats.
+	// Closing the worker must clean up tracked temporary saved chats.
 	w.closeAll()
-	if len(fake.deletedCIDs) != 2 {
-		t.Fatalf("expected 2 temporary chats deleted on shutdown, got %v", fake.deletedCIDs)
+	if len(fake.deletedCIDs) != 1 || fake.deletedCIDs[0] != "c_temp_1" {
+		t.Fatalf("expected temporary chat c_temp_1 deleted on shutdown, got %v", fake.deletedCIDs)
 	}
 }
 
@@ -713,12 +750,4 @@ func TestAccountConcurrencyReachesTheUpstreamClient(t *testing.T) {
 	}
 }
 
-// jsonMessage builds one chat message with a JSON string content field.
-func jsonMessage(t *testing.T, role, content string) chatMessage {
-	t.Helper()
-	raw, err := json.Marshal(content)
-	if err != nil {
-		t.Fatalf("marshal content: %v", err)
-	}
-	return chatMessage{Role: role, Content: raw}
-}
+

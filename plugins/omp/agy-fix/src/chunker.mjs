@@ -10,107 +10,39 @@
 //   message with toolCall blocks stays grouped with its following toolResult(s)
 //   unless that single group exceeds `maxChunkBytes`.
 
-export const REPLAY_SAFE_LIMIT = 140_000;
-export const CHUNK_BUDGET = 135_000;
-const MIN_CHUNK_BUDGET = 8_192;
+import {
+	PUG_REPLAY_SEMANTIC_NOTE,
+	collectToolCallNameMap,
+	renderPugMessages,
+} from "../../lib/pug-replay.mjs";
+import {
+	CHECKPOINT_CLOSE,
+	CHUNK_BUDGET,
+	DEFAULT_CHECKPOINT_HEADER,
+	MIN_CHUNK_BUDGET,
+	REPLAY_SAFE_LIMIT,
+	blockTextBytes,
+	blocksTotalBytes,
+	defaultStableStringify,
+	isInputMessage,
+	splitLargeBlocks,
+	splitOversizedText,
+	splitPromptBlocks,
+} from "../../lib/replay-chunker.mjs";
 
-export const DEFAULT_CHECKPOINT_HEADER = `<conversation-checkpoint>
-The following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from the new input after this checkpoint.
-`;
-
-export const CHECKPOINT_CLOSE = "</conversation-checkpoint>";
-
-export function defaultStableStringify(value) {
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (Array.isArray(value)) return `[${value.map((item) => defaultStableStringify(item)).join(",")}]`;
-	const keys = Object.keys(value).sort();
-	const pairs = [];
-	for (const key of keys) {
-		const entry = value[key];
-		if (entry === undefined) continue;
-		pairs.push(`${JSON.stringify(key)}:${defaultStableStringify(entry)}`);
-	}
-	return `{${pairs.join(",")}}`;
-}
-
-export function isInputMessage(message) {
-	return message?.role === "user" || message?.role === "developer";
-}
-
-export function blockTextBytes(block) {
-	if (!block || block.type !== "text" || typeof block.text !== "string") return 0;
-	return Buffer.byteLength(block.text, "utf8") + 2;
-}
-
-export function blocksTotalBytes(blocks) {
-	let total = 0;
-	if (!Array.isArray(blocks)) return 0;
-	for (const block of blocks) total += blockTextBytes(block);
-	return total;
-}
-
-/**
- * Split a UTF-8 string into pieces each fitting within `maxBytes` (including the
- * +2 framing byte budget used by omp's `replayPrompt`), never splitting inside
- * a UTF-16 surrogate pair and preferring newline boundaries when available.
- */
-export function splitOversizedText(text, maxBytes) {
-	const limit = Math.max(256, maxBytes);
-	if (Buffer.byteLength(text, "utf8") + 2 <= limit) return [text];
-
-	const pieces = [];
-	let start = 0;
-	const len = text.length;
-	while (start < len) {
-		if (Buffer.byteLength(text.slice(start), "utf8") + 2 <= limit) {
-			pieces.push(text.slice(start));
-			break;
-		}
-		// Binary search the largest UTF-16 index `end` whose UTF-8 byte length + 2 <= limit.
-		let low = start + 1;
-		let high = Math.min(len, start + limit);
-		while (low < high) {
-			const mid = Math.ceil((low + high) / 2);
-			if (Buffer.byteLength(text.slice(start, mid), "utf8") + 2 <= limit) {
-				low = mid;
-			} else {
-				high = mid - 1;
-			}
-		}
-		let end = low;
-		// Avoid splitting a UTF-16 surrogate pair.
-		if (end > start + 1 && end < len) {
-			const prevCode = text.charCodeAt(end - 1);
-			if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-				end -= 1;
-			}
-		}
-		// Prefer a newline near the end of the slice (last 20%) for cleaner boundaries.
-		const nlFloor = start + Math.floor((end - start) * 0.8);
-		const nlPos = text.lastIndexOf("\n", end - 1);
-		if (nlPos >= nlFloor) {
-			end = nlPos + 1;
-		}
-		if (end <= start) end = Math.min(len, start + 1);
-		pieces.push(text.slice(start, end));
-		start = end;
-	}
-	return pieces;
-}
-
-function splitLargeBlocks(blocks, maxBytes) {
-	const out = [];
-	for (const block of blocks) {
-		if (!block || block.type !== "text" || blockTextBytes(block) <= maxBytes) {
-			out.push(block);
-			continue;
-		}
-		for (const piece of splitOversizedText(block.text, maxBytes)) {
-			out.push({ type: "text", text: piece });
-		}
-	}
-	return out;
-}
+export {
+	CHECKPOINT_CLOSE,
+	CHUNK_BUDGET,
+	DEFAULT_CHECKPOINT_HEADER,
+	PUG_REPLAY_SEMANTIC_NOTE,
+	REPLAY_SAFE_LIMIT,
+	blockTextBytes,
+	blocksTotalBytes,
+	defaultStableStringify,
+	isInputMessage,
+	splitOversizedText,
+	splitPromptBlocks,
+};
 
 const BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
 
@@ -140,39 +72,43 @@ function renderContentBlocks(content) {
 	return out;
 }
 
-export function renderHistoryMessageBlocks(message, stableStringify = defaultStableStringify) {
-	const tag = message.role === "toolResult" ? "tool_result" : message.role;
-	const attrs =
-		message.role === "toolResult"
-			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-			: "";
-	const blocks = [{ type: "text", text: `<${tag}${attrs}>` }];
-	if (typeof message.content === "string") {
-		blocks.push({ type: "text", text: message.content });
-	} else if (Array.isArray(message.content)) {
+function extractImageBlocks(messages) {
+	const images = [];
+	for (const message of messages) {
+		if (!Array.isArray(message?.content)) continue;
 		for (const part of message.content) {
-			if (!part || typeof part !== "object") continue;
-			switch (part.type) {
-				case "text":
-					if (typeof part.text === "string") blocks.push({ type: "text", text: part.text });
-					break;
-				case "image":
-					if (isValidImagePart(part)) blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-					break;
-				case "thinking":
-					if (typeof part.thinking === "string") blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-					break;
-				case "toolCall":
-					blocks.push({
-						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringify(part.arguments)}</tool_call>`,
-					});
-					break;
+			if (isValidImagePart(part)) {
+				images.push({ type: "image", data: part.data, mimeType: part.mimeType });
 			}
 		}
 	}
-	blocks.push({ type: "text", text: `</${tag}>` });
+	return images;
+}
+
+export function renderDialectGroupBlocks(
+	group,
+	{ toolNameMap = null, isFirst = false, isLast = false } = {},
+) {
+	const list = Array.isArray(group) ? group : [];
+	if (list.length === 0) return [];
+	const rendered = renderPugMessages(list, {
+		toolNameMap,
+		includeHeader: isFirst,
+		includeFooter: isLast,
+	});
+	const text = rendered.length > 0 && !isFirst ? `\n\n${rendered}` : rendered;
+	const blocks = [];
+	if (text.length > 0) blocks.push({ type: "text", text });
+	blocks.push(...extractImageBlocks(list));
 	return blocks;
+}
+
+export function renderHistoryMessageBlocks(message, _stableStringify = defaultStableStringify, options = {}) {
+	return renderDialectGroupBlocks([message], {
+		toolNameMap: options?.toolNameMap ?? null,
+		isFirst: Boolean(options?.isFirst),
+		isLast: Boolean(options?.isLast),
+	});
 }
 
 /**
@@ -223,8 +159,6 @@ export function buildReplayChunks(
 		maxChunkBytes = CHUNK_BUDGET,
 		safeSingleLimit = REPLAY_SAFE_LIMIT,
 		leadingBytes = 0,
-		headerText = DEFAULT_CHECKPOINT_HEADER,
-		stableStringify = defaultStableStringify,
 	} = {},
 ) {
 	const list = Array.isArray(messages) ? messages : [];
@@ -233,16 +167,23 @@ export function buildReplayChunks(
 
 	const history = list.slice(0, split);
 	const trailing = list.slice(split);
+	const hasReplay = history.length > 0;
 
 	const units = [];
-	if (history.length > 0) {
-		const headerBlock = { type: "text", text: headerText };
+	if (hasReplay) {
+		const toolNameMap = collectToolCallNameMap(history);
 		const groups = groupAtomicTurns(history);
 		for (let idx = 0; idx < groups.length; idx += 1) {
-			const groupBlocks = groups[idx].flatMap((msg) => renderHistoryMessageBlocks(msg, stableStringify));
-			units.push(idx === 0 ? [headerBlock, ...groupBlocks] : groupBlocks);
+			const groupBlocks = renderDialectGroupBlocks(groups[idx], {
+				toolNameMap,
+				isFirst: idx === 0,
+				isLast: false,
+			});
+			if (groupBlocks.length > 0) units.push(groupBlocks);
 		}
-		units.push([{ type: "text", text: CHECKPOINT_CLOSE }]);
+		// Keep semantic note in its own trailing unit so prefix chunks remain
+		// byte-identical regardless of how many turns follow.
+		units.push([{ type: "text", text: `\n\n${PUG_REPLAY_SEMANTIC_NOTE}` }]);
 	}
 	for (const message of trailing) {
 		const blocks = renderContentBlocks(message.content);
@@ -254,6 +195,7 @@ export function buildReplayChunks(
 	if (leadingBytes + rawBytes <= safeSingleLimit) {
 		return {
 			chunked: false,
+			hasReplay,
 			prefixChunks: [],
 			finalBlocks: allBlocks,
 			totalBytes: rawBytes,
@@ -318,6 +260,7 @@ export function buildReplayChunks(
 	if (chunks.length <= 1) {
 		return {
 			chunked: false,
+			hasReplay,
 			prefixChunks: [],
 			finalBlocks: chunks[0] ?? [],
 			totalBytes: rawBytes,
@@ -326,54 +269,11 @@ export function buildReplayChunks(
 
 	return {
 		chunked: true,
+		hasReplay,
 		prefixChunks: chunks.slice(0, -1),
 		finalBlocks: chunks[chunks.length - 1],
 		totalBytes: rawBytes,
 	};
 }
 
-/**
- * Split an arbitrary array of ACP ContentBlocks into chunks <= `maxChunkBytes`
- * (used as a safety net when a non-replay prompt + demoted system prompt
- * exceeds `REPLAY_SAFE_LIMIT`).
- */
-export function splitPromptBlocks(blocks, maxChunkBytes = CHUNK_BUDGET) {
-	const list = Array.isArray(blocks) ? blocks : [];
-	const budget = Math.max(MIN_CHUNK_BUDGET, maxChunkBytes);
-	const totalBytes = blocksTotalBytes(list);
-	if (totalBytes <= budget) {
-		return { chunked: false, prefixChunks: [], finalBlocks: list, totalBytes };
-	}
-
-	const chunks = [];
-	let current = [];
-	let currentBytes = 0;
-
-	const flush = () => {
-		if (current.length > 0) {
-			chunks.push(current);
-			current = [];
-			currentBytes = 0;
-		}
-	};
-
-	for (const block of splitLargeBlocks(list, budget)) {
-		const bytes = blockTextBytes(block);
-		if (currentBytes + bytes > budget && current.length > 0) {
-			flush();
-		}
-		current.push(block);
-		currentBytes += bytes;
-	}
-	flush();
-
-	if (chunks.length <= 1) {
-		return { chunked: false, prefixChunks: [], finalBlocks: chunks[0] ?? [], totalBytes };
-	}
-	return {
-		chunked: true,
-		prefixChunks: chunks.slice(0, -1),
-		finalBlocks: chunks[chunks.length - 1],
-		totalBytes,
-	};
-}
+// `splitPromptBlocks` is re-exported from `../../lib/replay-chunker.mjs`.

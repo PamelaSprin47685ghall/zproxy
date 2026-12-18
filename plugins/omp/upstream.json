@@ -26,6 +26,9 @@
   "geminiWeb2api": {
     "repository": "https://github.com/Mag1cFall/Gemini-Web2API.git"
   },
+  "geminiDesktopLinux": {
+    "repository": "https://github.com/KyongSik-Yoon/gemini-desktop-linux.git"
+  },
   "go": {
     "downloadIndex": "https://go.dev/dl/?mode=json"
   },

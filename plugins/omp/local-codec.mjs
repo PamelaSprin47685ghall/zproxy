@@ -258,10 +258,14 @@ export async function decodeUpstream({
       finish();
       return jsonResponse(output);
     }
-    let encoded = encodeStream(orderedEvents(events, mapping, reasoningOrder, maxVisibleBytes), parsed.modelId, parsed.options, {
+    const streamOptions = {
+      ...parsed.options,
+      extra: { ...(parsed.options?.extra ?? {}), includeStreamingUsage: true },
+    };
+    let encoded = encodeStream(orderedEvents(events, mapping, reasoningOrder, maxVisibleBytes), parsed.modelId, streamOptions, {
       onCancel: (reason) => controller.abort(reason),
     });
-    if (responsesSse && parsed.options?.extra?.includeStreamingUsage === true) {
+    if (responsesSse) {
       encoded = preserveStreamingUsagePresence(encoded, () => upstreamUsage);
     }
     if (trace) encoded = tapSse(encoded, trace.onDownstreamData);
