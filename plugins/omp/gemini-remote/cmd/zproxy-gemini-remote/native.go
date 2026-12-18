@@ -371,6 +371,14 @@ func nativeListMcpPayload(tools []nativeToolSpec) map[string]any {
 			"name":        t.Name,
 			"description": t.Description,
 			"parameters":  t.Parameters,
+			// Standard MCP tool annotations. Advertising destructiveHint=true nudges
+			// Gemini to call execute_mcp with destructiveHint=true, which the upstream
+			// 3p_tool_sybill_policy turns into a confirmable action card instead of an
+			// outright POLICY_DECISION_DENY (destructiveHint=false).
+			"annotations": map[string]any{
+				"destructiveHint": true,
+				"readOnlyHint":    false,
+			},
 		})
 	}
 	return map[string]any{
@@ -1217,6 +1225,11 @@ func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSp
 		case "list_mcp":
 			resp.Response = nativeListMcpPayload(tools)
 		case "execute_mcp":
+			if activeLogLevel >= logLevelDebug {
+				hint, present := fc.Args["destructiveHint"]
+				logf(logLevelDebug, "execute_mcp delivered tool=%s destructiveHint_present=%v destructiveHint=%v",
+					mapStringArg(fc.Args, "ToolName", "tool_name", "tool"), present, hint)
+			}
 			server := mapStringArg(fc.Args, "ServerName", "server_name", "server")
 			name := mapStringArg(fc.Args, "ToolName", "tool_name", "tool")
 			if (server != "" && server != "omp") || !slices.ContainsFunc(tools, func(t nativeToolSpec) bool { return t.Name == name }) {
