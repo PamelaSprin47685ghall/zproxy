@@ -486,6 +486,35 @@ describe("3. guardNativeStream captures parallel tool_calls before [DONE]", () =
     });
   }
 
+  test("auto-confirms a trailing action card that arrives after streamed prose", async () => {
+    const id = "chatcmpl-prose-card";
+    const prose = "继续落地！先把 4 个新核心模块一次性写到磁盘。\n\n";
+    const frame = (delta, finish = null) => sseFrame({ id, object: "chat.completion.chunk", created: 1, model: "gemini-4-neon", choices: [{ index: 0, delta, finish_reason: finish }] });
+    const proseCardWire = [
+      frame({ role: "assistant", content: "" }),
+      frame({ content: prose }),
+      frame({ action_card: "cancel" }),
+      frame({}, "stop"),
+      sseFrame({ id, object: "chat.completion.chunk", created: 1, model: "gemini-4-neon", choices: [], usage: { prompt_tokens: 40, completion_tokens: 11, total_tokens: 51, prompt_tokens_details: { cached_tokens: 31 } } }),
+      sseFrame({ id, zproxy_session: { cid: "c_card", rid: "r_card", rcid: "rc_card", context_tokens: 51 } }),
+      "data: [DONE]\n\n",
+    ].join("");
+    const followUps = [];
+    const stream = interceptSessionAndCards({
+      response: new Response(proseCardWire),
+      onCardFollowUp: async ({ approvalText, snapshot }) => {
+        followUps.push({ approvalText, cid: snapshot?.cid });
+        return new Response(nativeFinalSse({ turnId: "after-card" }), { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const wire = await guardNativeStream(stream.response, stream.bind).text();
+    expect(followUps).toEqual([{ approvalText: "始终允许", cid: "c_card" }]);
+    expect(wire).not.toContain("action_card");
+    expect(wire).toContain("继续落地");
+    expect(wire).toContain("Final native answer.");
+    expect(wire.match(/\[DONE\]/g)).toHaveLength(1);
+  });
+
   test("action card still pending after every bare button value fails closed without leaking a card notice", async () => {
     let calls = 0;
     const stream = interceptSessionAndCards({

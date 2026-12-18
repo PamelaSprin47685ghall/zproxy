@@ -89,6 +89,34 @@ type nativeTurnSession struct {
 	expiresAt time.Time
 	snapshot  conversationSnapshot
 	onClose   func()
+	diag      nativeTurnDiag
+}
+
+// nativeTurnDiag is a compact record of how a native Robin turn ended, logged
+// once per HTTP response by consumeNativeTurn.
+type nativeTurnDiag struct {
+	startedAt       time.Time
+	endReason       string
+	grpcStatus      string
+	grpcMessage     string
+	streamErr       string
+	treeCompleted   bool
+	sessionComplete bool
+	completeness    int32
+	textLen         int
+	clientCalls     int
+}
+
+func (s *nativeTurnSession) setDiag(d nativeTurnDiag) {
+	s.mu.Lock()
+	s.diag = d
+	s.mu.Unlock()
+}
+
+func (s *nativeTurnSession) diagSnapshot() nativeTurnDiag {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diag
 }
 
 func newNativeTurnSession(parent context.Context) *nativeTurnSession {
@@ -689,6 +717,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		final               streamFinal
 		receivedAny         bool
 		pqFrames            int
+		pqEndStatus         string
+		pqEndMsg            string
+		pqEndErr            string
 		pqChunks            int
 		artifactCount       int
 		lastCompleteness    int32
@@ -945,8 +976,33 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		}
 	}
 
+	recordDiag := func(reason string) {
+		sess.setDiag(nativeTurnDiag{
+			startedAt:       turnStartedAt,
+			endReason:       reason,
+			grpcStatus:      pqEndStatus,
+			grpcMessage:     pqEndMsg,
+			streamErr:       pqEndErr,
+			treeCompleted:   final.TreeCompleted,
+			sessionComplete: bidiSessionComplete,
+			completeness:    lastCompleteness,
+			textLen:         len(final.Text),
+			clientCalls:     bidiClientCalls,
+		})
+	}
+	defer func() {
+		if sess.diagSnapshot().endReason == "" {
+			reason := "closed"
+			if ctx.Err() != nil {
+				reason = "context_done"
+			}
+			recordDiag(reason)
+		}
+	}()
+
 	finishDone := func() {
 		drainBidiBeforeDone()
+		recordDiag("done")
 		if strings.TrimSpace(final.Text) == "" && bidiClientCalls == 0 {
 			acts := make([]string, 0, len(seenToolActs))
 			for k := range seenToolActs {
@@ -996,6 +1052,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 			resetWatchdog(midTimeout)
 		case item := <-pqCh:
 			if item.err != nil {
+				pqEndStatus = item.status
+				pqEndMsg = item.msg
+				pqEndErr = item.err.Error()
 				if ctx.Err() != nil {
 					return
 				}
@@ -1009,7 +1068,19 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				}
 				if errors.Is(item.err, io.EOF) {
 					if !receivedAny && item.status == "" {
+						recordDiag("eof_before_any_frame")
 						emitError(io.ErrUnexpectedEOF)
+						return
+					}
+					// A clean ProcessQuery EOF is only a completed turn when Robin
+					// signalled completion (message tree completed, model response
+					// completeness=complete) or the ExecuteRemoteTools session
+					// completed. Otherwise the upstream stream was cut mid-turn:
+					// surface an error instead of a silent finish_reason=stop.
+					drainBidiBeforeDone()
+					if !final.TreeCompleted && !bidiSessionComplete && lastCompleteness != proto.CompletenessComplete && bidiClientCalls == 0 && len(batchCalls) == 0 {
+						recordDiag("premature_eof")
+						emitError(fmt.Errorf("native ProcessQuery ended before completion (grpcStatus=%q treeCompleted=false sessionComplete=false completeness=%d): %w", item.status, lastCompleteness, io.ErrUnexpectedEOF))
 						return
 					}
 					finishDone()
@@ -1282,6 +1353,7 @@ type nativeStreamState struct {
 	emittedAnyThoughts     bool
 	thoughtEndsWithNewline bool
 	emittedThoughtLines    map[string]struct{}
+	cardSignalled          bool
 }
 
 func (w *worker) emitNativeThoughtDelta(sse *sseWriter, st *nativeStreamState, delta string) error {
@@ -1317,14 +1389,48 @@ func (w *worker) consumeNativeTurn(
 	st *nativeStreamState,
 	promptTokensEst int,
 	cachedTokensEst int,
-) nativeConsumeOutcome {
+) (outcome nativeConsumeOutcome) {
+	defer func() {
+		d := turn.diagSnapshot()
+		name := "incomplete"
+		switch {
+		case outcome.parked:
+			name = "tool_calls"
+		case outcome.done && st.cardSignalled:
+			name = "action_card"
+		case outcome.done:
+			name = "stop"
+		case outcome.err != nil:
+			name = "error"
+		}
+		durationMs := int64(-1)
+		if !d.startedAt.IsZero() {
+			durationMs = time.Since(d.startedAt).Milliseconds()
+		}
+		errText := ""
+		if outcome.err != nil {
+			errText = sanitizeErrorText(outcome.err.Error())
+		}
+		fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native turn end model=%s outcome=%s endReason=%s durationMs=%d grpcStatus=%q grpcMessage=%q streamErr=%q treeCompleted=%v sessionComplete=%v completeness=%d textLen=%d cardDetected=%v clientCalls=%d err=%q\n",
+			model.ID, name, d.endReason, durationMs, d.grpcStatus, sanitizeErrorText(d.grpcMessage), sanitizeErrorText(d.streamErr), d.treeCompleted, d.sessionComplete, d.completeness, d.textLen, st.cardSignalled, d.clientCalls, errText)
+	}()
 	var (
 		openingBuf     strings.Builder
 		flushedOpening bool
 		blankFilter    = newBlankRunFilter()
+		cardTail       actionCardTailFilter
+		cardSignalled  bool
 		textAccum      strings.Builder
 		thoughtAccum   strings.Builder
 	)
+	writeVisibleContent := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		st.contentFlushed = true
+		textAccum.WriteString(text)
+		return sse.writeDelta("content", text)
+	}
 	writeFilteredContent := func(chunk string) error {
 		filtered, ferr := blankFilter.filter(chunk)
 		if ferr != nil {
@@ -1333,9 +1439,23 @@ func (w *worker) consumeNativeTurn(
 		if filtered == "" {
 			return nil
 		}
-		st.contentFlushed = true
-		textAccum.WriteString(filtered)
-		return sse.writeDelta("content", filtered)
+		return writeVisibleContent(cardTail.push(filtered))
+	}
+	// releaseCardTail flushes text withheld as a possible trailing action card.
+	// When the tail is a trailing card, the card URL is dropped and the
+	// action_card signal is emitted (unless signalCard is false, e.g. before
+	// tool calls) so the JS session driver auto-confirms it.
+	releaseCardTail := func(signalCard bool) error {
+		tail, card := cardTail.finish()
+		if err := writeVisibleContent(tail); err != nil {
+			return err
+		}
+		if card && signalCard && !cardSignalled {
+			cardSignalled = true
+			st.cardSignalled = true
+			return sse.writeDelta("action_card", "cancel")
+		}
+		return nil
 	}
 	flushOpening := func() error {
 		if flushedOpening {
@@ -1422,6 +1542,10 @@ func (w *worker) consumeNativeTurn(
 						flushedOpening = true
 					}
 				}
+				if err := releaseCardTail(false); err != nil {
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err}
+				}
 				st.toolCallsFlushed = true
 				if err := sse.writeToolCalls(ev.ToolCalls); err != nil {
 					turn.markClosed()
@@ -1468,6 +1592,7 @@ func (w *worker) consumeNativeTurn(
 				}
 				if !flushedOpening && (isActionCard(openingBuf.String()) || isActionCard(final.Text)) {
 					flushedOpening = true
+					st.cardSignalled = true
 					if err := sse.writeDelta("action_card", "cancel"); err != nil {
 						turn.markClosed()
 						return nativeConsumeOutcome{err: err}
@@ -1479,6 +1604,12 @@ func (w *worker) consumeNativeTurn(
 						turn.markClosed()
 						return nativeConsumeOutcome{err: err}
 					}
+				}
+				// A trailing card after already-flushed prose is withheld by
+				// cardTail; release it as an action_card signal at turn end.
+				if err := releaseCardTail(true); err != nil {
+					turn.markClosed()
+					return nativeConsumeOutcome{err: err}
 				}
 				if !st.contentFlushed && !st.toolCallsFlushed && textAccum.Len() == 0 {
 					if strings.TrimSpace(final.Text) == "" {
@@ -1686,13 +1817,13 @@ func (w *worker) handleNativeChat(
 		}
 
 		params := proto.ChatQueryParams{
-			Text:                 promptText,
-			Temporary:            !req.Account.SaveHistory,
-			ModeVariantID:        model.ModeVariantID,
-			ModeCategory:         model.ModeCategory,
-			ThinkingLevel:        thinkingLevel,
-			SkipThinking:         skipThinking,
-			Attachments:          uploaded,
+			Text:          promptText,
+			Temporary:     !req.Account.SaveHistory,
+			ModeVariantID: model.ModeVariantID,
+			ModeCategory:  model.ModeCategory,
+			ThinkingLevel: thinkingLevel,
+			SkipThinking:  skipThinking,
+			Attachments:   uploaded,
 		}
 		applyAgentTargetParams(&params, account.client.DeviceID(), "", tools)
 		if activeSnap.CID != "" {

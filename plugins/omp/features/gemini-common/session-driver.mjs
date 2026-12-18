@@ -776,7 +776,9 @@ export function interceptSessionAndCards({
           if (value?.id) publicId ??= value.id;
 
           if (delta?.action_card === "approve" || delta?.action_card === "cancel") {
-            if (visible || stopped || card) throw new Error("Invalid Gemini action card sequence.");
+            // A card may follow already-streamed prose (trailing action card);
+            // only a repeated card or a card after the finish chunk is invalid.
+            if (stopped || card) throw new Error("Invalid Gemini action card sequence.");
             card = true;
             continue;
           }

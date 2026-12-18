@@ -649,7 +649,15 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		flushedOpening := false
 		blankFilter := newBlankRunFilter()
 		var loopGuard invokeLoopGuard
+		var cardTail actionCardTailFilter
 
+		writeVisibleContent := func(text string) error {
+			if text == "" {
+				return nil
+			}
+			contentFlushed = true
+			return sse.writeDelta("content", text)
+		}
 		writeFilteredContent := func(chunk string) error {
 			filtered, ferr := blankFilter.filter(chunk)
 			if ferr != nil {
@@ -658,8 +666,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			if filtered == "" {
 				return nil
 			}
-			contentFlushed = true
-			return sse.writeDelta("content", filtered)
+			return writeVisibleContent(cardTail.push(filtered))
 		}
 
 		flushOpening := func() error {
@@ -770,6 +777,18 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			// Ensure any short final response that never exceeded openingHoldBytes is flushed.
 			if !flushedOpening && openingBuf.Len() > 0 {
 				if err := flushOpening(); err != nil {
+					return
+				}
+			}
+			// Release text withheld as a possible trailing action card. A
+			// trailing card after prose becomes the action_card signal so the
+			// JS session driver auto-confirms it instead of leaking the URL.
+			tail, trailingCard := cardTail.finish()
+			if err := writeVisibleContent(tail); err != nil {
+				return
+			}
+			if trailingCard {
+				if err := sse.writeDelta("action_card", "cancel"); err != nil {
 					return
 				}
 			}

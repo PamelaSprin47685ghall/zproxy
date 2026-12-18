@@ -266,3 +266,122 @@ func (g *invokeLoopGuard) feed(delta string) bool {
 		}
 	}
 }
+
+// Action cards may also arrive after visible prose, e.g.
+//
+//	<prose>\n\nhttp://googleusercontent.com/action_card_content/<id>
+//
+// and the URL can be split across streamed deltas. Trailing detection treats a
+// card as a standalone token that starts the text or follows whitespace and
+// runs to the end of the text, so a URL quoted inside a sentence is left alone.
+var trailingActionCardPattern = regexp.MustCompile(`(?i)(?:^|\s)((?:https?://)?googleusercontent\.com/action_card_content/[a-z0-9-]+)\s*$`)
+
+var actionCardURLPrefixes = []string{
+	"http://googleusercontent.com/action_card_content/",
+	"https://googleusercontent.com/action_card_content/",
+	"googleusercontent.com/action_card_content/",
+}
+
+func isActionCardIDByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+func isASCIISpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// trailingActionCardStart returns the byte offset where the trailing action card
+// token (including the whitespace that separates it from preceding prose)
+// begins, or -1 when text does not end with a standalone action card.
+func trailingActionCardStart(text string) int {
+	loc := trailingActionCardPattern.FindStringSubmatchIndex(text)
+	if loc == nil {
+		return -1
+	}
+	start := loc[2]
+	for start > 0 && isASCIISpaceByte(text[start-1]) {
+		start--
+	}
+	return start
+}
+
+// couldBecomeTrailingActionCard reports whether suffix, which begins at the
+// start of text or right after whitespace, may still grow into a trailing
+// standalone action card.
+func couldBecomeTrailingActionCard(suffix string) bool {
+	i := 0
+	for i < len(suffix) && isASCIISpaceByte(suffix[i]) {
+		i++
+	}
+	rest := strings.ToLower(suffix[i:])
+	if rest == "" {
+		return true
+	}
+	for _, p := range actionCardURLPrefixes {
+		if len(rest) < len(p) {
+			if strings.HasPrefix(p, rest) {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(rest, p) {
+			continue
+		}
+		j := len(p)
+		for j < len(rest) && isActionCardIDByte(rest[j]) {
+			j++
+		}
+		for j < len(rest) && isASCIISpaceByte(rest[j]) {
+			j++
+		}
+		if j == len(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// actionCardTailFilter withholds the shortest suffix of streamed content that
+// could still become a trailing action card, so a card URL is never forwarded
+// to the caller before the turn ends. finish releases the held tail, dropping
+// it when it is a trailing action card.
+type actionCardTailFilter struct {
+	pending  strings.Builder
+	detected bool
+}
+
+func (f *actionCardTailFilter) push(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	f.pending.WriteString(delta)
+	s := f.pending.String()
+	hold := 0
+	for i := 0; i < len(s); i++ {
+		if i > 0 && !isASCIISpaceByte(s[i-1]) {
+			continue
+		}
+		if couldBecomeTrailingActionCard(s[i:]) {
+			hold = len(s) - i
+			break
+		}
+	}
+	out := s[:len(s)-hold]
+	tail := s[len(s)-hold:]
+	f.pending.Reset()
+	f.pending.WriteString(tail)
+	return out
+}
+
+// finish returns the held tail that is safe to emit and whether a trailing
+// action card was withheld. Leading-card responses (handled by isActionCard)
+// are reported as card only when prose precedes the card as well.
+func (f *actionCardTailFilter) finish() (string, bool) {
+	s := f.pending.String()
+	f.pending.Reset()
+	if start := trailingActionCardStart(s); start >= 0 {
+		f.detected = true
+		return s[:start], true
+	}
+	return s, false
+}
