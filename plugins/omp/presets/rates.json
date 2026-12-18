@@ -213,6 +213,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价"
     },
+    "antigravity-cli/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价"
+    },
     "antigravity-cli/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -262,6 +269,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价（Antigravity CLI XML 工具模式）"
     },
+    "agy-xml/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI XML 工具模式）"
+    },
     "agy-xml/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -305,6 +319,13 @@
       "basis": "Google Gemini API 标准参考价（Antigravity CLI 原生工具模式）"
     },
     "agy-native/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（Antigravity CLI 原生工具模式）"
+    },
+    "agy-native/gemini-helium": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
@@ -416,6 +437,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价（消费者客户端通道非实际账单）"
     },
+    "gemini-remote/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端通道非实际账单）"
+    },
     "gemini-remote/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -444,6 +472,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
     },
+    "gemini-native/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
     "gemini-native/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -452,6 +487,13 @@
       "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端原生模式非实际账单）"
     },
     "gemini-web/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页通道非实际账单）"
+    },
+    "gemini-web/gemini-helium": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,
@@ -479,6 +521,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
     },
+    "mac-xml/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
     "mac-xml/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -500,6 +549,13 @@
       "source": "https://aistudio.google.com/docs/pricing",
       "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
     },
+    "mac-native/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端原生模式非实际账单）"
+    },
     "mac-native/gemini-4-carbon": {
       "input": 4.0,
       "cached": 0.2,
@@ -515,6 +571,13 @@
       "basis": "Google Gemini API 标准参考价（网页 XML 模式非实际账单）"
     },
     "web-xml/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（网页 XML 模式非实际账单）"
+    },
+    "web-xml/gemini-helium": {
       "input": 1.5,
       "cached": 0.075,
       "output": 7.5,

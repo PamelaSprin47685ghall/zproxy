@@ -398,12 +398,12 @@ var knownRobinModels = []knownModelSpec{
 		Aliases:          []string{"auto", "gemini-default", "default"},
 	},
 	{
-		ID:               "gemini-4-hydrogen",
-		DisplayName:      "Gemini 4 Hydrogen",
+		ID:               "gemini-helium",
+		DisplayName:      "Gemini Helium",
 		ModeVariantID:    "56fdd199312815e2",
 		ModeCategory:     1,
 		SupportsThinking: true,
-		Aliases:          []string{"hydrogen", "4-hydrogen", "4 hydrogen"},
+		Aliases:          []string{"helium", "4-helium", "4 helium", "gemini-4-helium", "gemini-4-hydrogen", "hydrogen", "4-hydrogen", "4 hydrogen"},
 	},
 	{
 		ID:               "gemini-4-neon",
