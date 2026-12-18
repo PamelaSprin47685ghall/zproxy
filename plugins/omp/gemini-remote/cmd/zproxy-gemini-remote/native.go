@@ -991,12 +991,20 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		})
 	}
 	defer func() {
-		if sess.diagSnapshot().endReason == "" {
+		d := sess.diagSnapshot()
+		if d.endReason == "" {
 			reason := "closed"
 			if ctx.Err() != nil {
 				reason = "context_done"
 			}
 			recordDiag(reason)
+			d = sess.diagSnapshot()
+		}
+		// Turns parked on client tool calls are still running; their HTTP
+		// responses are logged by consumeNativeTurn.
+		if len(batchCalls) == 0 {
+			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native robin turn end endReason=%s durationMs=%d grpcStatus=%q grpcMessage=%q streamErr=%q treeCompleted=%v sessionComplete=%v completeness=%d textLen=%d trailingCard=%v clientCalls=%d\n",
+				d.endReason, time.Since(d.startedAt).Milliseconds(), d.grpcStatus, sanitizeErrorText(d.grpcMessage), sanitizeErrorText(d.streamErr), d.treeCompleted, d.sessionComplete, d.completeness, d.textLen, trailingActionCardStart(final.Text) >= 0 || isActionCard(final.Text), d.clientCalls)
 		}
 	}()
 
