@@ -1,0 +1,867 @@
+// Single-source-of-truth Prefix Trie session orchestrator shared by
+// `remote-gemini-remote.mjs` (mac-xml / mac-native) and `remote-gemini-web.mjs`
+// (web-xml). Go workers remain pure thin protocol shells: all prefix tree
+// routing (continue / fork / fresh / parked_resume), Pug-like multi-turn
+// compression, deterministic chunking, zero-copy alias edges, 409 stale/busy
+// fallback, and action-card approval continuation live here in JS.
+
+import { createHash } from "node:crypto";
+import { createPrefixTrieCache } from "../../lib/prefix-trie.mjs";
+import { planPugWorkerPrompt } from "../../lib/pug-replay.mjs";
+import { createSseScanner, parseSseFrame, rebuildResponse } from "../../lib/sse.mjs";
+
+const utf8 = new TextEncoder();
+// Upstream Gemini action cards (http://googleusercontent.com/action_card_content/<id>)
+// are confirmed exactly the way the official Gemini UI confirms them when the
+// user clicks the card's primary button: the bare button value is submitted as
+// the next user turn on the SAME (cid, rid, rcid) anchor.
+const ACTION_CARD_APPROVAL_OPTIONS = ["始终允许", "允许", "Always allow", "Allow"];
+const MAX_ACTION_CARD_APPROVALS = ACTION_CARD_APPROVAL_OPTIONS.length;
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function canonicalJsonValue(value) {
+  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
+  if (isRecord(value)) {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalJsonValue(value[key]);
+    return out;
+  }
+  return value === undefined ? null : value;
+}
+
+function canonicalArgs(args) {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (!trimmed) return "{}";
+    try {
+      return JSON.stringify(canonicalJsonValue(JSON.parse(trimmed)));
+    } catch {
+      return trimmed;
+    }
+  }
+  if (args == null) return "{}";
+  try {
+    return JSON.stringify(canonicalJsonValue(args)) ?? "{}";
+  } catch {
+    return String(args);
+  }
+}
+
+function hashImagePart(part) {
+  if (part?.type === "image_url") {
+    const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+    if (typeof url === "string" && url) {
+      const m = /^data:[^;,]*(;base64)?,(.*)$/s.exec(url);
+      if (m && m[1] === ";base64") {
+        try {
+          return createHash("sha256").update(Buffer.from(m[2], "base64")).digest("hex").slice(0, 32);
+        } catch {}
+      }
+      return createHash("sha256").update(url).digest("hex").slice(0, 32);
+    }
+  }
+  if (part?.type === "image") {
+    if (typeof part.data === "string" && part.data) {
+      try {
+        return createHash("sha256").update(Buffer.from(part.data, "base64")).digest("hex").slice(0, 32);
+      } catch {}
+    }
+    if (typeof part.url === "string" && part.url) {
+      return createHash("sha256").update(part.url).digest("hex").slice(0, 32);
+    }
+  }
+  return "";
+}
+
+/**
+ * Compute a compact 128-bit per-message edge fingerprint for the Prefix Trie.
+ * Returns null for empty assistant messages (thinking-only / blank) so both
+ * XML and Native paths stay invariant when clients drop thinking blocks.
+ */
+export function fingerprintWorkerMessage(msg, { native = false } = {}) {
+  if (!isRecord(msg)) return null;
+  const rawRole = msg.role;
+  const role = rawRole === "developer" ? "system" : rawRole === "toolResult" ? "tool" : rawRole;
+
+  const texts = [];
+  const images = [];
+  const toolCalls = [];
+
+  const content = msg.content;
+  if (typeof content === "string") {
+    texts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (!isRecord(part)) continue;
+      if ((part.type === "text" || part.type === "input_text") && typeof part.text === "string") {
+        if (part.text) texts.push(part.text);
+      } else if (part.type === "image_url" || part.type === "image") {
+        const h = hashImagePart(part);
+        if (h) images.push(h);
+      } else if (native && part.type === "toolCall") {
+        toolCalls.push({
+          id: typeof part.id === "string" ? part.id : "",
+          n: typeof part.name === "string" ? part.name : "",
+          a: canonicalArgs(part.arguments),
+        });
+      }
+    }
+  }
+
+  if (native && Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!isRecord(tc)) continue;
+      const fn = isRecord(tc.function) ? tc.function : tc;
+      toolCalls.push({
+        id: typeof tc.id === "string" ? tc.id : "",
+        n: typeof fn.name === "string" ? fn.name : "",
+        a: canonicalArgs(fn.arguments),
+      });
+    }
+  }
+
+  const text = texts.join("\n").trim();
+  if (role === "assistant" && !text && images.length === 0 && toolCalls.length === 0) {
+    return null;
+  }
+
+  const canonical = {
+    r: role,
+    t: text,
+    ...(images.length > 0 ? { i: images } : {}),
+    ...(native && toolCalls.length > 0 ? { tc: toolCalls } : {}),
+    ...(native && role === "tool" && typeof (msg.tool_call_id ?? msg.toolCallId) === "string"
+      ? { id: msg.tool_call_id ?? msg.toolCallId }
+      : {}),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
+}
+
+/**
+ * Convert a worker message array into parallel `(edgeKeys[], origIndices[])`
+ * arrays suitable for O(N) Prefix Trie insertion and querying.
+ */
+export function buildMessageEdgePath(messages, { native = false } = {}) {
+  const keys = [];
+  const origIndices = [];
+  if (!Array.isArray(messages)) return { keys, origIndices };
+  for (let i = 0; i < messages.length; i += 1) {
+    const edge = fingerprintWorkerMessage(messages[i], { native });
+    if (edge === null) continue;
+    keys.push(edge);
+    origIndices.push(i);
+  }
+  return { keys, origIndices };
+}
+
+export function hashToolsCatalog(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return "";
+  return createHash("sha256").update(JSON.stringify(canonicalJsonValue(tools))).digest("hex").slice(0, 32);
+}
+
+function extractUserSteerText(msg) {
+  if (!msg || msg.role !== "user") return null;
+  if (typeof msg.content === "string") return msg.content;
+  if (!Array.isArray(msg.content)) return "";
+  const parts = [];
+  for (const part of msg.content) {
+    if (!part || typeof part !== "object") continue;
+    if ((part.type === "text" || part.type === "input_text") && typeof part.text === "string") {
+      parts.push(part.text);
+    } else if (part.type === "image_url" || part.type === "image") {
+      // Inline images must be uploaded via a fresh/continue turn rather than parked_resume.
+      return null;
+    }
+  }
+  return parts.join("\n");
+}
+
+function appendSteerToToolResultContent(content, steerText) {
+  const hasNotice = /<system-notice[\s>]/i.test(steerText);
+  const block = hasNotice
+    ? steerText
+    : `[USER INTERJECTION / STEER — HIGHEST PRIORITY: supersede conflicting prior plans and follow this user instruction immediately]\n${steerText}`;
+  const trimmed = typeof content === "string" ? content.trim() : "";
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        return JSON.stringify({ ...parsed, user_interjection: block });
+      }
+    } catch {}
+  }
+  return content ? `${content}\n\n${block}` : block;
+}
+
+function extractNativeToolResults(tailMessages, parkedCalls) {
+  if (!Array.isArray(tailMessages) || !Array.isArray(parkedCalls) || parkedCalls.length === 0) {
+    return null;
+  }
+  if (tailMessages.length < parkedCalls.length) return null;
+
+  const toolSlice = tailMessages.slice(0, parkedCalls.length);
+  const steerSlice = tailMessages.slice(parkedCalls.length);
+  if (toolSlice.some((m) => m?.role !== "tool")) return null;
+
+  const steerTexts = [];
+  for (const msg of steerSlice) {
+    const text = extractUserSteerText(msg);
+    if (text === null) return null;
+    if (text.trim().length > 0) steerTexts.push(text.trim());
+  }
+
+  const byId = new Map();
+  for (const msg of toolSlice) {
+    const id = typeof msg.tool_call_id === "string" ? msg.tool_call_id : "";
+    if (!id || byId.has(id)) return null;
+    const text = typeof msg.content === "string"
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? msg.content
+            .filter((p) => (p?.type === "text" || p?.type === "input_text") && typeof p.text === "string")
+            .map((p) => p.text)
+            .join("\n")
+        : "";
+    byId.set(id, text);
+  }
+
+  const ordered = [];
+  for (const call of parkedCalls) {
+    const content = byId.get(call.id);
+    if (content === undefined) return null;
+    ordered.push({ call_id: call.id, content });
+  }
+  if (steerTexts.length > 0 && ordered.length > 0) {
+    const last = ordered[ordered.length - 1];
+    last.content = appendSteerToToolResultContent(last.content, steerTexts.join("\n\n"));
+  }
+  return ordered;
+}
+
+/**
+ * Create a channel-scoped Prefix Trie Session Driver managing:
+ * - `planTurn(...)`: O(N) trie lookup -> `parked_resume` | `continue` | `fork` | `fresh`
+ * - `commitTurn(...)`: insert final path + zero-copy canonical alias paths into the trie
+ * - `invalidateNode(node)` / `markHeadDirty(cid)` / `reset()`
+ */
+export function createChannelSessionDriver({
+  maxNodes = 2048,
+  defaultTtlMs = 30 * 60_000,
+  now = Date.now,
+} = {}) {
+  const trie = createPrefixTrieCache({ maxNodes, defaultTtlMs, now });
+
+  function scopeKey(sessionScope, accountHandle) {
+    return `${sessionScope || ""}\u0000${accountHandle || ""}`;
+  }
+
+  function planTurn({
+    sessionScope,
+    accountHandle,
+    modelId,
+    messages,
+    native = false,
+    tools = [],
+    catalogHash = "",
+    continueSession = true,
+    ttlMs = defaultTtlMs,
+  }) {
+    const { keys, origIndices } = buildMessageEdgePath(messages, { native });
+    const scope = scopeKey(sessionScope, accountHandle);
+    if (!continueSession || !Array.isArray(messages) || messages.length < 2 || keys.length < 2) {
+      return {
+        action: "fresh",
+        tailMessages: messages,
+        anchor: null,
+        parked: null,
+        matchedNode: null,
+        baseEdgeKeys: keys,
+      };
+    }
+
+    // Must leave at least one trailing message after the matched assistant anchor.
+    let maxDepth = keys.length;
+    while (maxDepth > 0 && origIndices[maxDepth - 1] >= messages.length - 1) {
+      maxDepth -= 1;
+    }
+    if (maxDepth === 0) {
+      return {
+        action: "fresh",
+        tailMessages: messages,
+        anchor: null,
+        parked: null,
+        matchedNode: null,
+        baseEdgeKeys: keys,
+      };
+    }
+
+    const effectiveCatalogHash = catalogHash || (native ? hashToolsCatalog(tools) : "");
+    const hit = trie.query(scope, keys, {
+      maxDepth,
+      ttlMs,
+      predicate: (payload, depthIdx) => {
+        const msgIdx = origIndices[depthIdx];
+        if (messages[msgIdx]?.role !== "assistant") return false;
+        if (payload.modelId !== modelId) return false;
+        if (Boolean(payload.native) !== Boolean(native)) return false;
+        if ((payload.catalogHash ?? "") !== effectiveCatalogHash) return false;
+        const tail = messages.slice(msgIdx + 1);
+        if (tail.length === 0) return false;
+        if (payload.parkedTurnId) {
+          return (
+            native &&
+            payload.catalogHash === effectiveCatalogHash &&
+            extractNativeToolResults(tail, payload.parkedCalls) !== null
+          );
+        }
+        if (native && tail[0]?.role === "tool") return false;
+        return Boolean(payload.cid && payload.rid && payload.rcid);
+      },
+    });
+
+    if (hit.action === "fresh" || !hit.payload) {
+      return {
+        action: "fresh",
+        tailMessages: messages,
+        anchor: null,
+        parked: null,
+        matchedNode: null,
+        baseEdgeKeys: keys,
+      };
+    }
+
+    const anchorMsgIdx = origIndices[hit.anchorIndex];
+    const tailMessages = messages.slice(anchorMsgIdx + 1);
+    const payload = hit.payload;
+
+    if (payload.parkedTurnId) {
+      const toolResults = extractNativeToolResults(tailMessages, payload.parkedCalls);
+      if (toolResults) {
+        return {
+          action: "parked_resume",
+          tailMessages,
+          anchor: null,
+          parked: {
+            turnId: payload.parkedTurnId,
+            toolResults,
+            contextTokens: payload.contextTokens ?? 0,
+            cid: payload.cid ?? "",
+          },
+          matchedNode: hit.node,
+          baseEdgeKeys: keys,
+        };
+      }
+    }
+
+    return {
+      action: hit.action, // "continue" | "fork"
+      tailMessages,
+      anchor: {
+        cid: payload.cid,
+        rid: payload.rid,
+        rcid: payload.rcid,
+        ...(payload.token ? { token: payload.token } : {}),
+        branch: hit.action === "fork",
+        context_tokens: payload.contextTokens ?? 0,
+        ...(payload.modelMode ? { model_mode: payload.modelMode } : {}),
+      },
+      parked: null,
+      matchedNode: hit.node,
+      baseEdgeKeys: keys,
+    };
+  }
+
+  function commitTurn({
+    sessionScope,
+    accountHandle,
+    modelId,
+    messages,
+    assistantText = "",
+    assistantToolCalls = [],
+    canonicalVariantTexts = null,
+    snapshot,
+    native = false,
+    tools = [],
+    catalogHash = "",
+    ttlMs = defaultTtlMs,
+  }) {
+    if (!snapshot || (!snapshot.cid && !snapshot.parked_turn_id)) return null;
+    const scope = scopeKey(sessionScope, accountHandle);
+    const { keys: baseKeys } = buildMessageEdgePath(messages, { native });
+
+    const primaryAssistant = {
+      role: "assistant",
+      content: assistantText,
+      ...(native && assistantToolCalls.length > 0 ? { tool_calls: assistantToolCalls } : {}),
+    };
+    const primaryEdge = fingerprintWorkerMessage(primaryAssistant, { native });
+    const fullKeys = primaryEdge ? [...baseKeys, primaryEdge] : baseKeys;
+    if (fullKeys.length === 0) return null;
+
+    const aliasPaths = [];
+    if (!native && Array.isArray(canonicalVariantTexts)) {
+      const seen = new Set(primaryEdge ? [primaryEdge] : []);
+      for (const variantText of canonicalVariantTexts) {
+        const altEdge = fingerprintWorkerMessage({ role: "assistant", content: variantText }, { native: false });
+        if (!altEdge || seen.has(altEdge)) continue;
+        seen.add(altEdge);
+        aliasPaths.push([...baseKeys, altEdge]);
+      }
+    }
+
+    const parkedTurnId = typeof snapshot.parked_turn_id === "string" ? snapshot.parked_turn_id : "";
+    const payload = {
+      cid: snapshot.cid ?? "",
+      rid: snapshot.rid ?? "",
+      rcid: snapshot.rcid ?? "",
+      modelId,
+      modelMode: snapshot.model_mode ?? 0,
+      contextTokens: Number.isFinite(snapshot.context_tokens) ? snapshot.context_tokens : 0,
+      token: typeof snapshot.token === "string" ? snapshot.token : "",
+      native: Boolean(native),
+      parkedTurnId,
+      parkedCalls: parkedTurnId
+        ? assistantToolCalls.map((tc) => ({
+            id: tc.id ?? "",
+            name: tc.function?.name ?? tc.name ?? "",
+          }))
+        : null,
+      catalogHash: catalogHash || (native ? hashToolsCatalog(tools) : ""),
+    };
+
+    return trie.insert(scope, fullKeys, payload, {
+      conversationId: payload.cid,
+      cursorId: parkedTurnId ? "" : payload.rcid,
+      advanceHead: !parkedTurnId && Boolean(payload.cid && payload.rcid),
+      ttlMs,
+      aliasPaths,
+    });
+  }
+
+  return {
+    trie,
+    planTurn,
+    commitTurn,
+    markHeadDirty: (cid) => trie.markHeadDirty(cid),
+    invalidateNode: (node) => trie.deleteNode(node),
+    invalidateConversation: (cid) => trie.deleteConversation(cid),
+    size: () => trie.size(),
+  };
+}
+
+/**
+ * Inspect an error response returned before SSE headers (HTTP 409) to detect
+ * whether the Go worker signalled a retryable session conflict (`cid_busy`,
+ * `session_stale`, or `parked_gone`) that should immediately fall back to `fresh`.
+ */
+export async function readRetryableSessionConflict(response) {
+  if (!response || response.status !== 409) return null;
+  try {
+    const cloned = response.clone();
+    const body = await cloned.json();
+    const code = body?.error?.code;
+    if (code === "cid_busy" || code === "session_stale" || code === "parked_gone") {
+      return code;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Build the XML tool-control suffix shared by Remote and Web XML modes.
+ */
+export function buildXmlToolControlSuffix(continuing, turnDirective, { includeHeader = false } = {}) {
+  const parts = [];
+  if (includeHeader) parts.push("[Client Tool Execution Reminder]");
+  if (continuing) {
+    parts.push("You are continuing an active session with XML client tools enabled. ");
+  }
+  parts.push("When a tool is needed, emit the exact XML <invoke> tag directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited.");
+  const trimmed = typeof turnDirective === "string" ? turnDirective.trim() : "";
+  if (trimmed) parts.push(trimmed);
+  return parts.join("\n");
+}
+
+/**
+ * Build the complete thin-shell `/chat` payload for Go workers (`zproxy-gemini-remote`
+ * and `zproxy-gemini-web`), combining Prefix Trie routing, Pug multi-turn compression,
+ * deterministic chunking, and parked native-tool resumption.
+ */
+export function buildWorkerChatPayload({
+  account,
+  modelId,
+  prepared,
+  settings,
+  sessionScope,
+  accountHandle,
+  sessionDriver,
+  native = false,
+  safeLimit = 0,
+  chunkBudget = 0,
+  sanitizeSystem = null,
+  sanitizeUser = null,
+  xmlSuffixHeader = false,
+}) {
+  const messages = Array.isArray(prepared.messages) ? prepared.messages : [];
+  const tools = prepared.tools ?? [];
+  const toolChoice = prepared.toolChoice;
+  const catalogHash = hashToolsCatalog(prepared.useXmlDecode ? (prepared.activeTools ?? []) : tools);
+  const base = {
+    account,
+    model: modelId,
+    ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
+    include_usage: true,
+    ...(settings.continueSession && settings.sessionTtlMs ? { session_ttl_ms: settings.sessionTtlMs } : {}),
+    ...(native
+      ? { native_tools: true, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) }
+      : {}),
+    ...(!native && prepared.useXmlDecode ? { client_tools: true } : {}),
+  };
+
+  const plan = settings.continueSession
+    ? sessionDriver.planTurn({
+        sessionScope,
+        accountHandle,
+        modelId,
+        messages,
+        native,
+        tools,
+        catalogHash,
+        continueSession: true,
+        ttlMs: settings.sessionTtlMs,
+      })
+    : { action: "fresh", tailMessages: messages, anchor: null, parked: null, matchedNode: null };
+
+  if (plan.action === "parked_resume" && plan.parked) {
+    return {
+      plan,
+      payload: {
+        ...base,
+        prompt: "",
+        parked_turn_id: plan.parked.turnId,
+        tool_results: plan.parked.toolResults,
+      },
+    };
+  }
+
+  const continuing = plan.action === "continue" || plan.action === "fork";
+  const promptMessages = continuing ? plan.tailMessages : messages;
+
+  const controlSuffix = !native && prepared.useXmlDecode
+    ? [prepared.xmlToolPrompt, buildXmlToolControlSuffix(continuing, prepared.turnDirective, {
+        includeHeader: xmlSuffixHeader,
+      })].filter(Boolean).join("\n\n")
+    : prepared.turnDirective;
+
+  const promptPlan = planPugWorkerPrompt(promptMessages, {
+    safeLimit,
+    chunkBudget,
+    controlSuffix,
+    pinControl: Boolean(controlSuffix),
+    sanitizeSystem,
+    sanitizeUser,
+  });
+
+  return {
+    plan,
+    payload: {
+      ...base,
+      prompt: promptPlan.finalPrompt,
+      ...(promptPlan.prefixChunks.length > 0 ? { prefix_chunks: promptPlan.prefixChunks } : {}),
+      ...(promptPlan.images.length > 0 ? { images: promptPlan.images } : {}),
+      ...(plan.anchor ? { session_anchor: plan.anchor } : {}),
+    },
+  };
+}
+
+/**
+ * Dispatch one complete worker turn through the thin Go shell:
+ *   - Plan via Prefix Trie (`planTurn`: continue / fork / fresh / parked_resume)
+ *   - Send pre-rendered prompt/chunks/anchor (or parked tool_results)
+ *   - On 409 (`cid_busy` / `session_stale` / `parked_gone`): invalidate the stale
+ *     node and retry once as `fresh` with Pug-compressed full history
+ *   - Intercept `zproxy_session` + auto-confirm action cards, and commit the
+ *     completed turn + zero-copy canonical aliases into the Prefix Trie BEFORE
+ *     `data: [DONE]` reaches the caller.
+ */
+export async function dispatchWorkerTurn({
+  currentWorker,
+  controller,
+  settings,
+  scope,
+  model,
+  modelAlias = "",
+  prepared,
+  account,
+  handleId,
+  sessionDriver,
+  native = false,
+  safeLimit = 0,
+  chunkBudget = 0,
+  sanitizeSystem = null,
+  sanitizeUser = null,
+  xmlSuffixHeader = false,
+  canonicalVariantFn = null,
+  guardStream = null,
+}) {
+  const makePayload = (continueSession) =>
+    buildWorkerChatPayload({
+      account,
+      modelId: model.id,
+      prepared,
+      settings: { ...settings, continueSession },
+      sessionScope: scope.name,
+      accountHandle: handleId,
+      sessionDriver,
+      native,
+      safeLimit,
+      chunkBudget,
+      sanitizeSystem,
+      sanitizeUser,
+      xmlSuffixHeader,
+    });
+
+  let built = makePayload(settings.continueSession);
+  let reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+
+  const conflict = await readRetryableSessionConflict(reply);
+  if (conflict) {
+    if (built.plan?.matchedNode) {
+      sessionDriver.invalidateNode(built.plan.matchedNode);
+    } else if (built.plan?.anchor?.cid) {
+      sessionDriver.invalidateConversation(built.plan.anchor.cid);
+    }
+    built = makePayload(false);
+    reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+  }
+
+  if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
+    // Commit only the caller's real messages: the auto-confirmed card and the
+    // bare button-value approval turn are never part of downstream history.
+    const commitMessages = Array.isArray(prepared.messages) ? prepared.messages : [];
+    const wrapped = interceptSessionAndCards({
+      response: reply,
+      signal: controller.signal,
+      modelAlias,
+      onCardFollowUp: async ({ snapshot, approvalText }) => {
+        if (!snapshot?.cid || !snapshot?.rid || !snapshot?.rcid) {
+          throw new Error("Gemini action card confirmation requires a complete session anchor.");
+        }
+        // Bare button value only: no prefix chunks, directives, reminders,
+        // images, or parked tool results may ride along on the confirmation.
+        const followPayload = {
+          ...built.payload,
+          prompt: approvalText,
+          prefix_chunks: undefined,
+          images: undefined,
+          parked_turn_id: undefined,
+          tool_results: undefined,
+          session_anchor: {
+            cid: snapshot.cid,
+            rid: snapshot.rid,
+            rcid: snapshot.rcid,
+            ...(snapshot.token ? { token: snapshot.token } : {}),
+            ...(snapshot.model_mode ? { model_mode: snapshot.model_mode } : {}),
+            context_tokens: snapshot.context_tokens ?? 0,
+            branch: false,
+          },
+        };
+        return await currentWorker.chat(followPayload, { signal: controller.signal });
+      },
+      onSessionSnapshot: async (snapshot, captured) => {
+        if (!settings.continueSession || !snapshot) return;
+        const canonicalVariantTexts =
+          !native && prepared.useXmlDecode && typeof canonicalVariantFn === "function"
+            ? canonicalVariantFn(captured.text)
+            : null;
+        const catalogHash = hashToolsCatalog(prepared.useXmlDecode ? (prepared.activeTools ?? []) : (prepared.tools ?? []));
+        sessionDriver.commitTurn({
+          sessionScope: scope.name,
+          accountHandle: handleId,
+          modelId: model.id,
+          messages: commitMessages,
+          assistantText: captured.text,
+          assistantToolCalls: captured.toolCalls,
+          canonicalVariantTexts,
+          snapshot,
+          native,
+          tools: prepared.tools ?? [],
+          catalogHash,
+          ttlMs: settings.sessionTtlMs,
+        });
+      },
+    });
+    reply = typeof guardStream === "function" ? guardStream(wrapped.response) : wrapped.response;
+  }
+  return { reply, plan: built.plan, payload: built.payload, conflict };
+}
+
+/**
+ * Wrap a worker SSE response to:
+ *   1. Intercept and strip private `zproxy_session` frames (never leaked downstream).
+ *   2. Auto-confirm `action_card` turns in-process by submitting the bare card
+ *      button value on the just-received `zproxy_session` (cid, rid, rcid) anchor,
+ *      without surfacing the upstream confirmation card to the caller.
+ *   3. Invoke `onSession(snapshot, captured)` synchronously BEFORE passing
+ *      `data: [DONE]` downstream so the Prefix Trie is updated before the next turn.
+ */
+export function interceptSessionAndCards({
+  response,
+  signal,
+  modelAlias = "",
+  onCardFollowUp,
+  onSessionSnapshot,
+}) {
+  let latestSnapshot = null;
+
+  async function* frames() {
+    let reply = response;
+    let publicId;
+    let previousUsage;
+
+    for (let attempt = 0; attempt <= MAX_ACTION_CARD_APPROVALS; attempt += 1) {
+      const scanner = createSseScanner();
+      let card = false;
+      let stopped = false;
+      let done = false;
+      let visible = false;
+      let turnSnapshot = null;
+      let turnText = "";
+      const toolCallsByIndex = new Map();
+      let committed = false;
+
+      const commitSession = async () => {
+        if (committed) return;
+        committed = true;
+        if (typeof onSessionSnapshot === "function") {
+          const toolCalls = [...toolCallsByIndex.entries()]
+            .sort(([a], [b]) => a - b)
+            .map(([, tc]) => ({
+              id: tc.id,
+              type: "function",
+              function: { name: tc.name, arguments: tc.arguments },
+            }));
+          await onSessionSnapshot(turnSnapshot ?? latestSnapshot, { text: turnText, toolCalls });
+        }
+      };
+
+      async function* process(blocks) {
+        for (const block of blocks) {
+          const frame = parseSseFrame(block);
+          if (!frame.data) {
+            yield utf8.encode(`${block}\n\n`);
+            continue;
+          }
+          if (done) throw new Error("Unexpected event after Gemini completion.");
+          if (frame.isDone) {
+            done = true;
+            if (!card) {
+              await commitSession();
+              yield utf8.encode(`${block}\n\n`);
+            }
+            continue;
+          }
+          const value = frame.json();
+          // Private worker-to-JS session snapshot frame: consume & strip.
+          if (value && typeof value === "object" && isRecord(value.zproxy_session)) {
+            turnSnapshot = value.zproxy_session;
+            latestSnapshot = turnSnapshot;
+            continue;
+          }
+          const choice = value?.choices?.[0];
+          const delta = choice?.delta;
+          if (value?.id) publicId ??= value.id;
+
+          if (delta?.action_card === "approve" || delta?.action_card === "cancel") {
+            if (visible || stopped || card) throw new Error("Invalid Gemini action card sequence.");
+            card = true;
+            continue;
+          }
+          if (card) {
+            if (choice?.finish_reason === "stop") stopped = true;
+            else if (value?.usage) previousUsage = value.usage;
+            else throw new Error("Unexpected Gemini action card event.");
+            continue;
+          }
+          if (typeof delta?.content === "string" && delta.content.length > 0) {
+            visible = true;
+            turnText += delta.content;
+          }
+          if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+            visible = true;
+            for (const rawCall of delta.tool_calls) {
+              const index = Number.isFinite(rawCall?.index) ? rawCall.index : 0;
+              const prev = toolCallsByIndex.get(index) ?? { id: "", name: "", arguments: "" };
+              if (typeof rawCall?.id === "string" && rawCall.id) prev.id = rawCall.id;
+              if (typeof rawCall?.function?.name === "string") prev.name += rawCall.function.name;
+              if (typeof rawCall?.function?.arguments === "string") prev.arguments += rawCall.function.arguments;
+              toolCallsByIndex.set(index, prev);
+            }
+          }
+          if (choice?.finish_reason) stopped = true;
+          if (attempt === 0) {
+            if (modelAlias && value && typeof value === "object" && typeof value.model === "string" && value.model !== modelAlias) {
+              yield utf8.encode(`data: ${JSON.stringify({ ...value, model: modelAlias })}\n\n`);
+            } else {
+              yield utf8.encode(`${block}\n\n`);
+            }
+            continue;
+          }
+          if (!value || value.error) throw new Error("Gemini continuation failed.");
+          if (delta?.role && !visible && !delta.reasoning_content && !(Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)) continue;
+          if (value.id && publicId) value.id = publicId;
+          if (modelAlias && typeof value.model === "string") value.model = modelAlias;
+          if (value.usage && previousUsage) {
+            const usage = value.usage;
+            usage.completion_tokens += previousUsage.completion_tokens;
+            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+            const reasoning = previousUsage.completion_tokens_details?.reasoning_tokens;
+            if (reasoning) {
+              const details = usage.completion_tokens_details ??= {};
+              details.reasoning_tokens = (details.reasoning_tokens ?? 0) + reasoning;
+            }
+          }
+          yield utf8.encode(`data: ${JSON.stringify(value)}\n\n`);
+        }
+      }
+
+      for await (const chunk of reply.body) yield* process(scanner.push(chunk));
+      yield* process(scanner.flush());
+
+      if (!card) return;
+      if (!stopped || !done) throw new Error("Incomplete Gemini action card turn.");
+      if (attempt >= MAX_ACTION_CARD_APPROVALS) throw new Error("Gemini action card remained unconfirmed after approval attempts.");
+      signal?.throwIfAborted();
+      if (typeof onCardFollowUp !== "function") {
+        throw new Error("Gemini action card follow-up is unavailable.");
+      }
+
+      reply = await onCardFollowUp({
+        snapshot: turnSnapshot ?? latestSnapshot,
+        approvalText: ACTION_CARD_APPROVAL_OPTIONS[attempt],
+        attempt,
+      });
+      if (!reply?.ok || !reply.body) {
+        await reply?.body?.cancel?.();
+        throw new Error(`Gemini action card confirmation failed (${reply?.status ?? "no response"}).`);
+      }
+    }
+  }
+
+  const iterator = frames();
+  const body = new ReadableStream({
+    async pull(controller) {
+      const item = await iterator.next();
+      if (item.done) controller.close();
+      else controller.enqueue(item.value);
+    },
+    cancel() {
+      return iterator.return();
+    },
+  });
+
+  return { response: rebuildResponse(response, body) };
+}

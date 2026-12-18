@@ -3,8 +3,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { splitUtf8Tail } from "../../lib/replay-chunker.mjs";
 import { CHUNK_BUDGET, REPLAY_SAFE_LIMIT, blocksTotalBytes, splitPromptBlocks } from "./chunker.mjs";
-import { injectSystemPrompt, isDemoterEnabled, systemBlockBytes, wrapSystemPrompt } from "./demoter.mjs";
+import { injectSystemPrompt, isDemoterEnabled, splitInbandToolPrompt, systemBlockBytes, wrapSystemPrompt } from "./demoter.mjs";
 
 export const AGENT_NAME = "bridge";
 export const BRIDGE_AGENT_MD = `---
@@ -202,29 +203,6 @@ export async function sendIngestChunk(
 	}
 }
 
-function sliceUtf8Tail(text, maxTailBytes) {
-	if (typeof text !== "string" || maxTailBytes <= 0) return { head: text ?? "", tail: "" };
-	const totalBytes = Buffer.byteLength(text, "utf8");
-	if (totalBytes <= maxTailBytes) return { head: "", tail: text };
-	let lo = 0;
-	let hi = text.length;
-	while (lo < hi) {
-		const mid = Math.floor((lo + hi) / 2);
-		const tailBytes = Buffer.byteLength(text.slice(mid), "utf8");
-		if (tailBytes > maxTailBytes) lo = mid + 1;
-		else hi = mid;
-	}
-	let splitIdx = lo;
-	if (splitIdx > 0 && splitIdx < text.length) {
-		const code = text.charCodeAt(splitIdx);
-		if (code >= 0xdc00 && code <= 0xdfff) splitIdx += 1;
-	}
-	const nlIdx = text.indexOf("\n", splitIdx);
-	if (nlIdx !== -1 && nlIdx < text.length - 1 && nlIdx - splitIdx <= Math.floor((text.length - splitIdx) * 0.25)) {
-		splitIdx = nlIdx + 1;
-	}
-	return { head: text.slice(0, splitIdx), tail: text.slice(splitIdx) };
-}
 
 /**
  * Attach the demoted `<developer>` payload (`[pluginDelta, <tools>]`) onto the
@@ -269,7 +247,7 @@ export function attachSystemToFinalBlocks(
 				keptBytes += bBytes;
 				splitAt = i;
 			} else if (keptFinal.length === 0 && block?.type === "text" && typeof block.text === "string") {
-				const { head, tail } = sliceUtf8Tail(block.text, roomForFinal);
+				const { head, tail } = splitUtf8Tail(block.text, roomForFinal - 2);
 				if (tail) {
 					keptFinal.unshift({ type: "text", text: tail });
 					if (head) {
@@ -310,6 +288,9 @@ export function attachSystemToFinalBlocks(
 		}
 	}
 
+	if (splitInbandToolPrompt(systemText).inbandTools && sysBytes > safeSingleLimit) {
+		throw Object.assign(new Error("Tool definitions exceed the final prompt budget."), { status: 400 });
+	}
 	const sysSplit = splitPromptBlocks([{ type: "text", text: wrapSystemPrompt(systemText) }], maxChunkBytes);
 	const sysChunks = sysSplit.chunked ? [...sysSplit.prefixChunks, sysSplit.finalBlocks] : [sysSplit.finalBlocks];
 	const finSplit = splitPromptBlocks(baseFinal, maxChunkBytes);

@@ -236,6 +236,74 @@ const INVARIANT_ROWS = [
     },
   },
   {
+    name: "R4+R5+R8: Gemini Remote static binary and non-test Go sources match zproxy-gemini-remote.bundle.json",
+    requirements: ["R4", "R5", "R8"],
+    evaluate() {
+      const upstream = readJson(join(OMP_DIR, "upstream.json"));
+      const bundlePath = join(OMP_DIR, "bin", "zproxy-gemini-remote.bundle.json");
+      const binaryPath = join(OMP_DIR, "bin", "zproxy-gemini-remote");
+      if (!existsSync(bundlePath) && !existsSync(binaryPath)) {
+        return {
+          repoMatchesUpstream: true,
+          validSourceCommit: true,
+          binaryShaMatches: true,
+          binaryBytesMatches: true,
+          includesRobinGo: true,
+          missingInBundle: [],
+          hashMismatches: [],
+          staleBundleProdEntries: [],
+        };
+      }
+      const bundle = readJson(bundlePath);
+      const binaryStat = statSync(binaryPath);
+      const actualBinarySha = sha256File(binaryPath);
+
+      const overlayDir = join(OMP_DIR, "gemini-remote", "cmd", "zproxy-gemini-remote");
+      const diskProdGoFiles = readdirSync(overlayDir)
+        .filter((name) => name.endsWith(".go") && !name.endsWith("_test.go"))
+        .sort();
+      const recordedOverlay = bundle.overlaySha256 ?? {};
+
+      const missingInBundle = [];
+      const hashMismatches = [];
+      for (const name of diskProdGoFiles) {
+        const key = `cmd/zproxy-gemini-remote/${name}`;
+        const actualSha = sha256File(join(overlayDir, name));
+        if (!(key in recordedOverlay)) {
+          missingInBundle.push(key);
+        } else if (recordedOverlay[key] !== actualSha) {
+          hashMismatches.push({ key, recorded: recordedOverlay[key], actual: actualSha });
+        }
+      }
+
+      const staleBundleProdEntries = Object.keys(recordedOverlay)
+        .filter((key) => key.startsWith("cmd/zproxy-gemini-remote/") && key.endsWith(".go") && !key.endsWith("_test.go"))
+        .filter((key) => !diskProdGoFiles.includes(key.slice("cmd/zproxy-gemini-remote/".length)))
+        .sort();
+
+      return {
+        repoMatchesUpstream: bundle.source?.repository === upstream.geminiDesktopLinux?.repository,
+        validSourceCommit: HEX40.test(String(bundle.source?.commit ?? "")),
+        binaryShaMatches: bundle.workerSha256 === actualBinarySha,
+        binaryBytesMatches: bundle.workerBytes === binaryStat.size,
+        includesRobinGo: "cmd/zproxy-gemini-remote/robin.go" in recordedOverlay,
+        missingInBundle,
+        hashMismatches,
+        staleBundleProdEntries,
+      };
+    },
+    expected: {
+      repoMatchesUpstream: true,
+      validSourceCommit: true,
+      binaryShaMatches: true,
+      binaryBytesMatches: true,
+      includesRobinGo: true,
+      missingInBundle: [],
+      hashMismatches: [],
+      staleBundleProdEntries: [],
+    },
+  },
+  {
     name: "R6+R7+R8: Forge commit, bridge sources, venv package, and no-pydantic deps stay interlocked",
     requirements: ["R6", "R7", "R8"],
     evaluate() {

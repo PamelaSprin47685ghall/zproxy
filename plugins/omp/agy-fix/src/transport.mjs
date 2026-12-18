@@ -50,7 +50,7 @@ export function createTransportController({
 	let expectRestore = false;
 	let chunkedSend = null;
 	let activeStepSignal = null;
-	let activeStepRawSystem = "";
+	let activeStepRawSystem;
 	let activeStepModel = null;
 	let activeStepTurnDirective = "";
 	const knownSentinels = new Set();
@@ -83,8 +83,8 @@ export function createTransportController({
 			activeStepSignal = signal ?? null;
 		},
 
-		setStepContext({ rawSystem = "", model = null, turnDirective = "" } = {}) {
-			activeStepRawSystem = typeof rawSystem === "string" ? rawSystem : "";
+		setStepContext({ rawSystem, model = null, turnDirective = "" } = {}) {
+			activeStepRawSystem = rawSystem;
 			activeStepModel = model ?? null;
 			activeStepTurnDirective = typeof turnDirective === "string" ? turnDirective : "";
 		},
@@ -120,6 +120,16 @@ export function createTransportController({
 				rawSystem: activeStepRawSystem,
 				model: activeStepModel,
 			});
+		},
+
+		systemForPrompt(sessionId, blocks, armed) {
+			if (armed && activeStepRawSystem !== undefined) {
+				// Live resume may pin the previous inner prompt. The active step wins.
+				const current = activeDemoter.filterRawSystem(activeStepRawSystem);
+				toolsTracker.recordSessionSystem(sessionId, current, { injectedNow: true });
+				return current;
+			}
+			return armed || this.consumeReinjectSystem(sessionId, blocks) || toolsTracker.toolPrompt(sessionId);
 		},
 
 		getStepSignal() {
@@ -449,9 +459,16 @@ export function wrapAcpConnection(
 			return rawConnection.resumeSession(cleaned);
 		},
 
-		unstable_forkSession(params) {
+		async unstable_forkSession(params) {
+			const rawSystem = stripSystemPrompt(params).system;
 			const cleaned = demoter.beforeExistingSession("session/fork", params);
-			return rawConnection.unstable_forkSession(cleaned);
+			const forked = await rawConnection.unstable_forkSession(cleaned);
+			if (typeof forked?.sessionId === "string" && forked.sessionId) {
+				ownedSessionIds.add(forked.sessionId);
+				const filtered = rawSystem ? demoter.filterRawSystem?.(rawSystem) : undefined;
+				controller.recordSessionSystem?.(forked.sessionId, filtered);
+			}
+			return forked;
 		},
 
 		closeSession(params) {
@@ -489,82 +506,37 @@ export function wrapAcpConnection(
 				return list;
 			};
 
-			const reloadGuard =
-				controller.hasInFlightPrompt() ? null : controller.consumeReloadGuard?.(sessionId) ?? null;
-			const mergeDeveloperParts = (...parts) => {
-				const valid = parts.filter((p) => typeof p === "string" && p.trim().length > 0);
-				return valid.length > 0 ? valid.join("\n\n") : null;
-			};
-
-			if (chunked) {
-				const chunkSystem = mergeDeveloperParts(systemText, reloadGuard);
-				const { prefixChunks, finalBlocks } = attachSystemToFinalBlocks(
-					chunked.prefixChunks,
-					appendTurnDirective(chunked.finalBlocks),
-					chunkSystem,
-				);
-				for (const chunk of prefixChunks) {
-					await sendIngestChunk(rawConnection, sessionId, chunk, controller, {
-						initialDelayMs,
-						retryMs,
-						signal: stepSignal,
-						transportId,
-						ProviderHttpError,
-					});
-				}
-				await drainAfterIngest(sessionId);
-				if (chunkSystem) {
-					controller.noteSessionInjected?.(sessionId, prefixChunks.length);
-				}
-				return await runFinalPrompt(params, finalBlocks);
-			}
-
-			const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
-			// Poka-yoke invariant: never allow an internal unexpanded sentinel
-			// placeholder to reach the model as a literal user turn.
-			if (controller.containsKnownSentinel?.(promptBlocks)) {
+			const blocks = chunked?.finalBlocks ?? params?.prompt ?? [];
+			if (controller.containsKnownSentinel(blocks)) {
 				throw new RestoreFallbackError(
 					"Refused to send unexpanded agy-fix sentinel prompt to Antigravity CLI",
 				);
 			}
-
-			const reinjectText =
-				systemText || controller.hasInFlightPrompt()
-					? null
-					: controller.consumeReinjectSystem?.(sessionId, promptBlocks) ?? null;
-			const effectiveSystem = mergeDeveloperParts(systemText || reinjectText, reloadGuard);
-			const basePromptWithDirective = appendTurnDirective(promptBlocks);
-			const combined = effectiveSystem
-				? injectSystemPrompt(basePromptWithDirective, effectiveSystem)
-				: basePromptWithDirective;
-
-			if (!controller.hasInFlightPrompt() && blocksTotalBytes(combined) > REPLAY_SAFE_LIMIT) {
-				const split = splitPromptBlocks(basePromptWithDirective, CHUNK_BUDGET);
-				const { prefixChunks, finalBlocks } = attachSystemToFinalBlocks(
-					split.prefixChunks,
-					split.finalBlocks,
-					effectiveSystem,
-				);
-				if (prefixChunks.length > 0) {
-					for (const chunk of prefixChunks) {
-						await sendIngestChunk(rawConnection, sessionId, chunk, controller, {
-							initialDelayMs,
-							retryMs,
-							signal: stepSignal,
-							transportId,
-							ProviderHttpError,
-						});
-					}
-					await drainAfterIngest(sessionId);
-					if (effectiveSystem) {
-						controller.noteSessionInjected?.(sessionId, prefixChunks.length);
-					}
-					return await runFinalPrompt(params, finalBlocks);
-				}
-				return await runFinalPrompt(params, finalBlocks);
+			const active = appendTurnDirective(blocks);
+			// A steer into a running generation is not a new turn.
+			if (controller.hasInFlightPrompt()) return runFinalPrompt(params, active);
+			const system = [
+				controller.consumeReloadGuard(sessionId),
+				controller.systemForPrompt(sessionId, blocks, systemText),
+			].filter(Boolean).join("\n\n");
+			const plan = blocksTotalBytes(active) > REPLAY_SAFE_LIMIT
+				? splitPromptBlocks(active, CHUNK_BUDGET)
+				: { prefixChunks: [], finalBlocks: active };
+			const { prefixChunks, finalBlocks } = attachSystemToFinalBlocks(
+				chunked ? [...chunked.prefixChunks, ...plan.prefixChunks] : plan.prefixChunks,
+				plan.finalBlocks,
+				system,
+			);
+			for (const chunk of prefixChunks) {
+				await sendIngestChunk(rawConnection, sessionId, chunk, controller, {
+					initialDelayMs, retryMs, signal: stepSignal, transportId, ProviderHttpError,
+				});
 			}
-
-			return await runFinalPrompt(params, combined);
+			if (prefixChunks.length > 0) {
+				await drainAfterIngest(sessionId);
+				if (system) controller.noteSessionInjected(sessionId, prefixChunks.length);
+			}
+			return runFinalPrompt(params, finalBlocks);
 		},
 	};
 }

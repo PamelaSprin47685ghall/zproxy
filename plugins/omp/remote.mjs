@@ -14,12 +14,14 @@ import { setTransports } from "@oh-my-pi/pi-utils/logger";
 import { buildToolIdMap, descriptorFor, normalizeOpenAIRequest, serializeRecipe } from "./contract.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { classifyThrownError, extractErrorText, openaiErrorResponse } from "./lib/errors.mjs";
+import { projectAgyVariantModels, resolveAgyVariantRef } from "./lib/gemini-variants.mjs";
 import { isDecodeResponse, PRIVATE_HEADERS, SAFE_RESPONSE_HEADERS } from "./lib/headers.mjs";
 import { readBoundedJson } from "./lib/streams.mjs";
 import { legacyResponse, legacyStream } from "./local/legacy-completions.mjs";
 import { applyProviderRequestPolicy, normalizeCatalogModel } from "./provider-adapters.mjs";
 import { plain, validateConfig } from "./remote-config.mjs";
 import { createRemoteFeatures, getWireInfo } from "./remote-features.mjs";
+import { createRemoteGeminiRemote } from "./remote-gemini-remote.mjs";
 import { createRemoteGeminiWeb } from "./remote-gemini-web.mjs";
 import { continueGoogle } from "./remote-google.mjs";
 import { createRawHandoff } from "./remote-handoff.mjs";
@@ -75,7 +77,7 @@ export function chunkedResponse(response) {
   return ipcResponse(response, HEADER_NAMES);
 }
 
-export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, enableAgyDiskGc = false } = {}) {
+export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, geminiRemoteWorker, enableAgyDiskGc = false } = {}) {
   const config = validateConfig(input);
   await activateAgyFix(undefined, enableAgyDiskGc ? { conversationMaxAgeMs: 24 * 3600_000 } : undefined);
   let storage;
@@ -84,6 +86,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
   let routing;
   let features;
   let geminiWeb;
+  let geminiRemote;
   let closing;
   const active = new Set();
   try {
@@ -97,9 +100,18 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     const registry = new ModelRegistry(storage, config.modelsFile, { cacheDbPath: config.modelCache, fetch: testFetch });
     if (registry.getError()) throw new Error("The server models file is invalid.");
     features = await createRemoteFeatures({ config, storage, registry, fetch: testFetch });
+    const disabled = new Set(config.disabledProviders);
     let index;
-    const resolveModel = (id, options) =>
-      resolveGatewayModel(Object.hasOwn(config.aliases, id) ? config.aliases[id] : id, index, options);
+    let listedModels = [];
+    const resolveModel = (id, options) => {
+      const target = Object.hasOwn(config.aliases, id) ? config.aliases[id] : id;
+      const agyVariant = resolveAgyVariantRef(target);
+      if (agyVariant) {
+        if (disabled.has(agyVariant.provider) || disabled.has(agyVariant.authProvider)) return undefined;
+        return resolveGatewayModel(agyVariant.authRef, index, options);
+      }
+      return resolveGatewayModel(target, index, options);
+    };
     geminiWeb = createRemoteGeminiWeb({
       config,
       storage,
@@ -108,18 +120,27 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       observeTurn: (model) => routing?.observeTurn?.(model) ?? {},
       worker: geminiWebWorker,
     });
-    const disabled = new Set(config.disabledProviders);
+    geminiRemote = createRemoteGeminiRemote({
+      config,
+      storage,
+      registry,
+      resolveModel,
+      observeTurn: (model) => routing?.observeTurn?.(model) ?? {},
+      worker: geminiRemoteWorker,
+    });
     let refreshing;
     const refresh = () => refreshing ??= (async () => {
       await storage.credentials.poll();
       await features.refresh();
       await geminiWeb.refresh();
+      await geminiRemote.refresh();
       await registry.refresh(config.discovery);
       if (registry.getError()) throw new Error("The server models file is invalid.");
       const models = registry.getAll("chat")
         .filter((model) => !disabled.has(model.provider))
         .map(normalizeCatalogModel);
       index = indexModelsByRequestId(models, new Set(models.map((model) => model.provider)), config.providerOrder);
+      listedModels = [...index.models, ...projectAgyVariantModels(index.models, disabled)];
     })().finally(() => { refreshing = undefined; });
     await refresh();
     const chooseFetch = (model) => model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : fetch;
@@ -140,7 +161,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     gateway = createAuthGatewayRouter({
       storage,
       resolveModel,
-      listModels: () => index.models,
+      listModels: () => listedModels,
       excludeProviders: disabled,
       fetch: testFetch,
       rawResponseHandoff(turn) {
@@ -209,7 +230,11 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         request,
         peer,
         scope,
-        async (req, p, s) => (await geminiWeb.handle(req, s)) ?? (await passthrough(req, s)) ?? gateway.route(req, p, s),
+        async (req, p, s) =>
+          (await geminiWeb.handle(req, s)) ??
+          (await geminiRemote.handle(req, s)) ??
+          (await passthrough(req, s)) ??
+          gateway.route(req, p, s),
       );
     if (routingFactory) routing = await routingFactory({ config, storage, registry, dispatch, resolveModel });
     else if (config.shimsConfig) {
@@ -291,9 +316,18 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         });
         let result;
         try {
-          result = await withAgyGatewayToolPolicy(body.tool_choice, () => (trace
-            ? traceContext.run(trace, () => (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope))
-            : (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope)));
+          const requestedModel = typeof body.model === "string" && Object.hasOwn(config.aliases, body.model)
+            ? config.aliases[body.model]
+            : body.model;
+          const agyVariant = resolveAgyVariantRef(requestedModel);
+          result = await withAgyGatewayToolPolicy(
+            body.tool_choice,
+            () => (trace
+              ? traceContext.run(trace, () => (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope))
+              : (routing?.dispatch ?? dispatch)(normalized, "private-unix", scope)),
+            process.env,
+            { formatOverride: agyVariant?.toolMode },
+          );
           if (!routing) result = await sanitizeDirectResponse(result);
         } catch (error) {
           if (trace) {
@@ -358,6 +392,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           active.clear();
           await routing?.close?.();
           await geminiWeb?.close?.();
+          await geminiRemote?.close?.();
           gateway.close();
           await features.close();
           storage.close();
@@ -368,6 +403,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     clearInterval(timer);
     await routing?.close?.();
     await geminiWeb?.close?.();
+    await geminiRemote?.close?.();
     gateway?.close();
     await features?.close?.();
     storage?.close();

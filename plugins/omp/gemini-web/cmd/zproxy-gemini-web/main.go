@@ -612,46 +612,6 @@ func (w *worker) handleCookies(rw http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (w *worker) handleBindSession(rw http.ResponseWriter, r *http.Request) {
-	var input struct {
-		TurnID       string   `json:"turnId"`
-		Handle       string   `json:"handle"`
-		SessionScope string   `json:"sessionScope"`
-		Key          string   `json:"key,omitempty"`
-		Keys         []string `json:"keys,omitempty"`
-		SessionTTLMs int64    `json:"sessionTtlMs,omitempty"`
-	}
-	if err := readJSONBody(r.Body, 32768, &input); err != nil {
-		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		return
-	}
-	turnID := strings.TrimSpace(input.TurnID)
-	handle := strings.TrimSpace(input.Handle)
-	seen := make(map[string]struct{}, len(input.Keys)+1)
-	scopedKeys := make([]string, 0, len(input.Keys)+1)
-	addRaw := func(raw string) {
-		scoped := scopedResumeKey(input.SessionScope, handle, raw)
-		if scoped == "" {
-			return
-		}
-		if _, dup := seen[scoped]; dup {
-			return
-		}
-		seen[scoped] = struct{}{}
-		scopedKeys = append(scopedKeys, scoped)
-	}
-	addRaw(input.Key)
-	for _, raw := range input.Keys {
-		addRaw(raw)
-	}
-	if turnID == "" || handle == "" || len(scopedKeys) == 0 {
-		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "turnId, handle, and key(s) are required")
-		return
-	}
-	bound := w.sessions.aliasMany(turnID, handle, scopedKeys, clampSessionTTL(input.SessionTTLMs))
-	writeJSON(rw, http.StatusOK, map[string]any{"bound": bound})
-}
-
 func (w *worker) handleRotate(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Account accountCredentials `json:"account"`
@@ -855,8 +815,6 @@ func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		w.handleRotate(cw, r)
 	case "POST /cookies":
 		w.handleCookies(cw, r)
-	case "POST /bind-session":
-		w.handleBindSession(cw, r)
 	case "POST /chat":
 		w.handleChat(cw, r)
 	default:

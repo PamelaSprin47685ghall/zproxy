@@ -250,6 +250,10 @@ tools:
 
 远端可通过薄静态 Go worker（`plugins/omp/bin/zproxy-gemini-web`，由 `python3 scripts/prepare-gemini-web.py` 基于未修改的 [Mag1cFall/Gemini-Web2API](https://github.com/Mag1cFall/Gemini-Web2API) 协议库编译，仅保留协议、Cookie 轮换与分词器，裁剪上游工具桥、桌面端与管理面板）接入 `gemini-web/<model>`。管理员运行 `./plugins/omp/bin/bun plugins/omp/gemini-web-login.mjs --config ./remote.json` 在真实浏览器完成 Google 登录（无头环境支持 `--cdp` / `--cookie-file` / `--paste`），凭据与其他厂商一样存入远端 `agent.db`，自动发现账号真实模型、轮换 `__Secure-1PSIDTS` 并支持多账号故障切换；工具调用由 zproxy 内置 OMP 的 XML dialect 透明编解码（远端编为 XML，本地还原为标准 OpenAI `tool_calls`），用户侧走正常原生工具即可，无需配置 `PI_DIALECT`。完整构建、登录与配置见 [Gemini Web 接入指南](docs/GEMINI_WEB.md)。
 
+### Gemini Remote（Robin gRPC 协议库包装 + OAuth 登录）
+
+远端也可通过薄静态 Go worker（`plugins/omp/bin/zproxy-gemini-remote`，由 `python3 scripts/prepare-gemini-remote.py` 基于未修改的 [KyongSik-Yoon/gemini-desktop-linux](https://github.com/KyongSik-Yoon/gemini-desktop-linux) 的 `internal/proto` 与 `internal/scotty` 协议库编译，裁剪本地工具执行、CUA、MCP 与磁盘单账号耦合）接入 `gemini-remote/<model>`。管理员运行 `./plugins/omp/bin/bun plugins/omp/gemini-remote-login.mjs --config ./remote.json` 完成 OAuth 2.0 PKCE 登录或 `--import-local` / `--import-token` 导入，凭据同样统一托管于远端 `agent.db`，自动刷新 Token 回写、按账号发现模型、支持 Robin 原生树状分叉续接与可选自动同意 TOS；同一账号池同时提供两个并行模型族：`gemini-remote/<model>`（OMP XML dialect 透明编解码）与 `gemini-native/<model>`（仿照 `agy` park/resume 的原生 AgentTask + 虚拟 MCP 桥模式，禁用桌面内置工具、通过 `list_mcp`/`execute_mcp` 直接输出标准 OpenAI `tool_calls`）。完整构建、登录与配置见 [Gemini Remote 接入指南](docs/GEMINI_REMOTE.md)。
+
 ### 下行范围和限制
 
 当前本地解析覆盖 OpenAI chat、Responses（含适配到该线格式的 Codex/Azure）、Anthropic、Google（含 Vertex）与 Gemini CLI 的受支持 SSE 路径。远端先检查有界的首段事件以保留前置错误和重试机会，再交接原字节；随后只保留有界的用量、健康、时序及必要的流续接处理。它不会在成功交接后重新组装整段 OMP 消息再序列化。

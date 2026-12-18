@@ -71,6 +71,28 @@ func TestChatReportsCannedRefusalAsFailureAndStillForwardsBody(t *testing.T) {
 	}
 }
 
+func TestActionCardAfterThoughtSignalsCancellation(t *testing.T) {
+	fake := newRootfixClient()
+	fake.streamFn = func(_ context.Context, _ gemini.GenerateRequest, emit func(gemini.Event) error) error {
+		if err := emit(gemini.Event{Kind: gemini.EventThought, Delta: "progress"}); err != nil {
+			return err
+		}
+		for _, part := range []string{" \nhttps://googleusercontent.com/act", "ion_card_content/82ce50aa-58b4-4227-8570-3740a5e5f310"} {
+			if err := emit(gemini.Event{Kind: gemini.EventText, Delta: part}); err != nil {
+				return err
+			}
+		}
+		return emit(gemini.Event{Kind: gemini.EventDone})
+	}
+	w := newWorker(func(gemini.AccountSource, string, bool) (webClient, error) { return fake, nil })
+	defer w.closeAll()
+	rec := postJSON(t, w, "/chat", map[string]any{"account": fixtureAccount(), "model": "gemini-4-neon", "messages": []map[string]any{{"role": "user", "content": "inspect"}}})
+	body := rec.Body.String()
+	if len(fake.requests) != 1 || !strings.Contains(body, `"action_card":"cancel"`) || !strings.Contains(body, "progress") || strings.Contains(body, "googleusercontent") || !strings.Contains(body, "[DONE]") {
+		t.Fatalf("attempts=%d, body=%s", len(fake.requests), body)
+	}
+}
+
 func TestChatLeavesOrdinaryAnswerAsSuccess(t *testing.T) {
 	fake := &fakeWebClient{
 		email: "alice@example.test",

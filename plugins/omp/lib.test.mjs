@@ -536,9 +536,19 @@ describe("lib/streams.mjs", () => {
     });
     const errReader = managedErr.getReader();
     expect(decoder.decode((await errReader.read()).value)).toBe("part1");
-    await expect(errReader.read()).rejects.toThrow();
+    await expect(errReader.read()).rejects.toThrow("managed boom");
     await errReader.cancel().catch(() => {});
     expect(errFinishes).toBe(1);
+
+    // 2b. Optional preserveErrorMessage surfaces explicit stream guard errors.
+    const preservedSrc = chunkedStream([bytesOf("ok"), bytesOf("never")], { errorAfterIndex: 1 });
+    const managedPreserved = wrapManagedStream(preservedSrc.stream, {
+      errorMessage: "fallback boom",
+      preserveErrorMessage: true,
+    });
+    const preservedReader = managedPreserved.getReader();
+    expect(decoder.decode((await preservedReader.read()).value)).toBe("ok");
+    await expect(preservedReader.read()).rejects.toThrow("upstream chunk boom");
 
     // 3. Downstream cancel path.
     let cancelFinishes = 0;

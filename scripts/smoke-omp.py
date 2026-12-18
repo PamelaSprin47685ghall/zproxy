@@ -498,11 +498,138 @@ finally:
         if real_gw_binary.is_file():
             ver = subprocess.check_output([str(real_gw_binary), "--version"], text=True, timeout=10).strip()
             require(ver.startswith("zproxy-gemini-web "), f"Unexpected zproxy-gemini-web --version output: {ver}")
+        # Exercise the real Gemini Remote worker IPC + agent.db OAuth path through the NativeAOT tunnel.
+        gr_access = "smoke-gr-access-secret-0123456789"
+        gr_refresh = "1//smoke-gr-refresh-secret-9876543210"
+        gr_secret = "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5"
+        gr_parts = ['<invoke name="read"><parameter name="path">', '远端.txt', '</parameter></invoke>']
+        gr_bind_marker = directory / "gr-bind-called.txt"
+        fake_gr_binary = directory / "fake-zproxy-gemini-remote.py"
+        fake_gr_binary.write_text(f"""#!{sys.executable}
+import argparse, http.server, json, os, signal, socketserver, sys
+
+parts = {gr_parts!r}
+expected_access = {gr_access!r}
+expected_refresh = {gr_refresh!r}
+expected_secret = {gr_secret!r}
+bind_marker = {str(gr_bind_marker)!r}
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length else b"{{}}"
+        body = json.loads(raw.decode("utf-8"))
+        if self.path == "/bind-session":
+            with open(bind_marker, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"turnId": body.get("turnId"), "keys": body.get("keys")}}) + "\\n")
+            out = json.dumps({{"bound": True}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if self.path == "/tokens":
+            out = json.dumps({{
+                "handle": body.get("handle", ""),
+                "accessToken": expected_access + "-refreshed",
+                "refreshToken": expected_refresh,
+                "expiryMs": 4102444800000,
+                "tokenVersion": 1,
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if self.path == "/chat":
+            acc = body.get("account", {{}})
+            if acc.get("refreshToken") != expected_refresh or acc.get("clientSecret") != expected_secret:
+                err = json.dumps({{"error": {{"type": "authentication_error", "message": "missing oauth creds"}}}}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            chunks = []
+            for delta in parts:
+                chunks.append("data: " + json.dumps({{
+                    "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                    "model": body.get("model", "gemini-4-neon"),
+                    "choices": [{{"index": 0, "delta": {{"content": delta}}, "finish_reason": None}}],
+                }}, ensure_ascii=False) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                "model": body.get("model", "gemini-4-neon"),
+                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
+            }}) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                "model": body.get("model", "gemini-4-neon"),
+                "choices": [], "usage": {{"prompt_tokens": 11, "completion_tokens": 6, "total_tokens": 17}},
+            }}) + "\\n\\n")
+            chunks.append("data: [DONE]\\n\\n")
+            payload = "".join(chunks).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--socket", required=True)
+args = parser.parse_args()
+if os.path.exists(args.socket):
+    os.unlink(args.socket)
+srv = UnixHTTPServer(args.socket, Handler)
+os.chmod(args.socket, 0o600)
+def stop(*_):
+    srv.shutdown()
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+try:
+    srv.serve_forever()
+finally:
+    srv.server_close()
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+""")
+        fake_gr_binary.chmod(0o700)
+        seed_gr_script = (
+            'import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage"; '
+            'import { encodeGeminiRemoteCredential, GEMINI_REMOTE_PROVIDER } from "./gemini-remote-auth.mjs"; '
+            f'const s = await AuthStorage.create({json.dumps(str(directory / "auth.db"))}, {{}}); '
+            'await s.credentials.upsertOAuth(GEMINI_REMOTE_PROVIDER, { type: "oauth", ...encodeGeminiRemoteCredential({ '
+            f'accessToken: {json.dumps(gr_access)}, refreshToken: {json.dumps(gr_refresh)}, '
+            f'clientId: "123456789012-smoke.apps.googleusercontent.com", clientSecret: {json.dumps(gr_secret)}, '
+            'deviceId: "SMOKE-GR-DEV-01", email: "smoke-gr@example.test", accountId: "smoke-gr", tier: "Ultra", contextWindow: 1048576, '
+            'models: [{ id: "gemini-4-neon", displayName: "4 Neon", modeVariantId: "797f3d0293f288ad", modeCategory: 3, thinkingLevels: ["low", "medium", "high"], contextWindow: 1048576 }] }) }); '
+            's.close();'
+        )
+        subprocess.run([str(Path(omp_dir) / "bin/bun"), "-e", seed_gr_script], cwd=str(omp_dir), check=True)
+        real_gr_binary = Path(omp_dir) / "bin/zproxy-gemini-remote"
+        if real_gr_binary.is_file():
+            ver = subprocess.check_output([str(real_gr_binary), "--version"], text=True, timeout=10).strip()
+            require(ver.startswith("zproxy-gemini-remote "), f"Unexpected zproxy-gemini-remote --version output: {ver}")
         config.write_text(json.dumps({"version": 1, "authDatabase": str(directory / "auth.db"), "modelsFile": str(models),
                                      "modelCache": str(directory / "models.db"), "discovery": "offline",
                                      "aliases": {"fixture-alias": f"{provider}/{model_id}"},
                                      "textDialectProviders": ["fixture-dialect"],
-                                     "geminiWeb": {"enabled": True, "binary": str(fake_gw_binary)}}))
+                                     "geminiWeb": {"enabled": True, "binary": str(fake_gw_binary)},
+                                     "geminiRemote": {"enabled": True, "binary": str(fake_gr_binary)}}))
         models.chmod(0o600)
         config.chmod(0o600)
         try:
@@ -849,6 +976,74 @@ finally:
                         tcs = choice["message"].get("tool_calls") or []
                         require(len(tcs) == 1 and tcs[0]["function"]["name"] == "read" and json.loads(tcs[0]["function"]["arguments"]) == {"path": "网页.txt"},
                                 f"Unexpected buffered native tool_calls: {tcs!r}.")
+            phase = "checking Gemini Remote streaming, XML tool decoding, bind-session, and secret isolation"
+            for stream in (True, False):
+                body = json.dumps({"model": "gemini-remote/gemini-4-neon", "stream": stream,
+                                   "messages": dialect_history + [{"role": "user", "content":
+                                       "gemini-remote-stream" if stream else "gemini-remote-buffered"}],
+                                   "tools": [], "tool_choice": "none"}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    require(response.status == 200, f"Gemini Remote completion returned {response.status}.")
+                    safe_headers(response)
+                    raw_reply = response.read(65537)
+                    for secret_val in (gr_access, gr_refresh, gr_secret):
+                        require(secret_val.encode() not in raw_reply,
+                                "A Gemini Remote OAuth credential leaked into the tunnel response.")
+                    if stream:
+                        require(b"data: [DONE]" in raw_reply, "Gemini Remote SSE did not finish.")
+                        events = [json.loads(line[6:]) for line in raw_reply.splitlines()
+                                  if line.startswith(b"data: {")]
+                        text = "".join(choice.get("delta", {}).get("content", "")
+                                       for event in events for choice in event.get("choices", []))
+                    else:
+                        value = json.loads(raw_reply)
+                        choice = value["choices"][0]
+                        require("tool_calls" not in choice["message"], "Buffered Gemini Remote took ownership of tools.")
+                        require(choice["finish_reason"] == "stop", "Buffered Gemini Remote stop reason changed.")
+                        text = choice["message"]["content"]
+                    require(text == "".join(gr_parts), "Gemini Remote XML or Unicode changed across the tunnel.")
+            for stream in (True, False):
+                body = json.dumps({"model": "gemini-remote/gemini-4-neon", "stream": stream,
+                                   "messages": [{"role": "user", "content": "read remote file"}],
+                                   "tools": native_tools}).encode()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                    connection.request("POST", "/v1/chat/completions", body, caller_headers)
+                    response = connection.getresponse()
+                    require(response.status == 200, f"Gemini Remote native-tool completion returned {response.status}.")
+                    safe_headers(response)
+                    raw_reply = response.read(65537)
+                    for secret_val in (gr_access, gr_refresh, gr_secret):
+                        require(secret_val.encode() not in raw_reply,
+                                "A Gemini Remote OAuth credential leaked into the native-tool tunnel response.")
+                    if stream:
+                        require(b"data: [DONE]" in raw_reply, "Gemini Remote native-tool SSE did not finish.")
+                        events = [json.loads(line[6:]) for line in raw_reply.splitlines()
+                                  if line.startswith(b"data: {")]
+                        calls = {}
+                        finish = None
+                        for event in events:
+                            for choice in event.get("choices", []):
+                                if choice.get("finish_reason"):
+                                    finish = choice["finish_reason"]
+                                for tc in choice.get("delta", {}).get("tool_calls", []):
+                                    entry = calls.setdefault(tc["index"], {"name": "", "arguments": ""})
+                                    fn = tc.get("function") or {}
+                                    entry["name"] += fn.get("name", "")
+                                    entry["arguments"] += fn.get("arguments", "")
+                        require(finish == "tool_calls", f"Expected streaming finish_reason=tool_calls, got {finish!r}.")
+                        require(len(calls) == 1 and calls[0]["name"] == "read" and json.loads(calls[0]["arguments"]) == {"path": "远端.txt"},
+                                f"Unexpected streaming Gemini Remote native tool_calls: {calls!r}.")
+                    else:
+                        value = json.loads(raw_reply)
+                        choice = value["choices"][0]
+                        require(choice["finish_reason"] == "tool_calls", f"Expected buffered finish_reason=tool_calls, got {choice['finish_reason']!r}.")
+                        tcs = choice["message"].get("tool_calls") or []
+                        require(len(tcs) == 1 and tcs[0]["function"]["name"] == "read" and json.loads(tcs[0]["function"]["arguments"]) == {"path": "远端.txt"},
+                                f"Unexpected buffered Gemini Remote native tool_calls: {tcs!r}.")
+            require(gr_bind_marker.is_file() and gr_bind_marker.read_text(encoding="utf-8").strip() != "",
+                    "Gemini Remote /bind-session was not called after completion.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)
@@ -861,7 +1056,7 @@ finally:
                 print("Origin:", failures.get_nowait())
             for log in logs:
                 content = log.read_text(errors="replace")[-8000:]
-                for secret in (password, provider_key, caller_key, user_uuid):
+                for secret in (password, provider_key, caller_key, user_uuid, gr_access, gr_refresh, gr_secret):
                     if secret:
                         content = content.replace(secret, "[redacted]")
                 print(log.name + ":\n" + content)

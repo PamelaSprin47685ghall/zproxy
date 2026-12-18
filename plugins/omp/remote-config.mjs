@@ -23,6 +23,7 @@ export const CONFIG_KEYS = new Set([
   "passthroughProviders",
   "textDialectProviders",
   "geminiWeb",
+  "geminiRemote",
 ]);
 
 const GEMINI_WEB_KEYS = new Set([
@@ -36,6 +37,37 @@ const GEMINI_WEB_KEYS = new Set([
   "headerTimeoutMs",
   "idleTimeoutMs",
 ]);
+
+const GEMINI_REMOTE_KEYS = new Set([
+  "enabled",
+  "proxy",
+  "binary",
+  "clientId",
+  "clientSecret",
+  "continueSession",
+  "sessionTtlMs",
+  "saveHistory",
+  "autoAcceptTos",
+  "concurrency",
+  "headerTimeoutMs",
+  "idleTimeoutMs",
+]);
+
+const PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+
+function validateProxyUrl(value, label) {
+  plain(value, 1024, label);
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${label}.`);
+  }
+  if (!PROXY_SCHEMES.has(parsed.protocol) || !parsed.hostname) {
+    throw new Error(`Invalid ${label}.`);
+  }
+  return value;
+}
 
 /** Assert a bounded, non-empty, control-character-free UTF-8 string. */
 export function plain(value, max, label) {
@@ -137,6 +169,37 @@ export function validateConfig(value, base = process.cwd()) {
     if (gw.proxy !== undefined && gw.proxy !== "") plain(gw.proxy, 1024, "geminiWeb.proxy");
     if (gw.binary !== undefined) gw.binary = resolve(base, plain(gw.binary, 4096, "geminiWeb.binary"));
     config.geminiWeb = gw;
+  }
+  if (config.geminiRemote !== undefined && typeof config.geminiRemote !== "boolean") {
+    if (!config.geminiRemote || typeof config.geminiRemote !== "object" || Array.isArray(config.geminiRemote)) {
+      throw new Error("Invalid geminiRemote configuration.");
+    }
+    const gr = { ...config.geminiRemote };
+    for (const key of Object.keys(gr)) {
+      if (!GEMINI_REMOTE_KEYS.has(key)) throw new Error(`Unknown geminiRemote configuration field: ${key}`);
+    }
+    for (const key of ["enabled", "continueSession", "saveHistory", "autoAcceptTos"]) {
+      if (gr[key] !== undefined && typeof gr[key] !== "boolean") throw new Error(`Invalid geminiRemote.${key}.`);
+    }
+    if (
+      gr.sessionTtlMs !== undefined &&
+      (!Number.isInteger(gr.sessionTtlMs) || gr.sessionTtlMs < 60000 || gr.sessionTtlMs > 86400000)
+    ) {
+      throw new Error("Invalid geminiRemote.sessionTtlMs.");
+    }
+    if (gr.concurrency !== undefined && (!Number.isInteger(gr.concurrency) || gr.concurrency < 0 || gr.concurrency > 64)) {
+      throw new Error("Invalid geminiRemote.concurrency.");
+    }
+    for (const key of ["headerTimeoutMs", "idleTimeoutMs"]) {
+      if (gr[key] !== undefined && (!Number.isInteger(gr[key]) || gr[key] < 5000 || gr[key] > 1800000)) {
+        throw new Error(`Invalid geminiRemote.${key}.`);
+      }
+    }
+    if (gr.proxy !== undefined && gr.proxy !== "") validateProxyUrl(gr.proxy, "geminiRemote.proxy");
+    if (gr.binary !== undefined) gr.binary = resolve(base, plain(gr.binary, 4096, "geminiRemote.binary"));
+    if (gr.clientId !== undefined) plain(gr.clientId, 512, "geminiRemote.clientId");
+    if (gr.clientSecret !== undefined) plain(gr.clientSecret, 512, "geminiRemote.clientSecret");
+    config.geminiRemote = gr;
   }
   return config;
 }

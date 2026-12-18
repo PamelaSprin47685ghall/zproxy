@@ -11,12 +11,16 @@ import (
 // errCannedFailure is the worker's own verdict for a canned refusal.
 var errCannedFailure = errors.New("Gemini Web returned a canned failure reply")
 
-// errorCardPattern matches Google Gemini Web inline error cards emitted in place of a reply.
-var errorCardPattern = regexp.MustCompile(`(?i)https?://googleusercontent\.com/card_content/\d+`)
+var actionCardPattern = regexp.MustCompile(`(?i)^https?://googleusercontent\.com/action_card_content/[a-z0-9-]+`)
+
+// A plain error card, unlike an interactive action, is a failed generation.
+var errorCardPattern = regexp.MustCompile(`(?i)https?://googleusercontent\.com/card_content/[a-z0-9-]+`)
 
 var errorCardPrefixes = []string{
 	"http://googleusercontent.com/card_content/",
 	"https://googleusercontent.com/card_content/",
+	"http://googleusercontent.com/action_card_content/",
+	"https://googleusercontent.com/action_card_content/",
 }
 
 // cannedFailures are the refusal wordings Google substitutes for an answer.
@@ -108,7 +112,9 @@ func isCannedFailurePrefix(text string) bool {
 func cannedFailureError(text string) error {
 	message := "官网返回了固定的失败回复"
 	if matched, ok := leadingCannedFailure(text); ok {
-		message += "：" + matched
+		if !errorCardPattern.MatchString(matched) {
+			message += "：" + matched
+		}
 	}
 	return &gemini.ProtocolError{
 		HTTPStatus: 502,

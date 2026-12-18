@@ -2,17 +2,20 @@
 // routing, usage, and XML tool-dialect encoding while the slim static Go worker
 // owns only the upstream Mag1cFall/Gemini-Web2API protocol layer.
 import { createHash, randomUUID } from "node:crypto";
-import { seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { recordGatewayUsage } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { resolveVariantCredentials } from "./features/gemini-common/credentials.mjs";
+import { createChannelSessionDriver, dispatchWorkerTurn } from "./features/gemini-common/session-driver.mjs";
 import { descriptorFor, serializeRecipe } from "./contract.mjs";
 import { createGeminiWebCatalog } from "./features/gemini-web/catalog.mjs";
 import { accountPayload, normalizeGeminiWebConfig } from "./features/gemini-web/config.mjs";
 import {
   canonicalXmlAssistantReplies,
   guardDialectStream,
-  hashWorkerHistory,
   prepareGeminiWebRequest,
+  sanitizeWebSystemText,
+  sanitizeWebUserText,
 } from "./features/gemini-web/request.mjs";
 import {
   GEMINI_WEB_PROVIDER,
@@ -21,8 +24,10 @@ import {
 } from "./gemini-web-auth.mjs";
 import { createGeminiWebWorker, hasGeminiWebBinary } from "./gemini-web-worker.mjs";
 import { classifyThrownError, extractErrorText, MAX_ERROR_DETAIL_CHARS, openaiErrorResponse } from "./lib/errors.mjs";
+import { getGeminiVariant } from "./lib/gemini-variants.mjs";
 import { pickSafeHeaders, PRIVATE_HEADERS, sanitizeModelAlias } from "./lib/headers.mjs";
 import { wrapManagedStream } from "./lib/streams.mjs";
+import { GEMINI_WEB_INLINE_LIMITS } from "./lib/replay-chunker.mjs";
 import { createByteUsageTap as usageTap, createUsageTap } from "./lib/usage.mjs";
 import { admit, framed, rejectedResponse } from "./remote-handoff.mjs";
 import { traceContext } from "./trace.mjs";
@@ -50,6 +55,7 @@ export function createRemoteGeminiWeb({
   worker: injectedWorker,
 }) {
   const settings = normalizeGeminiWebConfig(config.geminiWeb);
+  const sessionDriver = createChannelSessionDriver({ defaultTtlMs: settings.sessionTtlMs });
   let worker = injectedWorker;
   const ownWorker = !injectedWorker;
   const seenCookieVersion = new Map();
@@ -94,7 +100,8 @@ export function createRemoteGeminiWeb({
     if (!catalog.isEnabled()) return undefined;
     const body = await request.clone().json();
     const model = resolveModel(body.model);
-    if (!model || model.provider !== GEMINI_WEB_PROVIDER) return undefined;
+    const variant = getGeminiVariant(model?.provider);
+    if (!model || variant?.channel !== "web") return undefined;
     if (scope.completionPath === "/v1/completions") {
       return failureResponse(400, "Gemini Web requires chat completions (/v1/chat/completions).");
     }
@@ -123,10 +130,13 @@ export function createRemoteGeminiWeb({
     const keyHash = createHash("sha256")
       .update(JSON.stringify([model.id, body.prompt_cache_key ?? body.messages?.[0]]))
       .digest("hex");
-    const session = scope.credentialSessionId(GEMINI_WEB_PROVIDER, keyHash);
-    const initial = await registry.getApiKeyWithCredentialForProvider(GEMINI_WEB_PROVIDER, session, {
-      modelId: model.id,
-      baseUrl: model.baseUrl,
+    const session = scope.credentialSessionId(variant.authProvider, keyHash);
+    const { initial, resolver, metaByKey } = await resolveVariantCredentials({
+      registry,
+      storage,
+      authProvider: variant.authProvider,
+      model,
+      session,
       signal: request.signal,
     });
     if (!initial?.apiKey) {
@@ -135,17 +145,6 @@ export function createRemoteGeminiWeb({
         "No signed-in Gemini Web account is configured. Run gemini-web-login.mjs to sign in with your browser.",
       );
     }
-
-    const metaByKey = new Map();
-    const remember = (entry) => {
-      if (entry && typeof entry === "object" && typeof entry.apiKey === "string") {
-        metaByKey.set(entry.apiKey, entry);
-      }
-      return entry;
-    };
-    remember(initial);
-    const resolveKey = registry.resolver(model, session);
-    const resolver = seedApiKeyResolver(initial, async (context) => remember(await resolveKey(context)));
 
     const controller = new AbortController();
     const onAbort = () => controller.abort(request.signal.reason);
@@ -197,49 +196,26 @@ export function createRemoteGeminiWeb({
           observer.onContact?.(new URL("https://gemini.google.com/"));
           trace?.write("upstream_request", { url: "unix://zproxy-gemini-web/chat", method: "POST", model: model.id });
           const currentWorker = getWorker();
-          let reply = await currentWorker.chat({
+          let { reply } = await dispatchWorkerTurn({
+            currentWorker,
+            controller,
+            settings,
+            scope,
+            model,
+            modelAlias: sanitizeModelAlias(body.model),
+            prepared,
             account: accountPayload(settings, handleId, decoded),
-            model: model.id,
-            messages: prepared.messages,
-            ...(prepared.reasoningEffort ? { reasoning_effort: prepared.reasoningEffort } : {}),
-            ...(prepared.turnDirective ? { turn_directive: prepared.turnDirective } : {}),
-            include_usage: prepared.includeUsage,
-            ...(settings.continueSession ? {
-              continue_session: true,
-              session_ttl_ms: settings.sessionTtlMs,
-              session_scope: scope.name,
-              ...(prepared.continuationToolCatalog ? { continuation_tool_catalog: prepared.continuationToolCatalog } : {}),
-              ...(prepared.resumeKey ? { resume_key: prepared.resumeKey } : {}),
-              ...(prepared.resumeCandidates.length > 0 ? { resume_candidates: prepared.resumeCandidates } : {}),
-            } : {}),
-            ...(prepared.useXmlDecode ? { client_tools: true } : {}),
-          }, { signal: controller.signal });
-
-          if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
-            const bindAlias =
-              settings.continueSession && prepared.useXmlDecode && typeof currentWorker.bindSession === "function"
-                ? async ({ turnId, text }) => {
-                    try {
-                      const variants = canonicalXmlAssistantReplies(text, model.id, prepared.activeTools, prepared.allTools);
-                      const canonicalKeys = [...new Set(
-                        variants.map((variantText) => hashWorkerHistory([
-                          ...prepared.messages,
-                          { role: "assistant", content: variantText },
-                        ])),
-                      )];
-                      if (canonicalKeys.length === 0) return;
-                      await currentWorker.bindSession({
-                        turnId,
-                        handle: handleId,
-                        sessionScope: scope.name,
-                        key: canonicalKeys[0],
-                        keys: canonicalKeys,
-                        sessionTtlMs: settings.sessionTtlMs,
-                      });
-                    } catch {}
-                  }
-                : undefined;
-            if (reply.body) reply = guardDialectStream(reply, bindAlias);
+            handleId,
+            sessionDriver,
+            native: false,
+            safeLimit: GEMINI_WEB_INLINE_LIMITS.inline_safe_limit,
+            chunkBudget: GEMINI_WEB_INLINE_LIMITS.inline_chunk_budget,
+            sanitizeSystem: sanitizeWebSystemText,
+            sanitizeUser: sanitizeWebUserText,
+            canonicalVariantFn: (text) => canonicalXmlAssistantReplies(text, model.id, prepared.activeTools, prepared.allTools),
+            guardStream: (response) => guardDialectStream(response),
+          });
+          if (reply.ok) {
             const checked = await admit(reply, controller.signal, settings.headerTimeoutMs, undefined, observer.classifyError);
             if (checked.error) reply = checked.error;
             else reply = checked.response;
@@ -327,6 +303,7 @@ export function createRemoteGeminiWeb({
         onFinish: finish,
         signal: controller.signal,
         idleTimeoutMs: settings.idleTimeoutMs,
+        preserveErrorMessage: true,
         errorMessage: "The Gemini Web response stopped.",
       }), { status: response.status, headers });
     } catch (error) {

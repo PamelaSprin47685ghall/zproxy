@@ -13,8 +13,11 @@ const SKIP_DIRS = new Set(["node_modules", "vendor", "forge", "bin", "plugins", 
 const EXPECTED_LIB_MODULES = Object.freeze([
   "decode-frame.mjs",
   "errors.mjs",
+  "gemini-variants.mjs",
   "headers.mjs",
   "media.mjs",
+  "prefix-trie.mjs",
+  "pug-replay.mjs",
   "sse.mjs",
   "streams.mjs",
   "usage.mjs",
@@ -53,12 +56,14 @@ const ROOT_NO_ROUTER_FILES = new Set([
   "remote-handoff.mjs",
   "remote-passthrough.mjs",
   "remote-gemini-web.mjs",
+  "remote-gemini-remote.mjs",
 ]);
 
 const RUNTIME_ENTRYPOINTS = Object.freeze([
   "local.mjs",
   "remote.mjs",
   "gemini-web-login.mjs",
+  "gemini-remote-login.mjs",
 ]);
 
 const transpiler = new Bun.Transpiler({ loader: "js" });

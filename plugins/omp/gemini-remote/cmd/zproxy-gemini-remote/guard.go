@@ -1,0 +1,268 @@
+package main
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+)
+
+const (
+	openingHoldBytes               = 600
+	maxToolClaimHoldBytes          = 4096
+	maxLeadingWhitespaceBytes      = 256
+	maxConsecutiveBlankDeltaBytes  = 512
+	maxVisibleTrailingNewlines     = 2
+	maxPendingIndentBytes          = 64
+	maxInvokeSignatureBytes        = 64 << 10
+	maxConsecutiveDuplicateInvokes = 5
+)
+
+var errStreamWhitespaceRunaway = errors.New("upstream entered a runaway whitespace degeneration loop")
+
+var (
+	clientPromptBillingLinePattern = regexp.MustCompile(`(?im)^[ \t]*x-anthropic-billing-header:[^\n]*\n?`)
+	clientPromptSystemConvBlock    = regexp.MustCompile(`(?is)<system-conventions>\s*.*?</system-conventions>\s*`)
+	clientPromptAgentIdentityRe    = regexp.MustCompile(`(?i)\bYou are (?:Claude Code|Anthropic's official CLI|OpenAI Codex|Cursor|Windsurf)[^.\n]*\.?`)
+	clientPromptExcessBlankLines   = regexp.MustCompile(`\n{3,}`)
+
+	quotaClaimRe  = regexp.MustCompile(`(?i)\b(?:quota|usage\s+limit|rate\s+limit|tool\s+limit|call\s+limit)\b.*\b(?:exhausted|exceeded|reached|hit|remaining)\b`)
+	toolRefusalRe = regexp.MustCompile(`(?i)\b(?:i\s+(?:cannot|can't|do\s+not\s+have\s+access\s+to|don't\s+have\s+access\s+to|am\s+unable\s+to)\s+(?:run|execute|use|invoke|call|access)\s+(?:local\s+)?(?:tools?|commands?|files?|shell|bash|the\s+filesystem)|no\s+tools?\s+(?:are\s+)?available)\b`)
+	barePromiseRe = regexp.MustCompile(`(?i)^\s*(?:i(?:'ll|\s+will)\s+(?:now\s+)?(?:check|inspect|read|run|search|look\s+at|open|execute)\b|let\s+me\s+(?:check|inspect|read|run|search|look\s+at|open|execute)\b)[^<\n]{0,160}[.:]?\s*$`)
+)
+
+func sanitizeClientPromptText(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := strings.ReplaceAll(text, "\r\n", "\n")
+	cleaned = clientPromptBillingLinePattern.ReplaceAllString(cleaned, "")
+	cleaned = clientPromptSystemConvBlock.ReplaceAllString(cleaned, "")
+	cleaned = clientPromptAgentIdentityRe.ReplaceAllString(cleaned, "")
+	cleaned = clientPromptExcessBlankLines.ReplaceAllString(cleaned, "\n\n")
+	return strings.TrimSpace(cleaned)
+}
+
+// Card handles are internal to Gemini's UI, not links the caller can open.
+var actionCardPattern = regexp.MustCompile(`(?i)^https?://googleusercontent\.com/action_card_content/[a-z0-9-]+`)
+var errorCardPattern = regexp.MustCompile(`(?i)^https?://googleusercontent\.com/card_content/[a-z0-9-]+`)
+
+func isActionCard(text string) bool {
+	return actionCardPattern.MatchString(strings.TrimSpace(text))
+}
+
+const cancelledCard = "[Action card cancelled]"
+
+func looksLikeFailureReply(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if errorCardPattern.MatchString(trimmed) {
+		return true
+	}
+	if trimmed == "" || len(trimmed) > 600 {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	canned := []string{
+		"something went wrong",
+		"i'm unable to help with that",
+		"i cannot help with that right now",
+		"there was an error generating a response",
+		"couldn't generate a response",
+		"this request couldn't be completed",
+		"support.google.com/gemini",
+	}
+	for _, marker := range canned {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasXMLInvokeTag(text string) bool {
+	return strings.Contains(text, "<invoke") || strings.Contains(text, "<tool_call")
+}
+
+// detectToolClaimIssue inspects buffered opening text when client_tools=true.
+// Returns (reason, shouldWait) where reason!="" signals a retryable hallucinated
+// tool refusal/quota claim or bare promise without an XML tool invocation.
+func detectToolClaimIssue(text string, final bool) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", !final
+	}
+	if hasXMLInvokeTag(trimmed) {
+		return "", false
+	}
+	if quotaClaimRe.MatchString(trimmed) {
+		return "model falsely claimed tool quota exhaustion", false
+	}
+	if toolRefusalRe.MatchString(trimmed) {
+		return "model falsely claimed local tools are unavailable", false
+	}
+	if barePromiseRe.MatchString(trimmed) {
+		if !final && len(trimmed) < maxToolClaimHoldBytes {
+			return "", true
+		}
+		return "model promised a tool action without emitting an invocation", false
+	}
+	if !final && len(trimmed) < openingHoldBytes {
+		return "", true
+	}
+	return "", false
+}
+
+func xmlToolCorrectionDirective(issue string) string {
+	low := strings.ToLower(issue)
+	switch {
+	case strings.Contains(low, "promised a tool action"):
+		return `Your previous draft announced an action without emitting any XML tool call. Immediately emit the required tool call(s) using <invoke name="..."><parameter name="...">...</parameter></invoke> now—do not narrate without invoking.`
+	case strings.Contains(low, "quota") || strings.Contains(low, "unavailable"):
+		return `Your previous draft mistakenly claimed tool call limits/quotas were reached or that local tools are unavailable. All tools declared in <tools> execute on the user's client with NO built-in quota or call-count limit. Immediately emit valid XML tool call(s) using <invoke name="..."><parameter name="...">...</parameter></invoke> to continue.`
+	case strings.Contains(low, "whitespace") || strings.Contains(low, "empty"):
+		return `Respond directly with visible content or valid XML <invoke> tool call(s) without leading blank lines.`
+	case strings.Contains(low, "duplicate") || strings.Contains(low, "repetition"):
+		return `Emit each distinct tool call at most once for this step and then stop; never repeat identical <invoke> blocks.`
+	default:
+		return ""
+	}
+}
+
+// blankRunFilter strips leading blank lines, suppresses excess consecutive
+// newline-only SSE frames (preventing "receiving 1.3K events" blank-frame floods),
+// and trips errStreamWhitespaceRunaway when the model degenerates into an
+// unbounded whitespace loop.
+type blankRunFilter struct {
+	atStart               bool
+	emittedNewlines       int
+	consecutiveBlankBytes int
+	pendingIndent         strings.Builder
+}
+
+func newBlankRunFilter() blankRunFilter {
+	return blankRunFilter{
+		atStart:         true,
+		emittedNewlines: maxVisibleTrailingNewlines,
+	}
+}
+
+func (f *blankRunFilter) filter(delta string) (string, error) {
+	if delta == "" {
+		return "", nil
+	}
+	var out strings.Builder
+	for i := range len(delta) {
+		ch := delta[i]
+		switch ch {
+		case '\r':
+			f.consecutiveBlankBytes++
+			if f.consecutiveBlankBytes >= maxConsecutiveBlankDeltaBytes {
+				return "", errStreamWhitespaceRunaway
+			}
+		case '\n':
+			f.consecutiveBlankBytes++
+			if f.consecutiveBlankBytes >= maxConsecutiveBlankDeltaBytes {
+				return "", errStreamWhitespaceRunaway
+			}
+			f.pendingIndent.Reset()
+			if !f.atStart && f.emittedNewlines < maxVisibleTrailingNewlines {
+				out.WriteByte('\n')
+				f.emittedNewlines++
+			}
+		case ' ', '\t':
+			f.consecutiveBlankBytes++
+			if f.consecutiveBlankBytes >= maxConsecutiveBlankDeltaBytes {
+				return "", errStreamWhitespaceRunaway
+			}
+			if f.atStart || f.emittedNewlines >= maxVisibleTrailingNewlines {
+				if f.pendingIndent.Len() < maxPendingIndentBytes {
+					f.pendingIndent.WriteByte(ch)
+				}
+			} else {
+				out.WriteByte(ch)
+			}
+		default:
+			f.atStart = false
+			f.consecutiveBlankBytes = 0
+			f.emittedNewlines = 0
+			if f.pendingIndent.Len() > 0 {
+				out.WriteString(f.pendingIndent.String())
+				f.pendingIndent.Reset()
+			}
+			out.WriteByte(ch)
+		}
+	}
+	return out.String(), nil
+}
+
+// invokeLoopGuard detects runaway consecutive identical <invoke>...</invoke>
+// tool-call repetition loops in O(1) bounded memory.
+type invokeLoopGuard struct {
+	buf         string
+	inInvoke    bool
+	oversized   bool
+	lastSig     string
+	repeatCount int
+}
+
+func (g *invokeLoopGuard) feed(delta string) bool {
+	if delta == "" {
+		return false
+	}
+	g.buf += delta
+	for {
+		if !g.inInvoke {
+			idx := strings.Index(g.buf, "<invoke")
+			if idx < 0 {
+				if strings.TrimSpace(g.buf) != "" {
+					g.lastSig = ""
+					g.repeatCount = 0
+				}
+				// Keep at most the tail that could prefix "<invoke".
+				if len(g.buf) > 7 {
+					tail := g.buf[len(g.buf)-7:]
+					g.buf = tail
+				}
+				return false
+			}
+			if strings.TrimSpace(g.buf[:idx]) != "" {
+				g.lastSig = ""
+				g.repeatCount = 0
+			}
+			g.buf = g.buf[idx:]
+			g.inInvoke = true
+			g.oversized = false
+		}
+
+		closeIdx := strings.Index(g.buf, "</invoke>")
+		if closeIdx < 0 {
+			if len(g.buf) > maxInvokeSignatureBytes {
+				g.oversized = true
+				// Retain only the last 16 bytes to match a split "</invoke>".
+				g.buf = g.buf[len(g.buf)-16:]
+			}
+			return false
+		}
+
+		end := closeIdx + len("</invoke>")
+		block := g.buf[:end]
+		g.buf = g.buf[end:]
+		g.inInvoke = false
+
+		if g.oversized {
+			g.oversized = false
+			g.lastSig = ""
+			g.repeatCount = 0
+			continue
+		}
+		sig := strings.Join(strings.Fields(block), " ")
+		if sig != "" && sig == g.lastSig {
+			g.repeatCount++
+			if g.repeatCount >= maxConsecutiveDuplicateInvokes {
+				return true
+			}
+		} else {
+			g.lastSig = sig
+			g.repeatCount = 1
+		}
+	}
+}

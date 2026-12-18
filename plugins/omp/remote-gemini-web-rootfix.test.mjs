@@ -7,7 +7,7 @@ import {
   hashWorkerHistory,
   prepareGeminiWebRequest,
 } from "./features/gemini-web/request.mjs";
-import { GEMINI_WEB_PROVIDER, encodeGeminiWebCredential } from "./gemini-web-auth.mjs";
+import { GEMINI_WEB_PROVIDER, WEB_XML_PROVIDER, encodeGeminiWebCredential } from "./gemini-web-auth.mjs";
 import { canonicalizeXmlAssistantVariants } from "./lib/xml-dialect.mjs";
 import { createRemoteGeminiWeb } from "./remote-gemini-web.mjs";
 
@@ -43,7 +43,7 @@ const TOOLS = [
 
 const MODEL = {
   id: "gemini-4-neon",
-  provider: GEMINI_WEB_PROVIDER,
+  provider: WEB_XML_PROVIDER,
   api: "openai-completions",
   baseUrl: "https://gemini.google.com",
   reasoning: true,
@@ -116,7 +116,7 @@ function makeRegistryStub() {
   };
 }
 
-function makeSseResponse(turnId, contentDeltas, { includeDone = true } = {}) {
+function makeSseResponse(turnId, contentDeltas, { includeDone = true, session = null } = {}) {
   const frames = [
     `data: ${JSON.stringify({
       id: turnId,
@@ -143,6 +143,9 @@ function makeSseResponse(turnId, contentDeltas, { includeDone = true } = {}) {
       choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
     })}\n\n`,
   ];
+  if (session) {
+    frames.push(`data: ${JSON.stringify({ id: turnId, zproxy_session: session })}\n\n`);
+  }
   if (includeDone) frames.push("data: [DONE]\n\n");
   return new Response(
     new ReadableStream({
@@ -413,47 +416,8 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
     expect(settledWhenDoneArrived).toBe(true);
   });
 
-  const BIND_MATRIX = [
-    {
-      name: "delayed bindSession (120ms) finishes before downstream [DONE] and binds all canonical variants",
-      rawReply: MULTI_SEGMENT_RAW,
-      bindMode: "delay",
-      delayMs: 120,
-      expectSettledAtDone: true,
-      expectAllVariants: true,
-      maxElapsedMs: 3000,
-    },
-    {
-      name: "interleaved text/tool reply binds both join('') and join('\\n') variants and hits on Turn 2 replay",
-      rawReply: INTERLEAVED_RAW,
-      bindMode: "delay",
-      delayMs: 80,
-      expectSettledAtDone: true,
-      expectAllVariants: true,
-      maxElapsedMs: 3000,
-    },
-    {
-      name: "rejecting bindSession never breaks SSE completion or swallows data: [DONE]",
-      rawReply: MULTI_SEGMENT_RAW,
-      bindMode: "reject",
-      delayMs: 40,
-      expectSettledAtDone: true,
-      expectAllVariants: false,
-      maxElapsedMs: 3000,
-    },
-    {
-      name: "hanging bindSession is bounded by timeout and still delivers data: [DONE]",
-      rawReply: MULTI_SEGMENT_RAW,
-      bindMode: "hang",
-      delayMs: 0,
-      expectSettledAtDone: false,
-      expectAllVariants: false,
-      maxElapsedMs: 3800,
-    },
-  ];
-
-  for (const row of BIND_MATRIX) {
-    test(row.name, async () => {
+  test("zproxy_session cursor commits to Prefix Trie before [DONE] and routes Turn 2 via session_anchor", async () => {
+    for (const rawReply of [MULTI_SEGMENT_RAW, INTERLEAVED_RAW]) {
       const storage = makeMemoryStorage([
         {
           id: 70,
@@ -462,10 +426,8 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
           credential: makeCredential({ psid: PSID_A, email: "ultra@example.test", models: DISCOVERED_MODELS }),
         },
       ]);
-      const bindCalls = [];
-      let bindSettled = false;
-      let bindSettledAtDone = false;
-
+      const chatCalls = [];
+      let turn = 0;
       const worker = {
         async models() {
           return {
@@ -478,18 +440,21 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
           };
         },
         async cookies() { return { cookies: [], cookieVersion: 0 }; },
-        async bindSession(payload) {
-          bindCalls.push(payload);
-          if (row.bindMode === "hang") {
-            await new Promise(() => {});
-          }
-          if (row.delayMs > 0) await Bun.sleep(row.delayMs);
-          bindSettled = true;
-          if (row.bindMode === "reject") throw new Error("transient unix socket error");
-          return { bound: true };
-        },
-        async chat() {
-          return makeSseResponse("chatcmpl-gw-turn-1", [row.rawReply]);
+        async chat(payload) {
+          chatCalls.push(payload);
+          turn += 1;
+          const session = {
+            cid: "c_root_1",
+            rid: `r_root_${turn}`,
+            rcid: `rc_root_${turn}`,
+            token: `tok_root_${turn}`,
+            model_mode: 1,
+            turns: turn,
+            saved: false,
+            context_tokens: 20 * turn,
+          };
+          const deltas = turn === 1 ? [rawReply] : ["Turn 2 final answer."];
+          return makeSseResponse(`chatcmpl-gw-turn-${turn}`, deltas, { session });
         },
         async close() {},
       };
@@ -515,7 +480,7 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
       });
 
       const turn1Body = {
-        model: "gemini-web/gemini-4-neon",
+        model: "web-xml/gemini-4-neon",
         stream: true,
         tools: TOOLS,
         messages: [
@@ -523,7 +488,6 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
           { role: "user", content: "Read a.txt and b.txt." },
         ],
       };
-
       const scope = {
         name: "qa-scope-user",
         completionPath: "/v1/chat/completions",
@@ -532,108 +496,54 @@ describe("R3 x R4: multi-variant XML alias binding completes before [DONE] with 
         retain: () => () => {},
       };
 
-      const startedAt = Date.now();
       try {
-        const req = new Request("http://zproxy-omp/v1/chat/completions", {
+        const req1 = new Request("http://zproxy-omp/v1/chat/completions", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(turn1Body),
         });
-        const response = await gw.handle(req, scope);
+        const response = await gw.handle(req1, scope);
         expect(response.status).toBe(200);
-
-        const { sawDone } = await readStreamObservingDone(response, {
-          framed: true,
-          onDoneObserved() {
-            bindSettledAtDone = bindSettled;
-          },
-        });
-        const elapsed = Date.now() - startedAt;
-
+        const { sawDone } = await readStreamObservingDone(response, { framed: true });
         expect(sawDone).toBe(true);
-        expect(elapsed).toBeLessThan(row.maxElapsedMs);
-        expect(bindCalls.length).toBeGreaterThanOrEqual(1);
-        for (const call of bindCalls) {
-          expect(call.turnId).toBe("chatcmpl-gw-turn-1");
-          expect(call.sessionScope).toBe("qa-scope-user");
-          expect(typeof call.handle).toBe("string");
-          expect(call.handle.length).toBeGreaterThan(0);
-        }
 
-        if (row.expectSettledAtDone) {
-          expect(bindSettledAtDone).toBe(true);
-        }
+        const toolCalls = [
+          { id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "a.txt" }) } },
+          { id: "call_2", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "b.txt" }) } },
+        ];
+        const assistantText =
+          rawReply === INTERLEAVED_RAW ? "First partSecond part" : "先检查文件\n\n继续检查\n";
+        const turn2Body = {
+          ...turn1Body,
+          messages: [
+            ...turn1Body.messages,
+            { role: "assistant", content: assistantText, tool_calls: toolCalls },
+            { role: "tool", tool_call_id: "call_1", content: "contents-a" },
+            { role: "tool", tool_call_id: "call_2", content: "contents-b" },
+          ],
+        };
+        const req2 = new Request("http://zproxy-omp/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(turn2Body),
+        });
+        const response2 = await gw.handle(req2, scope);
+        expect(response2.status).toBe(200);
+        await response2.arrayBuffer();
 
-        if (row.expectAllVariants) {
-          const preparedTurn1 = prepareGeminiWebRequest(turn1Body, MODEL);
-          const seed = {
-            role: "assistant",
-            content: [{ type: "text", text: row.rawReply }],
-            api: "openai-completions",
-            provider: GEMINI_WEB_PROVIDER,
-            model: MODEL.id,
-            usage: {
-              input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: "stop",
-            timestamp: 0,
-          };
-          const expectedVariants = canonicalizeXmlAssistantVariants(seed, preparedTurn1.activeTools, preparedTurn1.allTools, {
-            parseInbandToolMessage,
-            encodeInbandToolHistory,
-            requireToolCall: false,
-          });
-          // Guard against vacuous fixture: this witness MUST genuinely produce >= 2 distinct variants.
-          expect(expectedVariants.length).toBeGreaterThanOrEqual(2);
-
-          const expectedKeys = expectedVariants.map((variant) => {
-            const text = variant.content
-              .filter((b) => b?.type === "text" && typeof b.text === "string")
-              .map((b) => b.text)
-              .join("\n");
-            return hashWorkerHistory([...preparedTurn1.messages, { role: "assistant", content: text }]);
-          });
-          const distinctExpected = [...new Set(expectedKeys)];
-          expect(distinctExpected.length).toBeGreaterThanOrEqual(2);
-
-          const actualBoundKeys = collectBoundKeys(bindCalls);
-          for (const key of distinctExpected) {
-            expect(actualBoundKeys.has(key)).toBe(true);
-          }
-
-          // Cross-check Turn 2 replay under both OpenAI join("") and OMP join("\n") client reconstructions.
-          const toolCalls = [
-            { id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "a.txt" }) } },
-            { id: "call_2", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "b.txt" }) } },
-          ];
-          const clientReplays =
-            row.rawReply === INTERLEAVED_RAW
-              ? ["First partSecond part", "First part\nSecond part"]
-              : ["先检查文件\n\n继续检查\n", "先检查文件\n\n\n继续检查\n"];
-
-          for (const assistantText of clientReplays) {
-            const turn2Prepared = prepareGeminiWebRequest(
-              {
-                ...turn1Body,
-                messages: [
-                  ...turn1Body.messages,
-                  { role: "assistant", content: assistantText, tool_calls: toolCalls },
-                  { role: "tool", tool_call_id: "call_1", content: "contents-a" },
-                  { role: "tool", tool_call_id: "call_2", content: "contents-b" },
-                ],
-              },
-              MODEL,
-            );
-            const candidateKeys = turn2Prepared.resumeCandidates.map((c) => c.key);
-            expect(candidateKeys.some((k) => actualBoundKeys.has(k))).toBe(true);
-          }
-        }
+        expect(chatCalls).toHaveLength(2);
+        expect(chatCalls[0].session_anchor).toBeUndefined();
+        expect(chatCalls[1].session_anchor).toMatchObject({
+          cid: "c_root_1", rid: "r_root_1", rcid: "rc_root_1", branch: false,
+        });
+        expect(typeof chatCalls[1].prompt).toBe("string");
+        expect(chatCalls[1].prompt).toContain("contents-a");
+        expect(chatCalls[1].prompt).toContain("contents-b");
       } finally {
         await gw.close();
       }
-    });
-  }
+    }
+  });
 });
 
 describe("R5: turnDirective stays isolated from stable prefix resume hashes across tool_choice modes", () => {
@@ -673,7 +583,7 @@ describe("R5: turnDirective stays isolated from stable prefix resume hashes acro
     ];
 
     const baseline = prepareGeminiWebRequest(
-      { model: "gemini-web/gemini-4-neon", stream: true, tools: TOOLS, messages: BASE_HISTORY },
+      { model: "web-xml/gemini-4-neon", stream: true, tools: TOOLS, messages: BASE_HISTORY },
       MODEL,
     );
     expect(baseline.resumeKey).toMatch(/^[a-f0-9]{32}$/);
@@ -682,7 +592,7 @@ describe("R5: turnDirective stays isolated from stable prefix resume hashes acro
     for (const row of table) {
       const prepared = prepareGeminiWebRequest(
         {
-          model: "gemini-web/gemini-4-neon",
+          model: "web-xml/gemini-4-neon",
           stream: true,
           tools: TOOLS,
           ...(row.tool_choice !== undefined ? { tool_choice: row.tool_choice } : {}),
@@ -704,7 +614,7 @@ describe("R5: turnDirective stays isolated from stable prefix resume hashes acro
 
   test("tool_choice='none' disables XML decode with empty turnDirective; unknown named tool throws", () => {
     const nonePrepared = prepareGeminiWebRequest(
-      { model: "gemini-web/gemini-4-neon", stream: true, tools: TOOLS, tool_choice: "none", messages: BASE_HISTORY },
+      { model: "web-xml/gemini-4-neon", stream: true, tools: TOOLS, tool_choice: "none", messages: BASE_HISTORY },
       MODEL,
     );
     expect(nonePrepared.useXmlDecode).toBe(false);
@@ -713,7 +623,7 @@ describe("R5: turnDirective stays isolated from stable prefix resume hashes acro
     expect(() =>
       prepareGeminiWebRequest(
         {
-          model: "gemini-web/gemini-4-neon",
+          model: "web-xml/gemini-4-neon",
           stream: true,
           tools: TOOLS,
           tool_choice: { type: "function", function: { name: "nonexistent_tool" } },

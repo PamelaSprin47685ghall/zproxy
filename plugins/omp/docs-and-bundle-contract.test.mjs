@@ -362,6 +362,7 @@ describe("Wave 5 contract: AppImage bundle whitelist (plugins/omp/package.json f
 
     const forbiddenEntries = new Set([
       "gemini-web",
+      "gemini-remote",
       "remote.json",
       "remote.example.json",
       "agent.db",

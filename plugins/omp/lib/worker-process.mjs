@@ -7,8 +7,39 @@ import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SAFE_RESPONSE_HEADERS } from "./headers.mjs";
+import { readBoundedBytes } from "./streams.mjs";
 
 const MAX_HANDSHAKE_BYTES = 1024;
+const DEFAULT_MAX_WORKER_JSON = 16 * 1024 * 1024;
+
+/** Read a bounded JSON response from a private worker socket and map non-2xx errors. */
+export async function readWorkerJson(response, { label = "worker", limit = DEFAULT_MAX_WORKER_JSON } = {}) {
+  if (!response.body) throw new Error(`The ${label} returned no response body.`);
+  const bytes = await readBoundedBytes(response.body, limit, {
+    errorMessage: `The ${label} reply exceeded its byte limit.`,
+  });
+  const text = new TextDecoder("utf-8").decode(bytes);
+  let parsed;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (!response.ok) {
+    const errObj = parsed?.error;
+    const message = typeof errObj?.message === "string" && errObj.message
+      ? errObj.message
+      : `${label} request failed (HTTP ${response.status}).`;
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      code: errObj?.code,
+      errorType: errObj?.type,
+      retryAfter: response.headers.get("retry-after") ?? undefined,
+    });
+  }
+  if (parsed === undefined) throw new Error(`The ${label} returned invalid JSON.`);
+  return parsed;
+}
 
 /** Stream one HTTP/1.1 request/response over a private Unix socket with backpressure. */
 export function unixHttpRequest(socketPath, path, { method = "POST", body, headers = {}, signal } = {}) {

@@ -1,6 +1,5 @@
-// Session-scoped <developer> XML tool re-injection state machine.
-// Guards against mid-session toolset changes, agy checkpoints, context-usage drops,
-// and proactive re-injection right before agy's server-resolved max_token_limit.
+// Every active XML prompt needs the current catalog. Checkpoint and toolset
+// changes additionally refresh the accompanying plugin instructions.
 
 import { createHash } from "node:crypto";
 import { readAgyConversationState } from "./agy-limits.mjs";
@@ -36,7 +35,7 @@ export function createSessionToolsTracker({
 		if (!rec) {
 			rec = {
 				system: null,
-				hasInbandTools: false,
+				tools: null,
 				toolsHash: null,
 				lastInjectedToolsHash: null,
 				lastInjectedStepIdx: 0,
@@ -66,20 +65,18 @@ export function createSessionToolsTracker({
 		}
 	}
 
+	function updateSystem(rec, filteredSystem) {
+		const tools = extractInbandToolPrompt(filteredSystem) ?? null;
+		if (tools !== rec.tools) rec.toolsHash = tools ? sha256Text(tools) : null;
+		rec.system = filteredSystem || null;
+		rec.tools = tools;
+	}
+
 	return {
 		recordSessionSystem(sessionId, filteredSystem, { injectedNow = false } = {}) {
 			const rec = ensureRecord(sessionId);
 			if (!rec) return;
-			if (typeof filteredSystem === "string" && filteredSystem.trim().length > 0) {
-				rec.system = filteredSystem;
-				const toolsBlock = extractInbandToolPrompt(filteredSystem);
-				rec.hasInbandTools = toolsBlock !== undefined;
-				rec.toolsHash = toolsBlock !== undefined ? sha256Text(toolsBlock) : null;
-			} else if (injectedNow) {
-				rec.system = null;
-				rec.hasInbandTools = false;
-				rec.toolsHash = null;
-			}
+			updateSystem(rec, filteredSystem);
 			if (injectedNow) {
 				rec.lastInjectedToolsHash = rec.toolsHash;
 				rec.lastInjectedStepIdx = 0;
@@ -138,21 +135,19 @@ export function createSessionToolsTracker({
 			rec.lastContextTokens = used;
 		},
 
-		consumeReinjectSystem(sessionId, promptBlocks, { rawSystem = "", model = null } = {}) {
+		toolPrompt(sessionId) {
+			return demoter?.enabled ? sessionToolsState.get(sessionId)?.tools ?? null : null;
+		},
+
+		consumeReinjectSystem(sessionId, promptBlocks, { rawSystem, model = null } = {}) {
 			if (!demoter?.enabled || typeof sessionId !== "string" || !sessionId) return null;
 			const rec = ensureRecord(sessionId);
 			if (!rec) return null;
 
-			if (rawSystem) {
-				const refreshed = demoter.filterRawSystem?.(rawSystem);
-				const toolsBlock = typeof refreshed === "string" ? extractInbandToolPrompt(refreshed) : undefined;
-				if (toolsBlock !== undefined) {
-					rec.system = refreshed;
-					rec.hasInbandTools = true;
-					rec.toolsHash = sha256Text(toolsBlock);
-				}
-			}
-			if (!rec.hasInbandTools || !rec.system) return null;
+			// Missing step metadata means use the session catalog. An explicit
+			// empty system, in contrast, withdraws it (e.g. tool_choice=none).
+			if (rawSystem !== undefined) updateSystem(rec, demoter.filterRawSystem(rawSystem));
+			if (!rec.tools) return null;
 
 			const dbState = readStoreState(sessionId);
 			if (dbState?.maxTokenLimit) {

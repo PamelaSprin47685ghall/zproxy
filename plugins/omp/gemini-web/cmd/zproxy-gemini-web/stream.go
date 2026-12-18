@@ -49,16 +49,10 @@ func isContinuationRebuildError(err error) bool {
 	if errors.Is(err, gemini.ErrConversationLost) {
 		return true
 	}
-	// Error 1050 indicates a model/history mismatch when continuing an existing
-	// Gemini Web session with a different model; rebuild cleanly with full history.
 	var protocolErr *gemini.ProtocolError
 	return errors.As(err, &protocolErr) && protocolErr.Code == 1050
 }
 
-// isTimeoutError reports a stalled or expired upstream wait. The gateway did
-// not fail; it stopped waiting, so the caller must read this as 504 rather than
-// as an upstream fault. Google's idle watchdogs surface as an unexported
-// sentinel, so their wording is the only portable evidence.
 func isTimeoutError(err error) bool {
 	if err == nil {
 		return false
@@ -123,8 +117,6 @@ func classifyUpstreamError(err error) (status int, errType, code string) {
 	return http.StatusBadGateway, "upstream_error", "upstream_error"
 }
 
-// snapshotTracker converts cumulative or incremental Gemini Web events into
-// monotonically appended UTF-8 deltas without duplicating previously sent text.
 type snapshotTracker struct {
 	sent string
 }
@@ -147,8 +139,6 @@ func (s *snapshotTracker) apply(event gemini.Event) string {
 		s.sent = snapshot
 		return delta
 	}
-	// If upstream revised earlier text, locate the longest overlap with the tail
-	// of what was already emitted and emit only genuinely new trailing runes.
 	sentRunes := []rune(s.sent)
 	snapRunes := []rune(snapshot)
 	overlap := commonPrefixLen(sentRunes, snapRunes)
@@ -172,9 +162,6 @@ func commonPrefixLen(a, b []rune) int {
 	return i
 }
 
-// sseWriter serializes SSE frames and, once SSE headers have been committed,
-// mirrors upstream adapter.openAIKeepalive by emitting ": ping\n\n" comments
-// during long silent thinking stretches so idle timers never fire mid-thought.
 type sseWriter struct {
 	mu        sync.Mutex
 	w         http.ResponseWriter
@@ -275,29 +262,33 @@ func (s *sseWriter) writeJSON(payload any) error {
 }
 
 func (s *sseWriter) writeDone() error {
+	return s.writeSessionAndDone(nil)
+}
+
+// writeSessionAndDone emits the private `zproxy_session` cursor frame (consumed
+// and stripped by JS) right before `data: [DONE]` so JS updates its Prefix Trie
+// with zero extra `/bind-session` IPC roundtrips.
+func (s *sseWriter) writeSessionAndDone(session any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("sse writer closed")
 	}
 	s.beginLocked()
+	if session != nil {
+		encoded, err := json.Marshal(map[string]any{"zproxy_session": session})
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(s.w, "data: %s\n\n", encoded); err != nil {
+			return err
+		}
+	}
 	if _, err := fmt.Fprint(s.w, "data: [DONE]\n\n"); err != nil {
 		return err
 	}
 	s.lastWrite = time.Now()
 	return s.flusher.Flush()
-}
-
-func combineDirectives(base, extra string) string {
-	b := strings.TrimSpace(base)
-	e := strings.TrimSpace(extra)
-	if b == "" {
-		return e
-	}
-	if e == "" {
-		return b
-	}
-	return b + "\n" + e
 }
 
 func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
@@ -311,15 +302,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", "model is required")
 		return
 	}
-	if err := validateChatRequest(input); err != nil {
-		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		return
-	}
-	fullPrompt, fullFiles, err := buildPromptWithOptions(input.Messages, promptOptions{
-		TurnDirective: input.TurnDirective,
-		ClientTools:   input.ClientTools,
-		Continuing:    false,
-	})
+	files, err := validateChatRequest(input)
 	if err != nil {
 		writeErrorJSON(rw, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
@@ -335,72 +318,41 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionTTL := clampSessionTTL(input.SessionTTLMs)
 	thinkingLevel := parseThinkingLevel(input.ReasoningEffort)
 
-	prompt := fullPrompt
-	files := fullFiles
-	var activeMessages = input.Messages
-	var conversation *gemini.ConversationState
-	var baseSnapshot gemini.ConversationSnapshot
-	var branch bool
-	var contextTokens int
-	var existingCID string
-	var matchedKey string
-	var continuing bool
+	anchorSnap := input.Anchor.snapshot()
+	continuing := input.Anchor.valid()
+	branch := input.Anchor != nil && input.Anchor.Branch
+	contextTokens := 0
+	existingCID := ""
+	if continuing {
+		existingCID = anchorSnap.CID
+		contextTokens = input.Anchor.ContextTokens
+	}
+	prefixChunks := input.PrefixChunks
+	basePrompt := input.Prompt
+	baseFiles := files
+
 	releaseCID := func() {}
 	defer func() { releaseCID() }()
-
-	if input.ContinueSession {
-		if key, entry, tail, ok := w.sessions.findLongestPrefixMatch(
-			input.SessionScope,
-			account.handle,
-			input.Messages,
-			input.ResumeCandidates,
-			input.ResumeKey,
-			sessionTTL,
-		); ok {
-			linear := w.sessions.canLinearContinue(entry.snapshot)
-			if linear || canBranchFrom(entry.snapshot) {
-				incPrompt, incFiles, incErr := buildPromptWithOptions(tail, promptOptions{
-					TurnDirective:           input.TurnDirective,
-					ClientTools:             input.ClientTools,
-					Continuing:              true,
-					ContinuationToolCatalog: input.ContinuationToolCatalog,
-				})
-				if incErr == nil {
-					// Non-blocking CID claim (mirrors upstream SessionIdle): if another
-					// request is currently streaming on this CID, do not stall behind it—
-					// start a clean independent session with full history immediately.
-					if rel, acquired := w.sessions.tryAcquireCID(entry.snapshot.CID); acquired {
-						linearNow := w.sessions.canLinearContinue(entry.snapshot)
-						if !linearNow && !canBranchFrom(entry.snapshot) {
-							rel()
-						} else {
-							releaseCID = rel
-							matchedKey = key
-							existingCID = entry.snapshot.CID
-							baseSnapshot = entry.snapshot
-							conversation = gemini.NewConversationStateFrom(entry.snapshot)
-							branch = !linearNow
-							contextTokens = entry.contextTokens
-							prompt = incPrompt
-							files = incFiles
-							activeMessages = tail
-							continuing = true
-						}
-					}
-				}
-			}
+	conversation := gemini.NewConversationState()
+	if continuing {
+		rel, acquired := w.sessions.tryAcquireCID(existingCID)
+		if !acquired {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "cid_busy", "Conversation anchor is busy on another stream.")
+			return
 		}
-		if conversation == nil {
-			conversation = gemini.NewConversationState()
-		}
+		releaseCID = rel
+		conversation = gemini.NewConversationStateFrom(anchorSnap)
 	}
 
 	// Pre-check context window locally before spending upstream latency on an oversized prompt.
 	if cw := account.client.ContextWindow(); cw > 0 {
-		estimatedPrompt := contextTokens + tokencount.Content(prompt)
+		prefixEst := 0
+		for _, ch := range prefixChunks {
+			prefixEst += tokencount.Content(webPrefixChunkHeader + ch)
+		}
+		estimatedPrompt := contextTokens + prefixEst + tokencount.Content(basePrompt) + estimateWebFileTokens(baseFiles)
 		if estimatedPrompt > cw {
 			writeErrorJSON(
 				rw,
@@ -424,7 +376,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	reqTrace, reqCtx := logging.NewRequest(r.Context(), "POST", "/v1/chat/completions", "127.0.0.1")
-	reqTrace.Begin("chat", modelID, true, len(input.Messages), 0)
+	reqTrace.Begin("chat", modelID, true, len(prefixChunks)+1, 0)
 	reqTrace.AccountReady(account.handle, modelID)
 	finalStatus := http.StatusOK
 	defer func() {
@@ -482,23 +434,10 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		deleteLevel = resolvedModel.ThinkingLevels[0]
 	}
 
-	resetToFreshSession := func() {
-		releaseCID()
-		releaseCID = func() {}
-		continuing = false
-		existingCID = ""
-		baseSnapshot = gemini.ConversationSnapshot{}
-		branch = false
-		contextTokens = 0
-		prompt = fullPrompt
-		files = fullFiles
-		activeMessages = input.Messages
-		conversation = gemini.NewConversationState()
-	}
-
 	regenerated := 0
-	rebuilt := false
 	correctionDirective := ""
+	var lastAttemptPrompt string
+	var lastAttemptFiles []gemini.FileData
 	for {
 		var streamErr error
 		var createdSessions []gemini.ConversationSnapshot
@@ -509,26 +448,34 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		sawDone = false
 		upstreamUsage = nil
 
-		attemptPrompt := prompt
-		attemptFiles := files
+		attemptPrefixChunks := prefixChunks
+		attemptPrompt := basePrompt
+		attemptFiles := baseFiles
 		if correctionDirective != "" {
-			correctedPrompt, correctedFiles, corrErr := buildPromptWithOptions(activeMessages, promptOptions{
-				TurnDirective:           combineDirectives(input.TurnDirective, correctionDirective),
-				ClientTools:             input.ClientTools,
-				Continuing:              continuing,
-				ContinuationToolCatalog: input.ContinuationToolCatalog,
-			})
-			if corrErr == nil {
-				attemptPrompt = correctedPrompt
-				attemptFiles = correctedFiles
+			if attemptPrompt != "" {
+				attemptPrompt += "\n\n" + correctionDirective
+			} else {
+				attemptPrompt = correctionDirective
 			}
 		}
+		lastAttemptPrompt = attemptPrompt
+		lastAttemptFiles = attemptFiles
 
-		// Any upstream turn dispatched against an existing CID may advance the
-		// server-side HEAD even if the stream later fails, cancels, or returns a
-		// canned error reply. Mark it dirty upfront; only a complete turn clears it.
-		if continuing && existingCID != "" {
-			w.sessions.markHeadDirty(existingCID)
+		attemptBranch := branch
+		if len(attemptPrefixChunks) > 0 {
+			if conversation == nil {
+				conversation = gemini.NewConversationState()
+			}
+			_, prefCreated, ierr := ingestWebPrefixChunks(reqCtx, account.client, modelID, conversation, attemptBranch, attemptPrefixChunks)
+			createdSessions = append(createdSessions, prefCreated...)
+			if ierr != nil {
+				if !sse.started {
+					finalStatus = http.StatusBadGateway
+					writeErrorJSON(rw, http.StatusBadGateway, "upstream_error", "upstream_failed", ierr.Error())
+				}
+				return
+			}
+			attemptBranch = false
 		}
 
 		attemptCtx := reqCtx
@@ -557,7 +504,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			ThinkingLevel: thinkingLevel,
 			Files:         attemptFiles,
 			Conversation:  conversation,
-			Branch:        branch,
+			Branch:        attemptBranch,
 			ClientTools:   input.ClientTools,
 			OnSession: func(snapshot gemini.ConversationSnapshot) {
 				if snapshot.CID != "" {
@@ -605,9 +552,6 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 				if textFlushed {
 					return sendContent(delta)
 				}
-				// Hold the opening text window until we know it is neither a canned
-				// refusal / error card nor a hallucinated tool-limit / capability
-				// refusal. An XML <invoke> tag releases the buffer immediately.
 				heldText += delta
 				if _, canned := leadingCannedFailure(heldText); canned {
 					streamErr = cannedFailureError(heldText)
@@ -649,9 +593,6 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			err = errFirstEventTimeout
 		}
 
-		// Mirror upstream adapter/stream.go: track saved temporary chats created
-		// for ClientTools when saveHistory is disabled so they are deleted once
-		// no longer referenced by any live session entry.
 		if len(createdSessions) == 0 && lastEventSession.CID != "" {
 			createdSessions = append(createdSessions, lastEventSession)
 		}
@@ -673,10 +614,20 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Evaluate held opening text on clean stream completion before flushing anything.
 		toolCorrectionNeeded := false
 		if err == nil && sawDone && !textFlushed {
-			if _, canned := leadingCannedFailure(textTracker.sent); canned {
+			if card := strings.TrimSpace(textTracker.sent); actionCardPattern.MatchString(card) {
+				heldText = ""
+				textTracker.sent = "[Action card cancelled]"
+				if err := sendRole(); err != nil {
+					return
+				}
+				if err := sse.writeJSON(map[string]any{
+					"id": responseID, "choices": []map[string]any{{"index": 0, "delta": map[string]string{"action_card": "cancel"}}},
+				}); err != nil {
+					return
+				}
+			} else if _, canned := leadingCannedFailure(textTracker.sent); canned {
 				err = cannedFailureError(textTracker.sent)
 			} else if input.ClientTools && misreportsTools(textTracker.sent) {
 				toolCorrectionNeeded = true
@@ -687,36 +638,36 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// If continuing a stored web session failed before any visible content
-		// because the upstream conversation vanished (409/1097) or mismatched
-		// the requested model (1050), transparently rebuild with full history.
-		if err != nil && continuing && !rebuilt && !textFlushed && r.Context().Err() == nil && isContinuationRebuildError(err) {
+		// Stale or mismatched upstream anchor: let JS evict the stale Trie node
+		// and retry with a fresh Pug-compressed full-history turn.
+		if err != nil && continuing && !textFlushed && r.Context().Err() == nil && isContinuationRebuildError(err) {
 			status, _, _ := classifyUpstreamError(err)
 			reqTrace.AttemptFailed(account.handle, status, err)
-			w.sessions.deleteKey(matchedKey)
-			rebuilt = true
-			resetToFreshSession()
-			reqTrace.RetryLastAttempt()
-			continue
+			if !sse.started {
+				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", err.Error())
+			}
+			return
 		}
 
-		// Retry silently whenever no assistant content has been emitted yet
-		// (even if reasoning_content streamed early to preserve fast TTFT).
 		if err != nil && !textFlushed && r.Context().Err() == nil &&
 			regenerated < maxPreOutputRegenerations && (isPreOutputRegenerable(err) || toolCorrectionNeeded) {
 			regenerated++
 			status, _, _ := classifyUpstreamError(err)
 			reqTrace.AttemptFailed(account.handle, status, err)
 			if continuing {
-				// First retry branches explicitly from baseSnapshot; later retries or
-				// missing anchors fall back to a fresh full-history session.
-				if regenerated == 1 && canBranchFrom(baseSnapshot) {
-					conversation = gemini.NewConversationStateFrom(baseSnapshot)
+				if regenerated == 1 && canBranchFrom(anchorSnap) {
+					conversation = gemini.NewConversationStateFrom(anchorSnap)
 					branch = true
 				} else {
-					resetToFreshSession()
+					releaseCID()
+					releaseCID = func() {}
+					continuing = false
+					existingCID = ""
+					contextTokens = 0
+					branch = false
+					conversation = gemini.NewConversationState()
 				}
-			} else if input.ContinueSession {
+			} else if !input.Anchor.valid() {
 				conversation = gemini.NewConversationState()
 			}
 			reqTrace.RetryLastAttempt()
@@ -732,29 +683,10 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 				}
 				heldText = ""
 			}
-			if input.ContinueSession && conversation != nil {
-				if lastEventSession.CID != "" {
-					conversation.Update(lastEventSession)
-				}
-				snap := conversation.Snapshot()
-				if snap.CID != "" {
-					if snap.ModelMode == 0 {
-						snap.ModelMode = resolvedModel.Mode
-					}
-					promptTokens, completionTokens, _ := tokenBreakdown(attemptPrompt, textTracker.sent, totalThoughtSent, contextTokens, upstreamUsage)
-					nextContext := promptTokens + completionTokens + 1
-					histKey := historyFullKey(input.SessionScope, account.handle, input.Messages, textTracker.sent)
-					w.sessions.put(sessionEntry{
-						snapshot:      snap,
-						accountHandle: account.handle,
-						modelID:       modelID,
-						contextTokens: nextContext,
-					}, sessionTTL, responseID, histKey)
-				}
-			}
 		}
 		break
 	}
+
 	if err != nil {
 		status, errType, code := classifyUpstreamError(err)
 		finalStatus = status
@@ -763,11 +695,10 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		if !sse.isStarted() {
 			writeErrorJSON(rw, status, errType, code, err.Error())
 		}
-		// Once SSE output has started, never fabricate a finish_reason or [DONE]:
-		// aborting without termination lets zproxy's text-dialect guard fail closed.
 		return
 	}
-	reqTrace.SetResult(modelID, conversation.Snapshot().CID, string(gemini.FinishStop))
+	snap := conversation.Snapshot()
+	reqTrace.SetResult(modelID, snap.CID, string(gemini.FinishStop))
 	if !sawDone {
 		finalStatus = http.StatusBadGateway
 		if !sse.isStarted() {
@@ -789,7 +720,13 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.IncludeUsage {
-		usage := computeUsage(prompt, textTracker.sent, totalThoughtSent, contextTokens, upstreamUsage)
+		usagePrompt := lastAttemptPrompt
+		usageFiles := lastAttemptFiles
+		if usagePrompt == "" {
+			usagePrompt = basePrompt
+			usageFiles = baseFiles
+		}
+		usage := computeUsage(usagePrompt, usageFiles, textTracker.sent, totalThoughtSent, contextTokens, continuing, upstreamUsage)
 		if err := sse.writeJSON(map[string]any{
 			"id": responseID, "object": "chat.completion.chunk", "created": created, "model": modelID,
 			"choices": []any{},
@@ -798,22 +735,69 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_ = sse.writeDone()
-}
-
-func tokenBreakdown(prompt, text, thought string, contextTokens int, upstream *gemini.Usage) (int, int, int) {
-	if upstream != nil && (upstream.PromptTokens > 0 || upstream.CompletionTokens > 0 || upstream.ThoughtTokens > 0) {
-		return upstream.PromptTokens, upstream.CompletionTokens, upstream.ThoughtTokens
+	var sessionMeta map[string]any
+	if snap.CID != "" {
+		promptTokens, _, textTokens, _ := tokenBreakdown(lastAttemptPrompt, lastAttemptFiles, textTracker.sent, totalThoughtSent, contextTokens, continuing, upstreamUsage)
+		sessionMeta = map[string]any{
+			"cid":            snap.CID,
+			"rid":            snap.RID,
+			"rcid":           snap.RCID,
+			"token":          snap.Token,
+			"model_mode":     snap.ModelMode,
+			"turns":          snap.Turns,
+			"saved":          snap.Saved,
+			"context_tokens": promptTokens + textTokens,
+		}
 	}
-	return contextTokens + tokencount.Content(prompt), tokencount.Content(text), tokencount.Content(thought)
+	_ = sse.writeSessionAndDone(sessionMeta)
 }
 
-func computeUsage(prompt, text, thought string, contextTokens int, upstream *gemini.Usage) map[string]any {
-	promptTokens, completionTokens, thoughtTokens := tokenBreakdown(prompt, text, thought, contextTokens, upstream)
+func estimateWebFileTokens(files []gemini.FileData) int {
+	total := 0
+	for _, f := range files {
+		if len(f.Data) == 0 {
+			continue
+		}
+		mime := strings.ToLower(strings.TrimSpace(f.MimeType))
+		if strings.HasPrefix(mime, "text/") || mime == "application/json" || strings.HasSuffix(strings.ToLower(f.FileName), ".txt") {
+			total += tokencount.Text(string(f.Data))
+		} else {
+			total += 258
+		}
+	}
+	return total
+}
+
+func tokenBreakdown(prompt string, files []gemini.FileData, text, thought string, contextTokens int, continuing bool, upstream *gemini.Usage) (promptTokens, cachedTokens, textTokens, thoughtTokens int) {
+	if upstream != nil && (upstream.PromptTokens > 0 || upstream.CompletionTokens > 0 || upstream.ThoughtTokens > 0) {
+		promptTokens = upstream.PromptTokens
+		textTokens = upstream.CompletionTokens
+		thoughtTokens = upstream.ThoughtTokens
+		if continuing && contextTokens > 0 {
+			cachedTokens = min(contextTokens, promptTokens)
+		}
+		return promptTokens, cachedTokens, textTokens, thoughtTokens
+	}
+	uncached := tokencount.Content(prompt) + estimateWebFileTokens(files)
+	if continuing && contextTokens > 0 {
+		cachedTokens = contextTokens
+		promptTokens = cachedTokens + uncached
+	} else {
+		promptTokens = uncached
+	}
+	return promptTokens, cachedTokens, tokencount.Content(text), tokencount.Content(thought)
+}
+
+func computeUsage(prompt string, files []gemini.FileData, text, thought string, contextTokens int, continuing bool, upstream *gemini.Usage) map[string]any {
+	promptTokens, cachedTokens, textTokens, thoughtTokens := tokenBreakdown(prompt, files, text, thought, contextTokens, continuing, upstream)
+	completionTokens := textTokens + thoughtTokens
 	out := map[string]any{
 		"prompt_tokens":     promptTokens,
 		"completion_tokens": completionTokens,
-		"total_tokens":      promptTokens + completionTokens + thoughtTokens,
+		"total_tokens":      promptTokens + completionTokens,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": cachedTokens,
+		},
 	}
 	if thoughtTokens > 0 {
 		out["completion_tokens_details"] = map[string]any{

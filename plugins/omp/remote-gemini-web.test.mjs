@@ -37,7 +37,7 @@ const XML_DELTAS = [
   '\x3c/parameter>\x3cparameter name="limit">42\x3c/parameter>\x3c/invoke>',
 ];
 
-function ssePayload(deltas, { thought, finishReason = "stop", includeUsage = true, done = true } = {}) {
+function ssePayload(deltas, { thought, finishReason = "stop", includeUsage = true, done = true, session = null } = {}) {
   const chunks = [];
   chunks.push(`data: ${JSON.stringify({
     id: "chatcmpl-gw-fixture", object: "chat.completion.chunk", created: 1, model: "gemini-4-neon",
@@ -66,6 +66,9 @@ function ssePayload(deltas, { thought, finishReason = "stop", includeUsage = tru
       id: "chatcmpl-gw-fixture", object: "chat.completion.chunk", created: 1, model: "gemini-4-neon",
       choices: [], usage: { prompt_tokens: 18, completion_tokens: 9, total_tokens: 27 },
     })}\n\n`);
+  }
+  if (session) {
+    chunks.push(`data: ${JSON.stringify({ id: "chatcmpl-gw-fixture", zproxy_session: session })}\n\n`);
   }
   if (done) chunks.push("data: [DONE]\n\n");
   return chunks.join("");
@@ -196,13 +199,13 @@ describe("Real static Go zproxy-gemini-web binary contract", () => {
       expect(typeof health.version).toBe("string");
       expect(health.version.length).toBeGreaterThanOrEqual(7);
 
-      const unbound = await worker.bindSession({
+      // /bind-session was removed; session cursors travel inline via zproxy_session SSE frame.
+      await expect(worker.bindSession({
         turnId: "chatcmpl-gw-nonexistent",
         handle: "test-h1",
         sessionScope: "user-1",
         key: "k1",
-      });
-      expect(unbound).toEqual({ bound: false });
+      })).rejects.toThrow(/unknown private route/i);
 
       const badTools = await worker.chat({
         account: {
@@ -210,7 +213,7 @@ describe("Real static Go zproxy-gemini-web binary contract", () => {
           cookies: [{ name: "__Secure-1PSID", value: PSID_A, domain: ".google.com", path: "/" }],
         },
         model: "gemini-4-neon",
-        messages: [{ role: "user", content: "hi" }],
+        prompt: "hi",
         tools: [{ type: "function", function: { name: "read" } }],
       });
       expect(badTools.status).toBe(400);
@@ -222,10 +225,8 @@ describe("Real static Go zproxy-gemini-web binary contract", () => {
           cookies: [{ name: "__Secure-1PSID", value: PSID_A, domain: ".google.com", path: "/" }],
         },
         model: "gemini-4-neon",
-        messages: [{
-          role: "user",
-          content: [{ type: "image_url", image_url: { url: "https://example.invalid/remote.png" } }],
-        }],
+        prompt: "describe image",
+        images: ["https://example.invalid/remote.png"],
       });
       expect(badImage.status).toBe(400);
       await badImage.arrayBuffer();
@@ -468,10 +469,17 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
         await concurrencyGate.promise;
         inFlight -= 1;
       }
-      const isSecondTurn = JSON.stringify(payload.messages).includes("roundtrip-result");
+      const isSecondTurn = Boolean(payload.session_anchor) ||
+        (typeof payload.prompt === "string" && payload.prompt.includes("roundtrip-result"));
       const wire = isSecondTurn
-        ? ssePayload(["final answer"], { thought: "done" })
-        : ssePayload(XML_DELTAS, { thought: "plan" });
+        ? ssePayload(["final answer"], {
+            thought: "done",
+            session: { cid: "c_gw_1", rid: "r_gw_2", rcid: "rc_gw_2", token: "tok2", model_mode: 1, turns: 2, saved: false, context_tokens: 30 },
+          })
+        : ssePayload(XML_DELTAS, {
+            thought: "plan",
+            session: { cid: "c_gw_1", rid: "r_gw_1", rcid: "rc_gw_1", token: "tok1", model_mode: 1, turns: 1, saved: false, context_tokens: 15 },
+          });
       const prevVer = cookiesByHandle.get(payload.account.handle)?.version ?? 0;
       const rotated = [
         { name: "__Secure-1PSID", value: psid, domain: ".google.com", path: "/" },
@@ -551,7 +559,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
       },
     }];
     const model = buildModel({
-      api: "openai-completions", provider: "kw92", id: "gemini-web/gemini-4-neon",
+      api: "openai-completions", provider: "kw92", id: "web-xml/gemini-4-neon",
       name: "Gemini 4 Neon via zproxy", baseUrl: "http://private/v1", reasoning: true,
       input: ["text", "image"], contextWindow: 1048576, maxTokens: 65536,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -585,21 +593,12 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     // Worker received pure XML prompt + zero native tools + continue_session + client_tools.
     const workerTurn1 = chatCalls.at(-1);
     expect(workerTurn1.tools).toBeUndefined();
-    expect(workerTurn1.continue_session).toBe(true);
     expect(workerTurn1.client_tools).toBe(true);
     // The per-account concurrency cap reaches the worker (0 = unlimited).
     expect(workerTurn1.account.concurrency).toBe(0);
-    expect(workerTurn1.session_scope).toBe(HEADERS["x-zproxy-user-id"]);
-    expect(workerTurn1.messages[0].role).toBe("system");
-    expect(workerTurn1.messages[0].content).toContain("\x3ctools>");
-    expect(workerTurn1.messages[0].content).toContain("\x3cinvoke");
-
-    await Bun.sleep(10);
-    expect(bindCalls.length).toBeGreaterThan(beforeBind);
-    const boundTurn1 = bindCalls.at(-1);
-    expect(boundTurn1.turnId).toBe("chatcmpl-gw-fixture");
-    expect(boundTurn1.sessionScope).toBe(HEADERS["x-zproxy-user-id"]);
-    expect(boundTurn1.key).toBeTruthy();
+    expect(typeof workerTurn1.prompt).toBe("string");
+    expect(workerTurn1.prompt).toContain("\x3ctools>");
+    expect(workerTurn1.prompt).toContain("\x3cinvoke");
 
     history.push(first, {
       role: "toolResult", toolCallId: calls[0].id, toolName: "read",
@@ -614,11 +613,10 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     expect(second.stopReason).toBe("stop");
     expect(second.content.some(p => p.type === "text" && p.text === "final answer")).toBe(true);
     const workerTurn2 = chatCalls.at(-1);
-    expect(workerTurn2.continue_session).toBe(true);
-    expect(workerTurn2.resume_key).toBe(boundTurn1.key);
-    expect(workerTurn2.messages.every(m => m.role !== "tool")).toBe(true);
-    expect(JSON.stringify(workerTurn2.messages)).toContain("\x3ctool_response>");
-    expect(JSON.stringify(workerTurn2.messages)).toContain("roundtrip-result");
+    expect(workerTurn2.session_anchor).toMatchObject({ cid: "c_gw_1", rid: "r_gw_1", rcid: "rc_gw_1", token: "tok1" });
+    expect(typeof workerTurn2.prompt).toBe("string");
+    expect(workerTurn2.prompt).toContain("\x3ctool_response>");
+    expect(workerTurn2.prompt).toContain("roundtrip-result");
   });
 
   test("continueSession: false disables session continuation and bindSession", async () => {
@@ -653,7 +651,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     try {
       const beforeBind = bindCalls.length;
       const req = {
-        model: "gemini-web/gemini-4-neon",
+        model: "web-xml/gemini-4-neon",
         stream: false,
         tools: [{ type: "function", function: { name: "read", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
         messages: [
@@ -668,8 +666,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
       expect(resp.status).toBe(200);
       await resp.arrayBuffer();
       const sent = chatCalls.at(-1);
-      expect(sent.continue_session).toBeUndefined();
-      expect(sent.resume_key).toBeUndefined();
+      expect(sent.session_anchor).toBeUndefined();
       expect(bindCalls.length).toBe(beforeBind);
     } finally {
       await offGw.close();
@@ -689,7 +686,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
 
     workerMode = "fabricated";
     const request = {
-      model: "gemini-web/gemini-4-neon",
+      model: "web-xml/gemini-4-neon",
       stream: false,
       tools,
       messages: [{ role: "user", content: "read it" }],
@@ -711,7 +708,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     // Plain request with tool_choice: "none" stays pure text without XML tool decoding.
     workerMode = "ok";
     const plainReq = {
-      model: "gemini-web/gemini-4-neon",
+      model: "web-xml/gemini-4-neon",
       stream: false,
       tools,
       tool_choice: "none",
@@ -730,32 +727,32 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   test("rejects remote images, legacy functions/completions, unexpected native worker tools, and truncated streams", async () => {
     const before = chatCalls.length;
     const remoteImg = await invoke({
-      model: "gemini-web/gemini-4-neon", stream: true,
+      model: "web-xml/gemini-4-neon", stream: true,
       messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.invalid/pic.png" } }] }],
     });
     expect(remoteImg.status).toBe(400);
     await remoteImg.arrayBuffer();
 
     const legacyFn = await invoke({
-      model: "gemini-web/gemini-4-neon", stream: true,
+      model: "web-xml/gemini-4-neon", stream: true,
       messages: [{ role: "user", content: "hi" }],
       functions: [{ name: "read", parameters: { type: "object" } }],
     });
     expect(legacyFn.status).toBe(400);
     await legacyFn.arrayBuffer();
 
-    const legacy = await invoke({ model: "gemini-web/gemini-4-neon", prompt: "hi", stream: false }, "/v1/completions");
+    const legacy = await invoke({ model: "web-xml/gemini-4-neon", prompt: "hi", stream: false }, "/v1/completions");
     expect(legacy.status).toBe(400);
     await legacy.arrayBuffer();
     expect(chatCalls.length).toBe(before);
 
     workerMode = "native-tool";
-    const badEvent = await invoke({ model: "gemini-web/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] });
+    const badEvent = await invoke({ model: "web-xml/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] });
     expect(badEvent.status).toBe(502);
     expect(await badEvent.text()).not.toContain("call_bad");
 
     workerMode = "truncated";
-    const truncated = await invoke({ model: "gemini-web/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] });
+    const truncated = await invoke({ model: "web-xml/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hi" }] });
     if (truncated.ok) await expect(truncated.text()).rejects.toThrow();
     else { expect(truncated.status).toBe(502); await truncated.arrayBuffer(); }
   });
@@ -764,7 +761,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     workerMode = "failover-429";
     const before = chatCalls.length;
     const res = await invoke({
-      model: "gemini-web/gemini-4-neon", stream: true,
+      model: "web-xml/gemini-4-neon", stream: true,
       messages: [{ role: "user", content: "failover check" }],
       prompt_cache_key: "failover-session",
     });
@@ -808,7 +805,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
         method: "POST",
         headers: HEADERS,
         body: JSON.stringify({
-          model: "gemini-web/gemini-4-neon", stream: true,
+          model: "web-xml/gemini-4-neon", stream: true,
           messages: [{ role: "user", content: "refresh check" }],
           prompt_cache_key: "refresh-session",
         }),
@@ -826,7 +823,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
 
     workerMode = "hang";
     hangCancelled = false;
-    const hanging = await invoke({ model: "gemini-web/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hang" }] });
+    const hanging = await invoke({ model: "web-xml/gemini-4-neon", stream: true, messages: [{ role: "user", content: "hang" }] });
     expect(hanging.status).toBe(200);
     const reader = hanging.body.getReader();
     await reader.read();
@@ -838,7 +835,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   test("a Web deadline answers 504 upstream_timeout, never a generic 502", async () => {
     for (const mode of ["deadline", "throwing-timeout"]) {
       workerMode = mode;
-      const body = { model: "gemini-web/gemini-4-neon", stream: true, messages: [{ role: "user", content: "slow" }] };
+      const body = { model: "web-xml/gemini-4-neon", stream: true, messages: [{ role: "user", content: "slow" }] };
       const response = await invoke(body);
       expect(response.status).toBe(504);
       const payload = await response.json();
@@ -849,7 +846,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
   test("a context-window rejection answers 400 invalid_request_error instead of 502", async () => {
     workerMode = "overflow";
     const response = await invoke({
-      model: "gemini-web/gemini-4-neon", stream: false, messages: [{ role: "user", content: "long" }],
+      model: "web-xml/gemini-4-neon", stream: false, messages: [{ role: "user", content: "long" }],
     });
     expect(response.status).toBe(400);
     const payload = await response.json();
@@ -862,7 +859,7 @@ describe("Remote gateway + local OMP codec XML tool bridge end-to-end", () => {
     inFlight = 0;
     peakInFlight = 0;
     const turns = Array.from({ length: 4 }, (_, index) => invoke({
-      model: "gemini-web/gemini-4-neon",
+      model: "web-xml/gemini-4-neon",
       stream: false,
       messages: [{ role: "user", content: `parallel-${index}` }],
       prompt_cache_key: `parallel-${index}`,

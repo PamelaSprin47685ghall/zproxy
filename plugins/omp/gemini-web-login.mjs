@@ -9,6 +9,7 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import {
   GEMINI_WEB_PROVIDER,
+  WEB_XML_PROVIDER,
   captureGeminiWebBrowserCookies,
   createGeminiWebOAuthProvider,
   encodeGeminiWebCredential,
@@ -268,7 +269,7 @@ export async function runGeminiWebLogin(argv, deps = {}) {
       }
 
       const modelList = Array.isArray(credential?.models) && credential.models.length
-        ? credential.models.map(m => `${GEMINI_WEB_PROVIDER}/${m.id}`).join(", ")
+        ? credential.models.map(m => `${WEB_XML_PROVIDER}/${m.id}`).join(", ")
         : "(run server discovery to populate)";
       process.stdout.write(`Logged in to Gemini Web as ${credential?.email ?? "account"}.\n`);
       process.stdout.write(`Tier: ${credential?.tier || "standard"} | Available models: ${modelList}\n`);

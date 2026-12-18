@@ -22,6 +22,8 @@ OMP source: https://github.com/can1357/oh-my-pi
 
 Gemini Web protocol library source (pristine snapshot linked into the slim `zproxy-gemini-web` static Go worker): https://github.com/Mag1cFall/Gemini-Web2API
 
+Gemini Remote Robin protocol library source (pristine snapshot linked into the slim `zproxy-gemini-remote` static Go worker): https://github.com/KyongSik-Yoon/gemini-desktop-linux
+
 routing layer provenance (omp-shims snapshot, reorganized here): https://github.com/PamelaSprin47685ghall/omp-shims
 
 Bun source and JavaScriptCore notices: https://github.com/oven-sh/bun
