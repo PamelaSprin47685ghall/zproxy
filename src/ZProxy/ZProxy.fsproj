@@ -9,6 +9,8 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <IsAotCompatible>true</IsAotCompatible>
     <StripSymbols>true</StripSymbols>
+    <!-- .NET 10 drops HTTP/3 from PublishAot/trimmed builds unless opted in. -->
+    <Http3Support>true</Http3Support>
   </PropertyGroup>
 
   <ItemGroup>

@@ -38,7 +38,6 @@ module Upstream =
             gatewayToken |> Option.iter (fun token -> request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token))
             request.Version <- HttpVersion.Version30
             request.VersionPolicy <- HttpVersionPolicy.RequestVersionOrLower
-            request.Headers.Host <- request.RequestUri.Authority
             let! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
             let streaming =
                 response.Content.Headers.ContentType <> null

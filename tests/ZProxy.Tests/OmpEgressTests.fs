@@ -113,7 +113,9 @@ module OmpEgressTests =
                 Assert.Equal("https://cloud.stencil.so/v1/chat/completions?stream=1", captured.RequestUri.AbsoluteUri)
                 Assert.Equal(HttpVersion.Version30, captured.Version)
                 Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, captured.VersionPolicy)
-                Assert.Equal("cloud.stencil.so", captured.Headers.Host)
+                // Leave Host unset so SocketsHttpHandler derives it from the request URI.
+                Assert.Null(captured.Headers.Host)
+                Assert.Equal("cloud.stencil.so", captured.RequestUri.Authority)
                 Assert.Equal("{\"model\":\"deepseek\"}", recorder.LastBody)
                 Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Authorization", StringComparison.OrdinalIgnoreCase) && v = "Bearer test-token")
                 Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("gzip"))

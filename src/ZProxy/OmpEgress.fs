@@ -181,7 +181,6 @@ module OmpEgress =
                                         outbound.Content <- new ByteArrayContent(Array.Empty<byte>())
                                     outbound.Content.Headers.TryAddWithoutValidation(name, values) |> ignore
 
-                        outbound.Headers.Host <- targetUri.Authority
 
                         use! upstream = client.SendAsync(outbound, HttpCompletionOption.ResponseHeadersRead, token)
                         match upstream.Version.Major with
