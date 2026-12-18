@@ -179,23 +179,6 @@ function extractUserSteerText(msg) {
   return parts.join("\n");
 }
 
-function appendSteerToToolResultContent(content, steerText) {
-  const hasNotice = /<system-notice[\s>]/i.test(steerText);
-  const block = hasNotice
-    ? steerText
-    : `\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: ${steerText}`;
-  const trimmed = typeof content === "string" ? content.trim() : "";
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (isRecord(parsed)) {
-        return JSON.stringify({ ...parsed, user_interjection: block });
-      }
-    } catch {}
-  }
-  return content ? `${content}\n\n${block}` : block;
-}
-
 function extractNativeToolResults(tailMessages, parkedCalls) {
   if (!Array.isArray(tailMessages) || !Array.isArray(parkedCalls) || parkedCalls.length === 0) {
     return null;
@@ -234,11 +217,10 @@ function extractNativeToolResults(tailMessages, parkedCalls) {
     if (content === undefined) return null;
     ordered.push({ call_id: call.id, content });
   }
-  if (steerTexts.length > 0 && ordered.length > 0) {
-    const last = ordered[ordered.length - 1];
-    last.content = appendSteerToToolResultContent(last.content, steerTexts.join("\n\n"));
-  }
-  return ordered;
+  return {
+    toolResults: ordered,
+    steerPrompt: steerTexts.join("\n\n"),
+  };
 }
 
 /**
@@ -338,15 +320,16 @@ export function createChannelSessionDriver({
     const payload = hit.payload;
 
     if (payload.parkedTurnId) {
-      const toolResults = extractNativeToolResults(tailMessages, payload.parkedCalls);
-      if (toolResults) {
+      const extracted = extractNativeToolResults(tailMessages, payload.parkedCalls);
+      if (extracted) {
         return {
           action: "parked_resume",
           tailMessages,
           anchor: null,
           parked: {
             turnId: payload.parkedTurnId,
-            toolResults,
+            toolResults: extracted.toolResults,
+            ...(extracted.steerPrompt ? { steerPrompt: extracted.steerPrompt } : {}),
             contextTokens: payload.contextTokens ?? 0,
             cid: payload.cid ?? "",
           },
@@ -540,7 +523,7 @@ export function buildWorkerChatPayload({
       plan,
       payload: {
         ...base,
-        prompt: "",
+        prompt: plan.parked.steerPrompt ?? "",
         parked_turn_id: plan.parked.turnId,
         tool_results: plan.parked.toolResults,
       },

@@ -234,19 +234,22 @@ describe("Pug-like multi-turn compressor (lib/pug-replay.mjs)", () => {
     expect(text).toContain("data: [DONE]");
   });
 
-  test("mac-native parked_resume preserves live session when user steer follows tool results", () => {
+  test("mac-native parked_resume keeps tool results unmodified and passes steer as continuation prompt", () => {
     const driver = createChannelSessionDriver();
     const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }];
     const baseMessages = [{ role: "user", content: "Inspect server" }];
     const assistantCall = {
       role: "assistant",
       content: "",
-      tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: '{"cmd":"ls"}' } }],
+      tool_calls: [
+        { id: "call_1", type: "function", function: { name: "bash", arguments: '{"cmd":"ls"}' } },
+        { id: "call_2", type: "function", function: { name: "bash", arguments: '{"cmd":"pwd"}' } },
+      ],
     };
     driver.commitTurn({
       sessionScope: "s-steer",
       accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
+      modelId: "gemini-helium",
       messages: baseMessages,
       assistantText: "",
       assistantToolCalls: assistantCall.tool_calls,
@@ -256,35 +259,56 @@ describe("Pug-like multi-turn compressor (lib/pug-replay.mjs)", () => {
     });
 
     const steerMsg = "<system-notice>\nUser interjection during work: priority.\n</system-notice>\nStop and switch to plan B";
+    const messagesWithSteer = [
+      ...baseMessages,
+      assistantCall,
+      { role: "tool", tool_call_id: "call_1", content: '{"ok":true}' },
+      { role: "tool", tool_call_id: "call_2", content: "/workspace" },
+      { role: "user", content: steerMsg },
+    ];
     const plan = driver.planTurn({
       sessionScope: "s-steer",
       accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
-      messages: [
-        ...baseMessages,
-        assistantCall,
-        { role: "tool", tool_call_id: "call_1", content: '{"ok":true}' },
-        { role: "user", content: steerMsg },
-      ],
+      modelId: "gemini-helium",
+      messages: messagesWithSteer,
       native: true,
       tools,
     });
     expect(plan.action).toBe("parked_resume");
     expect(plan.parked?.turnId).toBe("parked_1");
-    expect(plan.parked?.toolResults).toHaveLength(1);
-    const parsed = JSON.parse(plan.parked.toolResults[0].content);
-    expect(parsed.ok).toBe(true);
-    expect(parsed.user_interjection).toContain("Stop and switch to plan B");
+    expect(plan.parked?.toolResults).toEqual([
+      { call_id: "call_1", content: '{"ok":true}' },
+      { call_id: "call_2", content: "/workspace" },
+    ]);
+    expect(plan.parked?.steerPrompt).toBe(steerMsg);
+
+    const built = buildWorkerChatPayload({
+      account: { handle: "acc-1" },
+      modelId: "gemini-helium",
+      prepared: { messages: messagesWithSteer, tools },
+      settings: { continueSession: true, sessionTtlMs: 60_000 },
+      sessionScope: "s-steer",
+      accountHandle: "acc-1",
+      sessionDriver: driver,
+      native: true,
+    });
+    expect(built.payload.parked_turn_id).toBe("parked_1");
+    expect(built.payload.prompt).toBe(steerMsg);
+    expect(built.payload.tool_results).toEqual([
+      { call_id: "call_1", content: '{"ok":true}' },
+      { call_id: "call_2", content: "/workspace" },
+    ]);
 
     // Steer with an inline image must fall back to fresh so the image can be uploaded.
     const planImg = driver.planTurn({
       sessionScope: "s-steer",
       accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
+      modelId: "gemini-helium",
       messages: [
         ...baseMessages,
         assistantCall,
         { role: "tool", tool_call_id: "call_1", content: "ok" },
+        { role: "tool", tool_call_id: "call_2", content: "ok" },
         { role: "user", content: [{ type: "text", text: "see this" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
       ],
       native: true,
@@ -293,7 +317,7 @@ describe("Pug-like multi-turn compressor (lib/pug-replay.mjs)", () => {
     expect(planImg.action).toBe("fresh");
   });
 
-  test("mac-native parked_resume wraps a plain trailing user steer as NUL BOM Chinese steer hint without the injection banner", () => {
+  test("mac-native parked_resume coalesces multiple plain steers into steerPrompt without mutating tool results", () => {
     const driver = createChannelSessionDriver();
     const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }];
     const baseMessages = [{ role: "user", content: "Inspect server" }];
@@ -302,68 +326,34 @@ describe("Pug-like multi-turn compressor (lib/pug-replay.mjs)", () => {
       content: "",
       tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: '{"cmd":"ls"}' } }],
     };
-    const commit = (scope) => driver.commitTurn({
-      sessionScope: scope,
+    driver.commitTurn({
+      sessionScope: "s-steer-multi",
       accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
+      modelId: "gemini-helium",
       messages: baseMessages,
       assistantText: "",
       assistantToolCalls: assistantCall.tool_calls,
-      snapshot: { cid: "c_" + scope, parked_turn_id: "parked_" + scope, context_tokens: 100 },
+      snapshot: { cid: "c_multi", parked_turn_id: "parked_multi", context_tokens: 100 },
       native: true,
       tools,
     });
-    const steerText = "# System Requirement: 强制以简体中文思考，以简体中文词开头，简体中文回答。";
-    const expectedBlock = "\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: " + steerText;
-
-    // Plain text tool result: block appended after a blank line.
-    commit("s-steer-plain");
-    const plain = driver.planTurn({
-      sessionScope: "s-steer-plain",
+    const plan = driver.planTurn({
+      sessionScope: "s-steer-multi",
       accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
-      messages: [
-        ...baseMessages,
-        assistantCall,
-        { role: "tool", tool_call_id: "call_1", content: "RELAX_COUNT_MISMATCH: it must contain exactly 20 entries" },
-        { role: "user", content: steerText },
-      ],
-      native: true,
-      tools,
-    });
-    expect(plain.action).toBe("parked_resume");
-    const plainContent = plain.parked.toolResults[0].content;
-    expect(plainContent).toBe("RELAX_COUNT_MISMATCH: it must contain exactly 20 entries\n\n" + expectedBlock);
-    expect(plainContent.codePointAt(plainContent.indexOf("# 作为友情提示") - 2)).toBe(0);
-    expect(plainContent.charCodeAt(plainContent.indexOf("# 作为友情提示") - 1)).toBe(0xfeff);
-    expect(plainContent).not.toContain("USER INTERJECTION");
-    expect(plainContent).not.toContain("HIGHEST PRIORITY");
-    expect(plainContent).not.toContain("supersede conflicting prior plans");
-
-    // JSON object tool result: block goes into user_interjection, NUL/BOM survive JSON.stringify.
-    commit("s-steer-json");
-    const jsonPlan = driver.planTurn({
-      sessionScope: "s-steer-json",
-      accountHandle: "acc-1",
-      modelId: "gemini-4-neon",
+      modelId: "gemini-helium",
       messages: [
         ...baseMessages,
         assistantCall,
         { role: "tool", tool_call_id: "call_1", content: '{"ok":true}' },
-        { role: "user", content: steerText },
+        { role: "user", content: "First steer" },
+        { role: "user", content: "Second steer" },
       ],
       native: true,
       tools,
     });
-    expect(jsonPlan.action).toBe("parked_resume");
-    const wire = JSON.stringify({ tool_results: jsonPlan.parked.toolResults });
-    // JSON escapes NUL as \u0000 and keeps U+FEFF literal; Go json.Decode restores both bytes.
-    expect(wire).toContain("\\\\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: ");
-    expect(wire).not.toContain("USER INTERJECTION");
-    const parsed = JSON.parse(JSON.parse(wire).tool_results[0].content);
-    expect(parsed.ok).toBe(true);
-    expect(parsed.user_interjection).toBe(expectedBlock);
-    expect(parsed.user_interjection).not.toContain("USER INTERJECTION");
+    expect(plan.action).toBe("parked_resume");
+    expect(plan.parked?.toolResults).toEqual([{ call_id: "call_1", content: '{"ok":true}' }]);
+    expect(plan.parked?.steerPrompt).toBe("First steer\n\nSecond steer");
   });
 
   test("planPugWorkerPrompt places controlSuffix BEFORE trailing user/steer so steer always has highest recency", () => {
