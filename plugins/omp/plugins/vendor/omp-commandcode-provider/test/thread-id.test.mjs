@@ -1,7 +1,7 @@
 // zproxy: threadId must always be a UUID the Command Code gateway accepts.
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { resolveThreadId, uuidFromString, deriveSessionId } from "../session.ts";
+import { resolveThreadId, uuidFromString, deriveSessionId, isGatewayUuid } from "../session.ts";
 
 const UUID_ANY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const UUID_V5 = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -39,5 +39,33 @@ describe("resolveThreadId", () => {
 		expect(resolveThreadId(undefined, context)).toBe(derived);
 		expect(resolveThreadId("", context)).toBe(derived);
 		expect(resolveThreadId(undefined, context)).toBe(resolveThreadId(undefined, context));
+	});
+	test("maps UUID-shaped sessionIds the gateway rejects (bad variant or version nibble) to a deterministic v5 UUID", () => {
+		// Captured on CDG0 from a real 7940HS omp request (zproxy hashed session ids).
+		for (const sid of [
+			"669c754b-3866-77ab-5b90-f4b37b657f88", // version 7, variant 5
+			"677d4393-3f1c-385c-2a4e-2a95f0982291", // version 3, variant 2
+			"669c754b-3866-77ab-cb90-f4b37b657f88", // variant c
+			"669c754b-3866-07ab-9b90-f4b37b657f88", // version 0
+			"669c754b-3866-f7ab-9b90-f4b37b657f88", // version f
+		]) {
+			const out = resolveThreadId(sid, context);
+			expect(out).toMatch(UUID_V5);
+			expect(out).toBe(uuidFromString(sid));
+			expect(resolveThreadId(sid, { ...context, messages: [{ role: "user", content: "later turn" }] })).toBe(out);
+			expect(isGatewayUuid(out)).toBe(true);
+		}
+	});
+
+	test("keeps UUID sessionIds the gateway accepts, including v7/v8 and nil/max", () => {
+		for (const sid of [
+			"01a288e4-2da6-7491-bd4b-5f3545815d06",
+			"669c754b-3866-87ab-9b90-f4b37b657f88",
+			"669c754b-3866-77ab-bb90-f4b37b657f88",
+			"00000000-0000-0000-0000-000000000000",
+			"ffffffff-ffff-ffff-ffff-ffffffffffff",
+		]) {
+			expect(resolveThreadId(sid, context)).toBe(sid);
+		}
 	});
 });

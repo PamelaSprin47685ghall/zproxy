@@ -79,6 +79,22 @@ export function deriveSessionId(context: Context): string {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
+ * Whether the Command Code gateway accepts a UUID-shaped threadId. Probed
+ * live on 2026-12-18: it accepts version nibbles 1-8 with RFC 4122 variant
+ * nibbles 8/9/a/b, plus the nil and max UUIDs. A UUID-shaped value outside
+ * that (e.g. zproxy's hashed session id 669c754b-3866-77ab-5b90-..., variant
+ * nibble 5) is rejected with 400 Invalid UUID at "threadId".
+ */
+export function isGatewayUuid(value: string): boolean {
+	if (!UUID_RE.test(value)) return false;
+	const lower = value.toLowerCase();
+	if (lower === "00000000-0000-0000-0000-000000000000" || lower === "ffffffff-ffff-ffff-ffff-ffffffffffff") return true;
+	const version = lower[14];
+	const variant = lower[19];
+	return version >= "1" && version <= "8" && "89ab".includes(variant);
+}
+
+/**
  * Deterministically map an arbitrary non-empty string to an RFC 4122 UUID
  * (SHA-256 -> first 16 bytes, version nibble 5, variant bits 10xx), formatted
  * as lowercase 8-4-4-4-12. The same input always yields the same UUID, so a
@@ -94,7 +110,10 @@ export function uuidFromString(value: string): string {
 
 /**
  * Resolve the body's threadId, which the gateway validates as a strict UUID.
- * - a sessionId that is already a UUID is kept as-is;
+ * - a sessionId that is already a UUID the gateway accepts (version 1-8,
+ *   RFC 4122 variant, or nil/max) is kept as-is;
+ * - a UUID-shaped sessionId the gateway rejects (other version or variant
+ *   nibbles) is treated like a non-UUID string;
  * - a non-empty non-UUID sessionId (omp/zproxy ids, ULIDs, prefixed ids) is
  *   mapped deterministically to a UUID derived from that string;
  * - a missing/empty sessionId falls back to the conversation-derived UUID
@@ -103,7 +122,7 @@ export function uuidFromString(value: string): string {
  */
 export function resolveThreadId(sessionId: unknown, context: Context): string {
 	if (typeof sessionId === "string" && sessionId.length > 0) {
-		return UUID_RE.test(sessionId) ? sessionId : uuidFromString(sessionId);
+		return isGatewayUuid(sessionId) ? sessionId : uuidFromString(sessionId);
 	}
 	try {
 		return deriveSessionId(context);
