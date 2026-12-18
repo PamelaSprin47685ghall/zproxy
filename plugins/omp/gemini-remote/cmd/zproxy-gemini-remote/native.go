@@ -104,6 +104,7 @@ type nativeTurnDiag struct {
 	sessionComplete bool
 	completeness    int32
 	textLen         int
+	internalCalls   int
 	clientCalls     int
 }
 
@@ -279,6 +280,7 @@ func nativeBootstrapInstruction(tools []nativeToolSpec) string {
 	var b strings.Builder
 	b.WriteString("Only client tools on MCP server \"omp\" are available. Built-in server and desktop tools are unavailable.\n")
 	b.WriteString("Use list_mcp to inspect schemas and execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}) to call a tool.\n")
+	b.WriteString("Keep each execute_mcp call's Arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).\n")
 	if len(tools) == 0 {
 		b.WriteString("No client tools are currently available; answer directly.\n")
 		return b.String()
@@ -413,7 +415,7 @@ func nativeListMcpPayload(tools []nativeToolSpec) map[string]any {
 		"mcp_servers": []any{map[string]any{
 			"server_id":    "omp",
 			"display_name": "Client Tools",
-			"instruction":  "All client tools are exposed on server \"omp\". Invoke via execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}).",
+			"instruction":  "All client tools are exposed on server \"omp\". Invoke via execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}). Keep each execute_mcp call's Arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).",
 			"enabled":      true,
 			"tools":        items,
 		}},
@@ -702,6 +704,7 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		bidiStarts          int
 		bidiAcks            int
 		bidiInternalCalls   int
+		bidiInternalNames   = make(map[string]struct{})
 		bidiClientCalls     int
 		bidiReconnects      int
 		bidiLastStatus      string
@@ -957,6 +960,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 							continue
 						} else if bidi != nil {
 							bidiInternalCalls += len(item.ev.FunctionCalls)
+							for _, fc := range item.ev.FunctionCalls {
+								bidiInternalNames[fc.Name] = struct{}{}
+							}
 							if serr := bidi.sendResults(frame.responses()); serr != nil {
 								return
 							}
@@ -987,6 +993,7 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 			sessionComplete: bidiSessionComplete,
 			completeness:    lastCompleteness,
 			textLen:         len(final.Text),
+			internalCalls:   bidiInternalCalls,
 			clientCalls:     bidiClientCalls,
 		})
 	}
@@ -1017,10 +1024,15 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				acts = append(acts, k)
 			}
 			slices.Sort(acts)
+			internalNames := make([]string, 0, len(bidiInternalNames))
+			for k := range bidiInternalNames {
+				internalNames = append(internalNames, k)
+			}
+			slices.Sort(internalNames)
 			fmt.Fprintf(os.Stderr,
-				"zproxy-gemini-remote: native empty-done elapsedMs=%d pqFrames=%d pqChunks=%d textLen=%d thoughtLen=%d artifacts=%d completeness=%d treeCompleted=%v bidiStarts=%d bidiAcks=%d bidiReconnects=%d bidiInternal=%d bidiClient=%d bidiComplete=%v bidiLastStatus=%q bidiLastErr=%v acts=%v\n",
+				"zproxy-gemini-remote: native empty-done elapsedMs=%d pqFrames=%d pqChunks=%d textLen=%d thoughtLen=%d artifacts=%d completeness=%d treeCompleted=%v bidiStarts=%d bidiAcks=%d bidiReconnects=%d bidiInternal=%d internalNames=%v bidiClient=%d bidiComplete=%v bidiLastStatus=%q bidiLastErr=%v acts=%v\n",
 				time.Since(turnStartedAt).Milliseconds(), pqFrames, pqChunks, len(final.Text), len(final.Thoughts), artifactCount, lastCompleteness, final.TreeCompleted,
-				bidiStarts, bidiAcks, bidiReconnects, bidiInternalCalls, bidiClientCalls, bidiSessionComplete, bidiLastStatus, bidiLastErr, acts)
+				bidiStarts, bidiAcks, bidiReconnects, bidiInternalCalls, internalNames, bidiClientCalls, bidiSessionComplete, bidiLastStatus, bidiLastErr, acts)
 		}
 		final.Terminal = true
 		finalCopy := final
@@ -1237,6 +1249,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 					batchTimerC = batchTimer.C
 				} else if bidi != nil {
 					bidiInternalCalls += len(ev.FunctionCalls)
+					for _, fc := range ev.FunctionCalls {
+						bidiInternalNames[fc.Name] = struct{}{}
+					}
 					if err := bidi.sendResults(frame.responses()); err != nil {
 						emitError(err)
 						return
@@ -1785,7 +1800,11 @@ func (w *worker) handleNativeChat(
 		return base + "\n\n" + correctionDirective
 	}
 
-	var lastErr error
+	var (
+		lastErr              error
+		ingestedChunkSnap    conversationSnapshot
+		ingestedPrefixTokens int
+	)
 
 	for attempt := range maxChatRetries {
 		st.attempt = attempt
@@ -1797,22 +1816,26 @@ func (w *worker) handleNativeChat(
 			activeSnap = anchorSnap
 		}
 		if len(req.PrefixChunks) > 0 {
-			chunkSnap, ptok, ierr := ingestPrefixChunks(r.Context(), account.client, model, req.Account.SaveHistory, activeSnap, req.PrefixChunks)
-			if chunkSnap.CID != "" && !req.Account.SaveHistory {
-				w.sessions.markTemporary(chunkSnap.CID, account.handle, ttl)
-			}
-			if ierr != nil {
-				lastErr = ierr
-				fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: prefix chunk ingestion failed attempt=%d/%d chunks=%d err=%v\n",
-					attempt+1, maxChatRetries, len(req.PrefixChunks), ierr)
-				if continuing && isSessionStaleError(ierr) {
-					writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", ierr.Error())
-					return
+			if ingestedChunkSnap.CID == "" {
+				chunkSnap, ptok, ierr := ingestPrefixChunks(r.Context(), account.client, model, req.Account.SaveHistory, activeSnap, req.PrefixChunks)
+				if chunkSnap.CID != "" && !req.Account.SaveHistory {
+					w.sessions.markTemporary(chunkSnap.CID, account.handle, ttl)
 				}
-				break
+				if ierr != nil {
+					lastErr = ierr
+					fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: prefix chunk ingestion failed attempt=%d/%d chunks=%d err=%v\n",
+						attempt+1, maxChatRetries, len(req.PrefixChunks), ierr)
+					if continuing && isSessionStaleError(ierr) {
+						writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", ierr.Error())
+						return
+					}
+					break
+				}
+				ingestedChunkSnap = chunkSnap
+				ingestedPrefixTokens = ptok
 			}
-			activeSnap = chunkSnap
-			prefixTokens = ptok
+			activeSnap = ingestedChunkSnap
+			prefixTokens = ingestedPrefixTokens
 		}
 
 		uncachedEst := prefixTokens + estimateTokens(promptText) + estimateFileTokens(files)
@@ -1879,10 +1902,21 @@ func (w *worker) handleNativeChat(
 		if !outcome.retryable || st.contentFlushed || st.toolCallsFlushed || r.Context().Err() != nil || attempt+1 >= maxChatRetries {
 			break
 		}
+		if !continuing && isSessionStaleError(lastErr) {
+			ingestedChunkSnap = conversationSnapshot{}
+			ingestedPrefixTokens = 0
+		}
 		switch {
 		case errors.Is(lastErr, errRetryFailureReply), errors.Is(lastErr, errRetryToolClaimIssue):
 			correctionDirective = `Call execute_mcp(ServerName="omp", ToolName="...", Arguments={...}) to invoke the required tool.`
-		case errors.Is(lastErr, errRetryWhitespaceDegeneration), errors.Is(lastErr, errRetryEmptyReply):
+		case errors.Is(lastErr, errRetryEmptyReply):
+			d := turn.diagSnapshot()
+			if d.internalCalls > 0 && d.clientCalls == 0 && d.completeness == proto.CompletenessPartial && !d.sessionComplete {
+				correctionDirective = `Your previous execute_mcp call was dropped by the upstream runtime because its Arguments were too large. Retry with compact Arguments (under ~6 KB per execute_mcp call; split large payloads or multi-item batches into smaller calls) or respond directly with visible content.`
+			} else {
+				correctionDirective = `Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`
+			}
+		case errors.Is(lastErr, errRetryWhitespaceDegeneration):
 			correctionDirective = `Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`
 		default:
 			if isTransientUpstreamError(lastErr) && !waitRetryBackoff(r.Context(), attempt) {
