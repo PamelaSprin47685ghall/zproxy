@@ -101,7 +101,7 @@ module OmpWorker =
             role = "local" && (developmentRuntime || portableRuntime)
         member _.Completion: Task = child.WaitForExitAsync()
 
-        member _.StartAsync(ct: CancellationToken) = task {
+        member _.StartAsync(ct: CancellationToken, ?egressSocket: string) = task {
             if not (OperatingSystem.IsLinux()) then invalidOp "The bundled OMP worker requires Linux."
             if role <> "local" && role <> "remote" then invalidArg "role" "Unknown OMP worker role."
             let entry = Path.Combine(Path.GetFullPath(options.Directory), role + ".mjs")
@@ -130,6 +130,10 @@ module OmpWorker =
             options.Config |> Option.iter (fun path ->
                 info.ArgumentList.Add("--config")
                 info.ArgumentList.Add(Path.GetFullPath(path)))
+            if role = "remote" then
+                egressSocket |> Option.iter (fun path ->
+                    info.ArgumentList.Add("--egress-socket")
+                    info.ArgumentList.Add(Path.GetFullPath(path)))
             child.StartInfo <- info
             if not (child.Start()) then raise (IOException("The OMP worker did not start."))
             started <- true

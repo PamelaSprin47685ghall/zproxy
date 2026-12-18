@@ -106,6 +106,7 @@
     "provider-adapters.mjs",
     "remote-accounts.mjs",
     "remote-config.mjs",
+    "remote-egress.mjs",
     "remote-features.mjs",
     "remote-gemini-remote.mjs",
     "remote-gemini-web.mjs",

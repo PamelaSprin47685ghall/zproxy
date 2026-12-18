@@ -20,6 +20,7 @@ import { readBoundedJson } from "./lib/streams.mjs";
 import { legacyResponse, legacyStream } from "./local/legacy-completions.mjs";
 import { applyProviderRequestPolicy, normalizeCatalogModel } from "./provider-adapters.mjs";
 import { plain, validateConfig } from "./remote-config.mjs";
+import { installGlobalEgressFetch } from "./remote-egress.mjs";
 import { createRemoteFeatures, getWireInfo } from "./remote-features.mjs";
 import { createRemoteGeminiRemote } from "./remote-gemini-remote.mjs";
 import { createRemoteGeminiWeb } from "./remote-gemini-web.mjs";
@@ -416,15 +417,34 @@ async function main() {
     setTransports({ console: false, file: false });
   }
   const args = process.argv.slice(2);
-  if (args.length !== 4 || args[0] !== "--socket" || args[2] !== "--config" || !isAbsolute(args[1])) {
-    throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH");
+  let socket;
+  let configArg;
+  let egressSocket;
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (value === undefined) {
+      throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH [--egress-socket ABSOLUTE_PATH]");
+    }
+    if (flag === "--socket" && socket === undefined) socket = value;
+    else if (flag === "--config" && configArg === undefined) configArg = value;
+    else if (flag === "--egress-socket" && egressSocket === undefined) egressSocket = value;
+    else {
+      throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH [--egress-socket ABSOLUTE_PATH]");
+    }
   }
-  const socket = args[1];
-  const configPath = resolve(args[3]);
+  if (!socket || !configArg || !isAbsolute(socket) || (egressSocket !== undefined && !isAbsolute(egressSocket))) {
+    throw new Error("Usage: bun remote.mjs --socket ABSOLUTE_PATH --config CONFIG_PATH [--egress-socket ABSOLUTE_PATH]");
+  }
+  const egress = egressSocket ? installGlobalEgressFetch(egressSocket) : undefined;
+  const configPath = resolve(configArg);
   const text = await readFile(configPath, "utf8");
   if (utf8.encode(text).length > 1048576) throw new Error("The OMP server configuration exceeds its limit.");
   const config = validateConfig(JSON.parse(text), dirname(configPath));
-  const app = await createRemoteGateway(config, { enableAgyDiskGc: true });
+  const app = await createRemoteGateway(config, {
+    fetch: egress?.egressFetch,
+    enableAgyDiskGc: true,
+  });
   let stopping = false;
   let server;
   const stop = async () => {

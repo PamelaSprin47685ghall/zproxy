@@ -119,15 +119,32 @@ module Omp =
         let bun =
             if options.Bun <> "" then options.Bun
             else environment "ZPROXY_BUN" (Path.Combine(directory, "bin", "bun"))
-        use worker = new OmpWorker.Worker({ options with Directory = directory; Bun = bun }, role)
-        do! worker.StartAsync(ct)
-        use lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct)
-        let work = run worker lifetime.Token
-        let! first = Task.WhenAny(work, worker.Completion)
-        let failed = not ct.IsCancellationRequested && not (obj.ReferenceEquals(first, work))
-        if failed then lifetime.Cancel()
-        do! work
-        if failed then raise (IOException("The OMP worker stopped unexpectedly."))
+        let worker = new OmpWorker.Worker({ options with Directory = directory; Bun = bun }, role)
+        let egress = if role = "remote" then Some(new OmpEgress.RelayHost(worker.Folder)) else None
+        let mutable failure: ExceptionDispatchInfo option = None
+        try
+            let! egressSocket = task {
+                match egress with
+                | Some relay ->
+                    do! relay.StartAsync(ct)
+                    return Some relay.SocketPath
+                | None -> return None
+            }
+            do! worker.StartAsync(ct, ?egressSocket = egressSocket)
+            use lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct)
+            let work = run worker lifetime.Token
+            let! first = Task.WhenAny(work, worker.Completion)
+            let failed = not ct.IsCancellationRequested && not (obj.ReferenceEquals(first, work))
+            if failed then lifetime.Cancel()
+            do! work
+            if failed then raise (IOException("The OMP worker stopped unexpectedly."))
+        with error ->
+            failure <- Some(ExceptionDispatchInfo.Capture(error))
+        try do! (worker :> IAsyncDisposable).DisposeAsync() with _ -> ()
+        match egress with
+        | Some relay -> try do! (relay :> IAsyncDisposable).DisposeAsync() with _ -> ()
+        | None -> ()
+        failure |> Option.iter _.Throw()
     }
 
     let runClient (options: Options.ClientOptions) ct =
