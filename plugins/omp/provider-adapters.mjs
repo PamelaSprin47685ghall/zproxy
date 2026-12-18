@@ -27,15 +27,26 @@ function clampSmallMaxTokensOrDropLarge(turn) {
 /** Declarative per-provider catalog model normalizers. */
 const CATALOG_NORMALIZERS = Object.freeze({
   "antigravity-cli": (model) => {
+    // Live agy 1.6.0 does not offer thought_level="minimal" (even for Gemini Helium,
+    // which exposes low/medium/high/xhigh), whereas upstream OMP catalog lists minimal.
+    // Strip "minimal" so default/clamped effort selection never hits agy's rejection.
+    let next = model;
+    if (Array.isArray(next?.thinking?.efforts) && next.thinking.efforts.includes("minimal")) {
+      const efforts = next.thinking.efforts.filter((e) => e !== "minimal");
+      const defaultEffort = next.thinking.defaultEffort === "minimal"
+        ? (efforts.includes("high") ? "high" : efforts[0])
+        : next.thinking.defaultEffort;
+      next = { ...next, thinking: { ...next.thinking, efforts, ...(defaultEffort ? { defaultEffort } : {}) } };
+    }
     // Advertise agy's true pre-compaction ceiling (max_token_limit - 40K reserve:
     // 472K Gemini 4, 800K Claude 5.5) so `/v1/models` consumers and lazy-router
     // trigger downstream compaction BEFORE hitting agy's internal step_type=23.
-    const verifiedLimit = getVerifiedAgyCompactionLimit(model?.id);
+    const verifiedLimit = getVerifiedAgyCompactionLimit(next?.id);
     const safeWindow = toOmpCompactionBase(verifiedLimit);
-    if (!safeWindow) return model;
-    const current = Number(model?.contextWindow);
-    if (Number.isFinite(current) && current > 0 && current <= safeWindow) return model;
-    return { ...model, contextWindow: safeWindow };
+    if (!safeWindow) return next;
+    const current = Number(next?.contextWindow);
+    if (Number.isFinite(current) && current > 0 && current <= safeWindow) return next;
+    return { ...next, contextWindow: safeWindow };
   },
   "muse-code": (model) => {
     // Muse Code models drop tool arguments frequently under single-underscore tool names
@@ -72,6 +83,9 @@ const REQUEST_POLICIES = Object.freeze({
 
 /** Declarative per-provider turn-option normalizers run before raw handoff. */
 const TURN_OPTION_POLICIES = Object.freeze({
+  "antigravity-cli": (turn) => {
+    if (turn?.options?.reasoning === "minimal") turn.options.reasoning = "low";
+  },
   "muse-code": clampSmallMaxTokensOrDropLarge,
   meta: clampSmallMaxTokensOrDropLarge,
 });
