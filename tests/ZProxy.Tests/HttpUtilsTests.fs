@@ -78,3 +78,23 @@ module HttpUtilsTests =
         Assert.Contains(("Retry-After", "10"), headers)
         for name in [ "Set-Cookie"; "Authorization"; "X-Provider-Account"; "X-Decoder" ] do
             Assert.DoesNotContain(headers, fun (key, _) -> key.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+    [<Fact>]
+    let ``Request forwarding passes through session, cache, and protocol headers by default`` () =
+        let source =
+            [ "Content-Type", "application/json"
+              "X-Session-Id", "sess-123"
+              "X-Prompt-Cache-Key", "cache-abc"
+              "Anthropic-Beta", "interleaved-thinking-2025-05-14"
+              "X-Zproxy-User-Id", "forged-user"
+              "Authorization", "Bearer secret"
+              "Cookie", "sid=secret"
+              "X-Api-Key", "sk-secret"
+              "X-User-Id", "forged" ]
+        let filtered = HttpUtils.safeRequestHeaders source
+        Assert.Contains(("Content-Type", "application/json"), filtered)
+        Assert.Contains(("X-Session-Id", "sess-123"), filtered)
+        Assert.Contains(("X-Prompt-Cache-Key", "cache-abc"), filtered)
+        Assert.Contains(("Anthropic-Beta", "interleaved-thinking-2025-05-14"), filtered)
+        for name in [ "X-Zproxy-User-Id"; "Authorization"; "Cookie"; "X-Api-Key"; "X-User-Id" ] do
+            Assert.DoesNotContain(filtered, fun (key, _) -> key.Equals(name, StringComparison.OrdinalIgnoreCase))

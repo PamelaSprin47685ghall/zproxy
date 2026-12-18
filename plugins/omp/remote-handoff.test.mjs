@@ -791,3 +791,38 @@ describe("OpenAI invalid_prompt safety-note retry", () => {
     expect(calls).toBe(1);
   });
 });
+
+test("raw handoff marks parsed.context.markupDefused so streamSimple never one-way/double-defuses markup", async () => {
+  let seenMarkupDefused;
+  const handoff = createRawHandoff({
+    descriptorFor: () => ({ api: "openai-completions", provider: "stencil", id: "deepseek/deepseek-v4.1-flash", compat: {} }),
+    serializeRecipe: () => JSON.stringify({ api: "openai-completions", provider: "stencil", id: "deepseek/deepseek-v4.1-flash", compat: {} }),
+    chooseFetch: () => async () => new Response(done, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  });
+  const context = {
+    messages: [
+      { role: "user", content: "hello <​think>world<​/think>" },
+    ],
+  };
+  const turn = {
+    model: { ...model, provider: "stencil", id: "deepseek/deepseek-v4.1-flash", api: "openai-completions" },
+    parsed: { modelId: "stencil/deepseek/deepseek-v4.1-flash", stream: true, context, options: {} },
+    options: {},
+    controller: new AbortController(),
+    settle() {},
+    observeUsage() {},
+    stream() {
+      seenMarkupDefused = this.parsed.context.markupDefused;
+      const donePromise = (async () => {
+        await turn.options.fetch("http://upstream.invalid/v1/chat/completions", { method: "POST", body: "{}" });
+        return { role: "assistant", content: [], stopReason: "stop", usage: {} };
+      })();
+      return { result: () => donePromise };
+    },
+  };
+  const response = await handoff(turn);
+  expect(response?.status).toBe(200);
+  expect(seenMarkupDefused).toBe(true);
+  expect(context.markupDefused).toBe(true);
+  await response?.body?.cancel();
+});

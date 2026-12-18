@@ -250,6 +250,11 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     // The ordinary watchdog cannot see progress while fetch deliberately awaits raw body ownership.
     turn.options.streamFirstEventTimeoutMs = 0;
     turn.options.streamIdleTimeoutMs = 0;
+    // Raw handoff bypasses streamSimple's response restore wrapper (local-codec decodes
+    // the raw upstream stream directly). Leaving markupDefused unset causes streamSimple
+    // to defuse outbound markup one-way (and double-defuse local omp callers into
+    // <​​think> / <​​/think> inside replayed reasoning_content).
+    if (turn.parsed?.context) turn.parsed.context.markupDefused = true;
     normalizeTurnOptions(turn);
     turn.options.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);

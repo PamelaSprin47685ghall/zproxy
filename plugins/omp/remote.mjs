@@ -301,14 +301,22 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         const onAbort = () => controller.abort(request.signal.reason);
         if (request.signal.aborted) onAbort();
         else request.signal.addEventListener("abort", onAbort, { once: true });
-        const headers = new Headers({
-          "content-type": "application/json",
-          "x-omp-install-id": scope.name,
-          "x-omp-app": "zproxy",
-        });
-        for (const name of ["x-prompt-cache-key", "x-session-id", "session_id", "conversation_id"]) {
-          if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+        const DENIED_FORWARD_HEADERS = new Set([
+          "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+          "te", "trailer", "transfer-encoding", "upgrade",
+          "content-type", "content-length", "content-encoding",
+          "authorization", "cookie", "x-api-key", "x-user", "x-user-id",
+          "x-omp-install-id", "x-omp-app",
+        ]);
+        const headers = new Headers();
+        for (const [name, value] of request.headers.entries()) {
+          const lower = name.toLowerCase();
+          if (DENIED_FORWARD_HEADERS.has(lower) || lower.startsWith("x-zproxy-")) continue;
+          headers.set(name, value);
         }
+        headers.set("content-type", "application/json");
+        headers.set("x-omp-install-id", scope.name);
+        headers.set("x-omp-app", "zproxy");
         const normalized = new Request("http://zproxy-omp/v1/chat/completions", {
           method: "POST",
           headers,

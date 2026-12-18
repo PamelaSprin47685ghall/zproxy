@@ -25,14 +25,20 @@ module HttpUtils =
         && uri.UserInfo = "" && uri.Fragment = "" && uri.Host <> ""
         && uri.Query = "" && uri.AbsolutePath = "/" && uri.Port > 0
 
-    let private requestFields =
-        HashSet<string>([ "content-type"; "content-length"; "accept"; "accept-encoding" ], StringComparer.OrdinalIgnoreCase)
+    let private deniedRequestFields =
+        HashSet<string>(
+            [ "authorization"; "cookie"; "x-api-key"; "x-user"; "x-user-id" ],
+            StringComparer.OrdinalIgnoreCase)
+
+    let private isDeniedRequestHeader (name: string) =
+        deniedRequestFields.Contains(name)
+        || name.StartsWith("x-zproxy-", StringComparison.OrdinalIgnoreCase)
 
     let private responseFields =
         HashSet<string>([ "content-type"; "content-length"; "content-encoding"; "cache-control"; "retry-after" ], StringComparer.OrdinalIgnoreCase)
 
     let safeRequestHeaders headers =
-        filterHeaders headers |> List.filter (fun (name, _) -> requestFields.Contains(name))
+        filterHeaders headers |> List.filter (fun (name, _) -> not (isDeniedRequestHeader name))
 
     let safeResponseHeaders headers =
         filterHeaders headers |> List.filter (fun (name, _) -> responseFields.Contains(name))

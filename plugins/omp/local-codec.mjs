@@ -232,7 +232,7 @@ export async function decodeUpstream({
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
     const wrappedEvents = reachesOfficialEndpoint(model) || inbandDialect
       ? guardedEvents
-      : wrapLeakedThinkingStream(guardedEvents);
+      : wrapLeakedThinkingStream(guardedEvents, { context: parsed.context });
     const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
     if (!parsed.stream) {
       let message;
