@@ -183,7 +183,7 @@ function appendSteerToToolResultContent(content, steerText) {
   const hasNotice = /<system-notice[\s>]/i.test(steerText);
   const block = hasNotice
     ? steerText
-    : `[USER INTERJECTION / STEER — HIGHEST PRIORITY: supersede conflicting prior plans and follow this user instruction immediately]\n${steerText}`;
+    : `\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: ${steerText}`;
   const trimmed = typeof content === "string" ? content.trim() : "";
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {

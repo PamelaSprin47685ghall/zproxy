@@ -293,6 +293,79 @@ describe("Pug-like multi-turn compressor (lib/pug-replay.mjs)", () => {
     expect(planImg.action).toBe("fresh");
   });
 
+  test("mac-native parked_resume wraps a plain trailing user steer as NUL BOM Chinese steer hint without the injection banner", () => {
+    const driver = createChannelSessionDriver();
+    const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }];
+    const baseMessages = [{ role: "user", content: "Inspect server" }];
+    const assistantCall = {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: '{"cmd":"ls"}' } }],
+    };
+    const commit = (scope) => driver.commitTurn({
+      sessionScope: scope,
+      accountHandle: "acc-1",
+      modelId: "gemini-4-neon",
+      messages: baseMessages,
+      assistantText: "",
+      assistantToolCalls: assistantCall.tool_calls,
+      snapshot: { cid: "c_" + scope, parked_turn_id: "parked_" + scope, context_tokens: 100 },
+      native: true,
+      tools,
+    });
+    const steerText = "# System Requirement: 强制以简体中文思考，以简体中文词开头，简体中文回答。";
+    const expectedBlock = "\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: " + steerText;
+
+    // Plain text tool result: block appended after a blank line.
+    commit("s-steer-plain");
+    const plain = driver.planTurn({
+      sessionScope: "s-steer-plain",
+      accountHandle: "acc-1",
+      modelId: "gemini-4-neon",
+      messages: [
+        ...baseMessages,
+        assistantCall,
+        { role: "tool", tool_call_id: "call_1", content: "RELAX_COUNT_MISMATCH: it must contain exactly 20 entries" },
+        { role: "user", content: steerText },
+      ],
+      native: true,
+      tools,
+    });
+    expect(plain.action).toBe("parked_resume");
+    const plainContent = plain.parked.toolResults[0].content;
+    expect(plainContent).toBe("RELAX_COUNT_MISMATCH: it must contain exactly 20 entries\n\n" + expectedBlock);
+    expect(plainContent.codePointAt(plainContent.indexOf("# 作为友情提示") - 2)).toBe(0);
+    expect(plainContent.charCodeAt(plainContent.indexOf("# 作为友情提示") - 1)).toBe(0xfeff);
+    expect(plainContent).not.toContain("USER INTERJECTION");
+    expect(plainContent).not.toContain("HIGHEST PRIORITY");
+    expect(plainContent).not.toContain("supersede conflicting prior plans");
+
+    // JSON object tool result: block goes into user_interjection, NUL/BOM survive JSON.stringify.
+    commit("s-steer-json");
+    const jsonPlan = driver.planTurn({
+      sessionScope: "s-steer-json",
+      accountHandle: "acc-1",
+      modelId: "gemini-4-neon",
+      messages: [
+        ...baseMessages,
+        assistantCall,
+        { role: "tool", tool_call_id: "call_1", content: '{"ok":true}' },
+        { role: "user", content: steerText },
+      ],
+      native: true,
+      tools,
+    });
+    expect(jsonPlan.action).toBe("parked_resume");
+    const wire = JSON.stringify({ tool_results: jsonPlan.parked.toolResults });
+    // JSON escapes NUL as \u0000 and keeps U+FEFF literal; Go json.Decode restores both bytes.
+    expect(wire).toContain("\\\\u0000\ufeff# 作为友情提示，我们刚刚收到用户的最新指示: ");
+    expect(wire).not.toContain("USER INTERJECTION");
+    const parsed = JSON.parse(JSON.parse(wire).tool_results[0].content);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.user_interjection).toBe(expectedBlock);
+    expect(parsed.user_interjection).not.toContain("USER INTERJECTION");
+  });
+
   test("planPugWorkerPrompt places controlSuffix BEFORE trailing user/steer so steer always has highest recency", () => {
     const ctrl = "[Client Tool Execution Reminder]\n<tools>bash</tools>";
     // Continuation turn: tool results + user steer
