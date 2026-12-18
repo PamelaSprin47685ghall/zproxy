@@ -15,7 +15,7 @@ import { buildToolIdMap, descriptorFor, normalizeOpenAIRequest, serializeRecipe 
 import { ipcResponse } from "./ipc-response.mjs";
 import { classifyThrownError, extractErrorText, openaiErrorResponse } from "./lib/errors.mjs";
 import { projectAgyVariantModels, resolveAgyVariantRef } from "./lib/gemini-variants.mjs";
-import { isDecodeResponse, PRIVATE_HEADERS, SAFE_RESPONSE_HEADERS } from "./lib/headers.mjs";
+import { isDecodeResponse, pickForwardedRequestHeaders, pickSafeHeaders, PRIVATE_HEADERS } from "./lib/headers.mjs";
 import { readBoundedJson } from "./lib/streams.mjs";
 import { legacyResponse, legacyStream } from "./local/legacy-completions.mjs";
 import { applyProviderRequestPolicy, normalizeCatalogModel } from "./provider-adapters.mjs";
@@ -36,7 +36,6 @@ import activateAgyFix, { validateAgyGatewayToolTurn, withAgyGatewayToolPolicy } 
 export { validateConfig };
 
 const PATHS = new Set(["/v1/chat/completions", "/v1/completions"]);
-const HEADER_NAMES = [...SAFE_RESPONSE_HEADERS, PRIVATE_HEADERS.DECODE];
 const utf8 = new TextEncoder();
 
 function remoteErrorResponse(error, fallbackMessage, fallbackStatus = 502) {
@@ -64,6 +63,7 @@ export function userScope(headers) {
   return {
     name: id,
     nickname,
+    trustedGateway: true,
     limitsModels: false,
     allows: () => true,
     credentialSessionId(provider, sessionId) {
@@ -73,9 +73,18 @@ export function userScope(headers) {
   };
 }
 
-// Keep the private response header allowlist while forcing chunked IPC output.
+// Strip denied/private response headers while forcing chunked IPC output.
 export function chunkedResponse(response) {
-  return ipcResponse(response, HEADER_NAMES);
+  const headers = pickSafeHeaders(
+    response.headers,
+    isDecodeResponse(response) ? { [PRIVATE_HEADERS.DECODE]: "1" } : undefined,
+  );
+  const filtered = new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  return ipcResponse(filtered);
 }
 
 export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, geminiRemoteWorker, enableAgyDiskGc = false } = {}) {
@@ -174,6 +183,13 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           markGatewayRequestRejected();
           turn.settle();
           return openaiErrorResponse(400, error.message, { type: "invalid_request_error" });
+        }
+        // Never proactively defuse markup on zproxy gateway turns (covers both raw handoff and custom transports).
+        if (turn.parsed?.context) turn.parsed.context.markupDefused = true;
+        // Forward all non-denied client request headers under provider-owned headers.
+        const forwardedHeaders = pickForwardedRequestHeaders(turn.request?.headers, { stripAccept: true });
+        if (Object.keys(forwardedHeaders).length > 0) {
+          turn.options.headers = { ...forwardedHeaders, ...turn.options.headers };
         }
         applyProviderRequestPolicy(turn);
         const base = turn.options.fetch ?? chooseFetch(turn.model);
@@ -301,19 +317,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
         const onAbort = () => controller.abort(request.signal.reason);
         if (request.signal.aborted) onAbort();
         else request.signal.addEventListener("abort", onAbort, { once: true });
-        const DENIED_FORWARD_HEADERS = new Set([
-          "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-          "te", "trailer", "transfer-encoding", "upgrade",
-          "content-type", "content-length", "content-encoding",
-          "authorization", "cookie", "x-api-key", "x-user", "x-user-id",
-          "x-omp-install-id", "x-omp-app",
-        ]);
-        const headers = new Headers();
-        for (const [name, value] of request.headers.entries()) {
-          const lower = name.toLowerCase();
-          if (DENIED_FORWARD_HEADERS.has(lower) || lower.startsWith("x-zproxy-")) continue;
-          headers.set(name, value);
-        }
+        const headers = new Headers(pickForwardedRequestHeaders(request.headers));
         headers.set("content-type", "application/json");
         headers.set("x-omp-install-id", scope.name);
         headers.set("x-omp-app", "zproxy");

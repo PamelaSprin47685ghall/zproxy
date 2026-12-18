@@ -1,5 +1,6 @@
 // Keep the remote account boundary separate from the local response parser.
 import { createHash } from "node:crypto";
+import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 
 export const RECIPE_LIMIT = 8192;
 export const CODEC_APIS = Object.freeze([
@@ -21,6 +22,7 @@ const BOOLEAN_COMPAT = Object.freeze([
   "mistralReasoningContentParts", "stripDeepseekSpecialTokens",
   "reasoningDeltasMayBeCumulative", "emptyLengthFinishIsContextError",
   "escapeBuiltinToolNames", "flashStreamLeakWorkaround",
+  "officialEndpoint",
 ]);
 const RECIPE_KEYS = new Set(["api", "provider", "id", "reasoning", "input", "compat"]);
 const COMPAT_KEYS = new Set([...BOOLEAN_COMPAT, "streamMarkupHealingPattern", "toolNamePrefix", "inbandToolDialect"]);
@@ -100,6 +102,8 @@ export function descriptorFor(model, options = {}, wireApi) {
   for (const key of BOOLEAN_COMPAT) {
     if (typeof model.compat?.[key] === "boolean") compat[key] = model.compat[key];
   }
+  if (reachesOfficialEndpoint(model)) compat.officialEndpoint = true;
+  else delete compat.officialEndpoint;
   if (api === "anthropic-messages" && options.isOAuth === true) compat.escapeBuiltinToolNames = true;
   if (typeof model.compat?.toolNamePrefix === "string") compat.toolNamePrefix = model.compat.toolNamePrefix;
   if (api === "openai-completions") compat.streamMarkupHealingPattern = model.compat?.streamMarkupHealingPattern ?? null;

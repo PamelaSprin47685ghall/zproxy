@@ -131,10 +131,12 @@ describe("remote raw response ownership", () => {
   test("sends raw bytes before OMP parses, then releases the official lease", async () => {
     let upstream;
     const stream = new ReadableStream({ start(controller) { upstream = controller; controller.enqueue(Buffer.from(result)); } });
-    const fixture = turnFor(async () => new Response(stream, { headers: { "content-type": "text/event-stream", "x-account-secret": "never-transfer" } }));
+    const fixture = turnFor(async () => new Response(stream, { headers: { "content-type": "text/event-stream", "x-request-id": "req-handoff-1", "set-cookie": "sid=never-transfer", "x-provider-account": "never-transfer" } }));
     const response = await handoff()(fixture.turn);
     expect(response.headers.get("x-zproxy-decode")).toBe("1");
-    expect(response.headers.has("x-account-secret")).toBe(false);
+    expect(response.headers.get("x-request-id")).toBe("req-handoff-1");
+    expect(response.headers.has("set-cookie")).toBe(false);
+    expect(response.headers.has("x-provider-account")).toBe(false);
     expect(fixture.state().parsed).toBe(false);
     const reader = response.body.getReader();
     const prefix = await reader.read();

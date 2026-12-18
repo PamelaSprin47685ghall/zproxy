@@ -160,3 +160,27 @@ describe("serializeRecipe is an exact inverse", () => {
     expect(() => serializeRecipe(smuggled)).toThrow();
   });
 });
+
+
+test("descriptorFor computes officialEndpoint from real baseUrl", () => {
+  const official = descriptorFor({
+    api: "anthropic-messages",
+    provider: "anthropic",
+    id: "claude-sonnet-4-5",
+    baseUrl: "https://api.anthropic.com",
+    reasoning: true,
+    input: ["text"],
+    compat: { officialEndpoint: true },
+  });
+  expect(official.compat.officialEndpoint).toBe(true);
+  const proxied = descriptorFor({
+    api: "anthropic-messages",
+    provider: "anthropic",
+    id: "claude-sonnet-4-5",
+    baseUrl: "https://proxy.example.com",
+    reasoning: true,
+    input: ["text"],
+    compat: { officialEndpoint: true },
+  });
+  expect(proxied.compat.officialEndpoint).toBeUndefined();
+});

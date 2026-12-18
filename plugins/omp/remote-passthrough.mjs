@@ -7,7 +7,7 @@ import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { descriptorFor, mapRequestToolIds, serializeRecipe } from "./contract.mjs";
 import { extractErrorText, inspectJson200Error, MAX_ERROR_DETAIL_CHARS, openaiErrorResponse } from "./lib/errors.mjs";
-import { pickSafeHeaders, PRIVATE_HEADERS, sanitizeModelAlias } from "./lib/headers.mjs";
+import { pickForwardedRequestHeaders, pickSafeHeaders, PRIVATE_HEADERS, sanitizeModelAlias } from "./lib/headers.mjs";
 import { rebuildResponse, transformSseStream } from "./lib/sse.mjs";
 import { wrapManagedStream } from "./lib/streams.mjs";
 import { createByteUsageTap as usageTap, createUsageTap } from "./lib/usage.mjs";
@@ -112,7 +112,8 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
       const fetch = dialect ? baseFetch : transportFetch(model, baseFetch);
       const send = async apiKey => {
         const configuredHeaders = await registry.resolveModelHeaders(model, controller.signal);
-        const headers = new Headers(configuredHeaders);
+        const headers = new Headers(pickForwardedRequestHeaders(request.headers, { stripAccept: true }));
+        for (const [name, value] of new Headers(configuredHeaders).entries()) headers.set(name, value);
         for (const name of ["host", "connection", "content-length", "content-encoding", "transfer-encoding"]) headers.delete(name);
         headers.set("content-type", "application/json");
         headers.set("accept", outgoing.stream === true ? "text/event-stream" : "application/json");

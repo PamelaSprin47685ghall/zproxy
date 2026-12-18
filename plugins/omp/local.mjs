@@ -28,7 +28,7 @@ export async function readDecodeRequest(request) {
     if (envelope.path !== "/v1/chat/completions" && envelope.path !== "/v1/completions") throw new Error("Invalid decoder route.");
     if (envelope.metadata?.decoder !== "omp-response" || envelope.metadata?.version !== 2 || typeof envelope.metadata.recipe !== "string") throw new Error("Invalid decoder metadata.");
     if (!Number.isInteger(envelope.status) || envelope.status < 200 || envelope.status >= 300) throw new Error("Invalid upstream status.");
-    if (!Array.isArray(envelope.headers) || envelope.headers.length > 32 || envelope.headers.some(pair => !Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== "string" || /[\r\n\0]/u.test(value)))) throw new Error("Invalid upstream headers.");
+    if (!Array.isArray(envelope.headers) || envelope.headers.length > 128 || envelope.headers.some(pair => !Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== "string" || /[\r\n\0]/u.test(value)))) throw new Error("Invalid upstream headers.");
     const original = JSON.parse(utf8.decode(await input.take(envelope.requestBytes)));
     return { path: envelope.path, request: original, recipe: envelope.metadata.recipe, metadata: envelope.metadata,
       status: envelope.status, headers: envelope.headers, body: input.remainder(), signal: request.signal };

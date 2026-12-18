@@ -186,32 +186,42 @@ describe("lib/headers.mjs", () => {
     expect(PRIVATE_HEADERS.FORGE_ID).toBe("x-zproxy-forge-id");
   });
 
-  test("pickSafeHeaders allows only SAFE_RESPONSE_HEADERS + explicit extra and strips all secrets/private headers", () => {
+  test("pickSafeHeaders passes through upstream/router response headers by denylist and strips secrets/private headers", () => {
     const source = new Headers({
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache",
       "Retry-After": "42",
+      "X-Request-Id": "req-abc-123",
+      "Anthropic-Ratelimit-Requests-Remaining": "99",
+      "Stencil-Limit-5h-Used": "12",
+      "X-Lazy-Router-Unit": "stencil/deepseek",
       Authorization: "Bearer super-secret-token",
       "Set-Cookie": "sid=topsecret; HttpOnly",
       "X-Api-Key": "sk-secret-key",
+      "X-Provider-Account": "acct-secret",
+      "X-Decoder": "untrusted",
       "X-Zproxy-Refusal": "account_banned",
       "X-Zproxy-Private-Metadata": "eyJmb28iOiJiYXIifQ",
       "X-Zproxy-Decode": "1",
-      "X-Custom-Leak": "internal-host-10.0.0.1",
     });
 
     const safeOnly = pickSafeHeaders(source);
     expect(safeOnly.get("content-type")).toBe("text/event-stream; charset=utf-8");
     expect(safeOnly.get("cache-control")).toBe("no-cache");
     expect(safeOnly.get("retry-after")).toBe("42");
+    expect(safeOnly.get("x-request-id")).toBe("req-abc-123");
+    expect(safeOnly.get("anthropic-ratelimit-requests-remaining")).toBe("99");
+    expect(safeOnly.get("stencil-limit-5h-used")).toBe("12");
+    expect(safeOnly.get("x-lazy-router-unit")).toBe("stencil/deepseek");
     for (const forbidden of [
       "authorization",
       "set-cookie",
       "x-api-key",
+      "x-provider-account",
+      "x-decoder",
       "x-zproxy-refusal",
       "x-zproxy-private-metadata",
       "x-zproxy-decode",
-      "x-custom-leak",
     ]) {
       expect(safeOnly.has(forbidden)).toBe(false);
     }
@@ -221,8 +231,9 @@ describe("lib/headers.mjs", () => {
     // Explicit extra header forwarding/setting must still strip every secret.
     const withExtra = pickSafeHeaders(source, { "x-zproxy-decode": "1" });
     expect(withExtra.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(withExtra.get("x-request-id")).toBe("req-abc-123");
     expect(withExtra.get("x-zproxy-decode")).toBe("1");
-    for (const forbidden of ["authorization", "set-cookie", "x-api-key", "x-zproxy-refusal", "x-custom-leak"]) {
+    for (const forbidden of ["authorization", "set-cookie", "x-api-key", "x-provider-account", "x-decoder", "x-zproxy-refusal"]) {
       expect(withExtra.has(forbidden)).toBe(false);
     }
   });

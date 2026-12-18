@@ -1,7 +1,27 @@
 // Shared response header allowlists, private bridge headers, and model alias sanitization.
 
-/** Public headers safe to copy from upstream or internal worker responses. */
+/** Legacy public response header list kept exported for compatibility; pickSafeHeaders uses denylist passthrough. */
 export const SAFE_RESPONSE_HEADERS = Object.freeze(["content-type", "cache-control", "retry-after"]);
+
+/** Hop-by-hop and secret/internal request headers stripped on passthrough. */
+export const DENIED_REQUEST_HEADERS = Object.freeze([
+  "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade",
+  "content-type", "content-length", "content-encoding",
+  "authorization", "cookie", "x-api-key", "x-user", "x-user-id",
+  "user-agent", "x-omp-install-id", "x-omp-app",
+]);
+
+/** Hop-by-hop, framing, and secret/internal response headers stripped on passthrough. */
+export const DENIED_RESPONSE_HEADERS = Object.freeze([
+  "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade",
+  "content-length", "content-encoding",
+  "authorization", "set-cookie", "x-api-key", "x-provider-account", "x-decoder",
+]);
+
+const DENIED_REQUEST_SET = new Set(DENIED_REQUEST_HEADERS);
+const DENIED_RESPONSE_SET = new Set(DENIED_RESPONSE_HEADERS);
 
 /** Internal bridge headers exchanged between zproxy components. */
 export const PRIVATE_HEADERS = Object.freeze({
@@ -33,26 +53,46 @@ export function preserveResponseUrl(response, url) {
   return response;
 }
 
-/** Read one header value from a Headers instance, a Response, or a plain header map. */
-function readHeaderValue(source, name) {
-  if (!source) return undefined;
-  const bag = source.headers && typeof source.headers.get === "function" ? source.headers : source;
-  if (typeof bag.get === "function") {
-    const value = bag.get(name);
-    return value === null ? undefined : value;
-  }
-  const value = bag[name] ?? bag[name.toLowerCase()];
-  return typeof value === "string" ? value : undefined;
+/** Iterate [name, value] entries from a Headers, Response, tuple array, or plain object. */
+function iterHeaderEntries(source) {
+  if (!source) return [];
+  const bag = source.headers && typeof source.headers.entries === "function" ? source.headers : source;
+  if (typeof bag.entries === "function") return bag.entries();
+  if (Array.isArray(bag)) return bag;
+  if (typeof bag === "object") return Object.entries(bag);
+  return [];
 }
 
 /**
- * Copy only SAFE_RESPONSE_HEADERS from `source` and apply any explicit `extra` entries.
+ * Copy inbound request headers by denylist, stripping hop-by-hop, client auth, and x-zproxy-* headers.
+ */
+export function pickForwardedRequestHeaders(source, { stripAccept = false } = {}) {
+  const out = {};
+  for (const entry of iterHeaderEntries(source)) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const [name, value] = entry;
+    if (typeof name !== "string" || value === undefined || value === null) continue;
+    const lower = name.toLowerCase();
+    if (DENIED_REQUEST_SET.has(lower) || lower.startsWith("x-zproxy-")) continue;
+    if (stripAccept && (lower === "accept" || lower === "accept-encoding")) continue;
+    out[lower] = String(value);
+  }
+  return out;
+}
+
+/**
+ * Copy response headers by denylist (stripping hop-by-hop, framing, secrets, and x-zproxy-*)
+ * and apply any explicit `extra` entries.
  */
 export function pickSafeHeaders(source, extra) {
   const headers = new Headers();
-  for (const name of SAFE_RESPONSE_HEADERS) {
-    const value = readHeaderValue(source, name);
-    if (value !== undefined) headers.set(name, value);
+  for (const entry of iterHeaderEntries(source)) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const [name, value] = entry;
+    if (typeof name !== "string" || value === undefined || value === null) continue;
+    const lower = name.toLowerCase();
+    if (DENIED_RESPONSE_SET.has(lower) || lower.startsWith("x-zproxy-")) continue;
+    headers.set(name, String(value));
   }
   if (extra instanceof Headers) {
     for (const [name, value] of extra.entries()) headers.set(name, value);

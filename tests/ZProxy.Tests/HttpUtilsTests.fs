@@ -98,3 +98,26 @@ module HttpUtilsTests =
         Assert.Contains(("Anthropic-Beta", "interleaved-thinking-2025-05-14"), filtered)
         for name in [ "X-Zproxy-User-Id"; "Authorization"; "Cookie"; "X-Api-Key"; "X-User-Id" ] do
             Assert.DoesNotContain(filtered, fun (key, _) -> key.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+
+    [<Fact>]
+    let ``Response forwarding passes through request-id, ratelimit, and router headers by default`` () =
+        let source =
+            [ "Content-Type", "text/event-stream"
+              "X-Request-Id", "req-999"
+              "Anthropic-Ratelimit-Tokens-Remaining", "50000"
+              "Stencil-Limit-5h-Used", "4"
+              "X-Lazy-Router-Unit", "stencil/deepseek"
+              "Set-Cookie", "sid=secret"
+              "Authorization", "Bearer secret"
+              "X-Api-Key", "sk-secret"
+              "X-Provider-Account", "acct-1"
+              "X-Decoder", "forged"
+              "X-Zproxy-Refusal", "banned" ]
+        let filtered = HttpUtils.safeResponseHeaders source
+        Assert.Contains(("X-Request-Id", "req-999"), filtered)
+        Assert.Contains(("Anthropic-Ratelimit-Tokens-Remaining", "50000"), filtered)
+        Assert.Contains(("Stencil-Limit-5h-Used", "4"), filtered)
+        Assert.Contains(("X-Lazy-Router-Unit", "stencil/deepseek"), filtered)
+        for name in [ "Set-Cookie"; "Authorization"; "X-Api-Key"; "X-Provider-Account"; "X-Decoder"; "X-Zproxy-Refusal" ] do
+            Assert.DoesNotContain(filtered, fun (key, _) -> key.Equals(name, StringComparison.OrdinalIgnoreCase))

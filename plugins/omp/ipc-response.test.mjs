@@ -58,7 +58,7 @@ test("private short JSON responses stay chunked through passthrough, augmentatio
       const value = await request.json();
       if (path === "/augment") response = Response.json({ ...value, augmented: true });
       else response = Response.json({ error: "fixture rejection" }, { status: 400,
-        headers: { "retry-after": "1", "x-private-secret": "must-stay-private" } });
+        headers: { "retry-after": "1", "x-request-id": "req-ipc-1", "set-cookie": "sid=must-stay-private", "x-zproxy-refusal": "must-stay-private" } });
     }
     responses.push(response);
     return path === "/remote-error" ? chunkedResponse(response) : ipcResponse(response);
@@ -75,6 +75,7 @@ test("private short JSON responses stay chunked through passthrough, augmentatio
       else expect(JSON.parse(body)).toEqual({ error: "fixture rejection" });
       if (path === "/remote-error") {
         expect(head.toLowerCase()).toContain("retry-after: 1");
+        expect(head.toLowerCase()).toContain("x-request-id: req-ipc-1");
         expect(head).not.toContain("must-stay-private");
       }
     }

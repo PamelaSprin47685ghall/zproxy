@@ -106,7 +106,8 @@ describe("official remote OMP gateway", () => {
     expect(seen.body.stream_options).toEqual({ include_usage: true });
     expect(seen.body).not.toHaveProperty("metadata");
     expect(seen.headers.has("x-zproxy-user-id")).toBe(false);
-    expect(response.headers.has("x-account-secret")).toBe(false);
+    expect(response.headers.has("set-cookie")).toBe(false);
+    expect(response.headers.has("x-provider-account")).toBe(false);
   });
 
   test("sends native Muse tools and prefixed history", async () => {
@@ -358,4 +359,27 @@ test("createRemoteGateway transparently retries OpenAI invalid_prompt by appendi
     mockServer.stop(true);
     await rm(localDir, { recursive: true, force: true });
   }
+});
+
+
+test("forwards session, cache, and custom provider request headers without allowlist stripping", async () => {
+  const response = await gateway.handle(new Request("http://private/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      ...headers,
+      "x-session-id": "sess-hotfix2",
+      "x-prompt-cache-key": "cache-hotfix2",
+      "x-opencode-session": "oc-hotfix2",
+      "x-stencil-client": "omp-cli",
+      "anthropic-beta": "interleaved-thinking-2025-05-14",
+    },
+    body: JSON.stringify({ model: "friendly", stream: true, messages: [{ role: "user", content: "hello" }] }),
+  }));
+  expect(response.status).toBe(200);
+  await response.arrayBuffer();
+  expect(seen.headers.get("x-session-id")).toBe("sess-hotfix2");
+  expect(seen.headers.get("x-prompt-cache-key")).toBe("cache-hotfix2");
+  expect(seen.headers.get("x-opencode-session")).toBe("oc-hotfix2");
+  expect(seen.headers.get("x-stencil-client")).toBe("omp-cli");
+  expect(seen.headers.get("anthropic-beta")).toBe("interleaved-thinking-2025-05-14");
 });

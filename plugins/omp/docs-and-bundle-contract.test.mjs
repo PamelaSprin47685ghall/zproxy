@@ -227,10 +227,10 @@ describe("Wave 5 contract: protocol parity (docs/PROTOCOL.md vs OmpMetadata.fs &
     expect([...FS_META.recipeKeys].sort()).toEqual([...JS_META.recipeKeys].sort());
     expect([...FS_META.compatKeys].sort()).toEqual([...JS_META.compatKeys].sort());
     expect(FS_META.recipeKeys).toHaveLength(6);
-    expect(FS_META.compatKeys).toHaveLength(9);
+    expect(FS_META.compatKeys).toHaveLength(10);
   });
 
-  test("PROTOCOL.md Section 6 and Section 9 both agree with OmpMetadata.fs (Version=2, 6 recipe fields, 9 compat options)", () => {
+  test("PROTOCOL.md Section 6 and Section 9 both agree with OmpMetadata.fs (Version=2, 6 recipe fields, 10 compat options)", () => {
     // Reject the exact historical Version=1 / 8-field drift inside Section 6 itself.
     expect(section6).not.toMatch(/Decoder="omp-response"[^。\n]*Version=1\b/);
     expect(section6).not.toContain("八个字段");
@@ -246,7 +246,7 @@ describe("Wave 5 contract: protocol parity (docs/PROTOCOL.md vs OmpMetadata.fs &
       expect(section6).toContain(field);
     }
     expect(section6).toMatch(/(?:六个|6\s*个)字段/);
-    expect(section6).toMatch(/(?:九个|9\s*个)已知选项/);
+    expect(section6).toMatch(/(?:十个|10\s*个)已知选项/);
 
     // Section 9 must stay consistent with Section 6 on omp-response v2.
     expect(section9).toContain(`\`${FS_META.decoder}\` v${FS_META.version}`);

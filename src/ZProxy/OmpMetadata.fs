@@ -52,7 +52,8 @@ module OmpMetadata =
         if (Array.distinct kinds).Length <> kinds.Length then fail ()
         let compat = value.GetProperty("compat")
         let flags = [ "mistralReasoningContentParts"; "stripDeepseekSpecialTokens"; "reasoningDeltasMayBeCumulative";
-                      "emptyLengthFinishIsContextError"; "escapeBuiltinToolNames"; "flashStreamLeakWorkaround" ]
+                      "emptyLengthFinishIsContextError"; "escapeBuiltinToolNames"; "flashStreamLeakWorkaround";
+                      "officialEndpoint" ]
         fields [] (flags @ [ "streamMarkupHealingPattern"; "toolNamePrefix"; "inbandToolDialect" ]) compat
         for property in compat.EnumerateObject() do
             if List.contains property.Name flags then boolean property.Value |> ignore

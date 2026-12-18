@@ -175,7 +175,7 @@ client 分配递增、非零的奇数 stream ID，同一会话不重用。ID 0 �
 
 默认固定网关返回 `Decoder="openai-completions"`、`Version=1`、空 ModelAlias 和 Recipe、server 新建的请求标识、`Attempt=1`；`IsStreaming` 按网关 Content-Type 是否为 `text/event-stream` 设置。本体不会解析 model JSON，也不会用 Attempt 自动重试。内建解码器原样返回该响应；其他 `(Decoder, Version)` 必须有显式注册的本地解码器，否则释放原始响应并让该请求失败。
 
-OMP 插件使用 `Decoder="omp-response"`、`Version=2`。配方只允许 api、provider、id、reasoning、input、compat 六个字段；compat 只允许解析器所需的九个已知选项（6 个布尔开关与 `streamMarkupHealingPattern`、`toolNamePrefix`、`inbandToolDialect`）。禁止附加 URL、headers、apiKey、账户、路由配置和任意扩展字段；重复键也被拒绝。准确字段和枚举由 [OmpMetadata.fs](../src/ZProxy/OmpMetadata.fs) 与 [contract.mjs](../plugins/omp/contract.mjs) 共同约束。它是解析配方，不是能够重新发起上游请求的配置。
+OMP 插件使用 `Decoder="omp-response"`、`Version=2`。配方只允许 api、provider、id、reasoning、input、compat 六个字段；compat 只允许解析器所需的十个已知选项（7 个布尔开关与 `streamMarkupHealingPattern`、`toolNamePrefix`、`inbandToolDialect`）。禁止附加 URL、headers、apiKey、账户、路由配置和任意扩展字段；重复键也被拒绝。准确字段和枚举由 [OmpMetadata.fs](../src/ZProxy/OmpMetadata.fs) 与 [contract.mjs](../plugins/omp/contract.mjs) 共同约束。它是解析配方，不是能够重新发起上游请求的配置。
 
 ## 7. 正文流控与队列
 

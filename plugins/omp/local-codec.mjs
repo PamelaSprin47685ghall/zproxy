@@ -1,6 +1,6 @@
 // Run the official OMP response adapters against one supplied response.
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
-import { reachesOfficialEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { pickSafeHeaders } from "./lib/headers.mjs";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
@@ -30,10 +30,14 @@ const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_VISIBLE_BYTES = 16 * 1024 * 1024;
 const PARSER_VALUE = "zproxy-local-response-parser";
 
-export function jsonResponse(value, status = 200) {
+export function jsonResponse(value, status = 200, extraHeaders) {
+  const headers = pickSafeHeaders(extraHeaders, {
+    "content-type": "application/json",
+    "cache-control": "no-store",
+  });
   return new Response(streamBytes(utf8.encode(JSON.stringify(value))), {
     status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    headers,
   });
 }
 
@@ -230,7 +234,7 @@ export async function decodeUpstream({
       : rawEvents;
     const providerEvents = trace ? traceIr(decodedEvents, trace.state.file, "provider") : decodedEvents;
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
-    const wrappedEvents = reachesOfficialEndpoint(model) || inbandDialect
+    const wrappedEvents = recipe.compat.officialEndpoint === true || inbandDialect
       ? guardedEvents
       : wrapLeakedThinkingStream(guardedEvents, { context: parsed.context });
     const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
@@ -256,7 +260,7 @@ export async function decodeUpstream({
       trace?.state.file?.write("downstream_chunk", { chunk: JSON.stringify(output) });
       trace?.flush();
       finish();
-      return jsonResponse(output);
+      return jsonResponse(output, 200, headers);
     }
     const streamOptions = {
       ...parsed.options,
@@ -272,11 +276,11 @@ export async function decodeUpstream({
     if (path === "/v1/completions") encoded = legacyStream(encoded);
     encoded = traceStream(encoded, trace?.state.file, "downstream_chunk");
     return new Response(finishBody(encoded, () => { trace?.flush(); finish(); }), {
-      headers: {
+      headers: pickSafeHeaders(headers, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         "x-accel-buffering": "no",
-      },
+      }),
     });
   } catch (error) {
     if (trace) {

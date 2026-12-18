@@ -34,14 +34,20 @@ module HttpUtils =
         deniedRequestFields.Contains(name)
         || name.StartsWith("x-zproxy-", StringComparison.OrdinalIgnoreCase)
 
-    let private responseFields =
-        HashSet<string>([ "content-type"; "content-length"; "content-encoding"; "cache-control"; "retry-after" ], StringComparer.OrdinalIgnoreCase)
+    let private deniedResponseFields =
+        HashSet<string>(
+            [ "authorization"; "set-cookie"; "x-api-key"; "x-provider-account"; "x-decoder" ],
+            StringComparer.OrdinalIgnoreCase)
+
+    let private isDeniedResponseHeader (name: string) =
+        deniedResponseFields.Contains(name)
+        || name.StartsWith("x-zproxy-", StringComparison.OrdinalIgnoreCase)
 
     let safeRequestHeaders headers =
         filterHeaders headers |> List.filter (fun (name, _) -> not (isDeniedRequestHeader name))
 
     let safeResponseHeaders headers =
-        filterHeaders headers |> List.filter (fun (name, _) -> responseFields.Contains(name))
+        filterHeaders headers |> List.filter (fun (name, _) -> not (isDeniedResponseHeader name))
 
     let requestHeaders (request: HttpRequestMessage) =
         [ for header in request.Headers do
