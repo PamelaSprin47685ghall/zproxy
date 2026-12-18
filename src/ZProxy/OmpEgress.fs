@@ -6,7 +6,6 @@ open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Quic
-open System.Net.Sockets
 open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
@@ -68,38 +67,24 @@ module OmpEgress =
             let cleaned = message.Replace("\r", " ").Replace("\n", " ").Trim()
             if cleaned.Length > 256 then cleaned.Substring(0, 256) else cleaned
 
+    // Do not set ConnectCallback: SocketsHttpHandler disables HTTP/3 (QUIC)
+    // whenever a custom ConnectCallback is installed, and its default TCP
+    // connector already enables TCP_NODELAY and pools keep-alive connections.
     let createDefaultHandler () =
-        let handler =
-            new SocketsHttpHandler(
-                AutomaticDecompression = DecompressionMethods.None,
-                UseProxy = false,
-                UseCookies = false,
-                AllowAutoRedirect = false,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(30.0),
-                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10.0),
-                MaxConnectionsPerServer = 64,
-                EnableMultipleHttp2Connections = true,
-                EnableMultipleHttp3Connections = true,
-                KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
-                KeepAlivePingDelay = TimeSpan.FromSeconds(30.0),
-                KeepAlivePingTimeout = TimeSpan.FromSeconds(10.0),
-                ConnectTimeout = TimeSpan.FromSeconds(10.0))
-        handler.ConnectCallback <- fun context ct -> ValueTask<Stream>(task {
-            let socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
-            try
-                socket.NoDelay <- true
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true)
-                if OperatingSystem.IsLinux() then
-                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 30)
-                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 10)
-                    socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3)
-                do! socket.ConnectAsync(context.DnsEndPoint, ct)
-                return new NetworkStream(socket, ownsSocket = true) :> Stream
-            with error ->
-                socket.Dispose()
-                return raise error
-        })
-        handler
+        new SocketsHttpHandler(
+            AutomaticDecompression = DecompressionMethods.None,
+            UseProxy = false,
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(30.0),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10.0),
+            MaxConnectionsPerServer = 64,
+            EnableMultipleHttp2Connections = true,
+            EnableMultipleHttp3Connections = true,
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
+            KeepAlivePingDelay = TimeSpan.FromSeconds(30.0),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(10.0),
+            ConnectTimeout = TimeSpan.FromSeconds(10.0))
 
     let private tryParseTargetUrl (headers: IHeaderDictionary) =
         match headers.TryGetValue(TargetUrlHeader) with
@@ -146,12 +131,11 @@ module OmpEgress =
             context.Response.ContentType <- "application/json"
             let quicSupported = if QuicConnection.IsSupported then "true" else "false"
             let payload =
-                sprintf """{"ok":true,"quicSupported":%s,"h3":%d,"h2":%d,"h1":%d,"errors":%d}"""
-                    quicSupported
-                    (Interlocked.Read(&h3Count))
-                    (Interlocked.Read(&h2Count))
-                    (Interlocked.Read(&h1Count))
-                    (Interlocked.Read(&errorCount))
+                "{\"ok\":true,\"quicSupported\":" + quicSupported
+                + ",\"h3\":" + string (Interlocked.Read(&h3Count))
+                + ",\"h2\":" + string (Interlocked.Read(&h2Count))
+                + ",\"h1\":" + string (Interlocked.Read(&h1Count))
+                + ",\"errors\":" + string (Interlocked.Read(&errorCount)) + "}"
             do! context.Response.WriteAsync(payload, context.RequestAborted)
         }
 

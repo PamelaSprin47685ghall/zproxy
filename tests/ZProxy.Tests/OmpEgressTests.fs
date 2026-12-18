@@ -72,7 +72,7 @@ module OmpEgressTests =
         Assert.Equal(TimeSpan.FromMinutes(10.0), handler.PooledConnectionIdleTimeout)
         Assert.Equal(TimeSpan.FromMinutes(30.0), handler.PooledConnectionLifetime)
         Assert.Equal(64, handler.MaxConnectionsPerServer)
-        Assert.NotNull(handler.ConnectCallback)
+        Assert.Null(handler.ConnectCallback)
 
     [<Fact>]
     let ``Relay forwards H3 request, strips hop-by-hop headers, and records stats`` () = task {
