@@ -12,6 +12,7 @@
  * variant (8) nibbles are pinned; the remaining 124 bits are FNV-1a hash
  * output.
  */
+import { createHash } from "node:crypto";
 import type { Context } from "@oh-my-pi/pi-ai";
 
 /**
@@ -73,4 +74,40 @@ export function deriveSessionId(context: Context): string {
 	digits[16] = "8";
 	const versioned = digits.join("");
 	return `${versioned.slice(0, 8)}-${versioned.slice(8, 12)}-${versioned.slice(12, 16)}-${versioned.slice(16, 20)}-${versioned.slice(20, 32)}`;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Deterministically map an arbitrary non-empty string to an RFC 4122 UUID
+ * (SHA-256 -> first 16 bytes, version nibble 5, variant bits 10xx), formatted
+ * as lowercase 8-4-4-4-12. The same input always yields the same UUID, so a
+ * multi-turn session keyed by a non-UUID harness id keeps one threadId.
+ */
+export function uuidFromString(value: string): string {
+	const bytes = createHash("sha256").update(value, "utf8").digest().subarray(0, 16);
+	bytes[6] = (bytes[6] & 0x0f) | 0x50;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = Buffer.from(bytes).toString("hex");
+	return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20, 32);
+}
+
+/**
+ * Resolve the body's threadId, which the gateway validates as a strict UUID.
+ * - a sessionId that is already a UUID is kept as-is;
+ * - a non-empty non-UUID sessionId (omp/zproxy ids, ULIDs, prefixed ids) is
+ *   mapped deterministically to a UUID derived from that string;
+ * - a missing/empty sessionId falls back to the conversation-derived UUID
+ *   (stable across turns of the same conversation), and to a random UUID only
+ *   if that derivation is unavailable.
+ */
+export function resolveThreadId(sessionId: unknown, context: Context): string {
+	if (typeof sessionId === "string" && sessionId.length > 0) {
+		return UUID_RE.test(sessionId) ? sessionId : uuidFromString(sessionId);
+	}
+	try {
+		return deriveSessionId(context);
+	} catch {
+		return crypto.randomUUID();
+	}
 }

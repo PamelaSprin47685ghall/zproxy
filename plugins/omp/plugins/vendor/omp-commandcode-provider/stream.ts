@@ -19,10 +19,9 @@ import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { BASE_URL, COMMAND_CODE_VERSION, ENDPOINT, PROVIDER_ID } from "./constants.ts";
 import { getCatalogModelById } from "./discovery.ts";
 import { convertMessages } from "./messages.ts";
-import { deriveSessionId, systemPromptText } from "./session.ts";
+import { resolveThreadId, systemPromptText } from "./session.ts";
 import { assertModelMessages, type GenerateRequest } from "./wire.ts";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function stringifyUnknown(value: unknown): string {
 	if (value instanceof Error) return value.message || value.stack || "Error";
@@ -519,8 +518,7 @@ export function streamCommandCode(
 
 			stream.push({ type: "start", partial: output });
 
-			const sessionId =
-				options?.sessionId && UUID_RE.test(options.sessionId) ? options.sessionId : deriveSessionId(context);
+			const sessionId = resolveThreadId(options?.sessionId, context);
 
 			const response = await fetch(`${BASE_URL}${ENDPOINT}`, {
 				method: "POST",

@@ -23,7 +23,7 @@ const handlers = new Map();
 
 registerCommandCode({
 	registerProvider(name, config) {
-		assert.equal(name, "commandcode-alpha");
+		assert.equal(name, "commandcode"); // zproxy registers the provider as commandcode
 		provider = config;
 	},
 	on(event, handler) {
@@ -827,9 +827,9 @@ test("threadId is a stable RFC 4122 UUID per conversation", async () => {
 	);
 	assert.equal(seen[3].threadId, "11111111-2222-4333-8444-555555555555");
 
-	// ...a non-UUID one is ignored in favor of the derived id.
+	// ...a non-UUID one is mapped deterministically to a v5-shaped UUID (zproxy).
 	await collect(provider.streamSimple(model, context, { apiKey: "user_test", sessionId: "not-a-uuid" }));
-	assert.equal(seen[4].threadId, seen[0].threadId);
+	assert.match(seen[4].threadId, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
 	// Array prompt parts canonicalize the same way as the request body's
 	// joined string, so both forms of the same prompt keep one identity.
