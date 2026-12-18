@@ -327,7 +327,14 @@ export function installAgyFixPatch(
 						goGc: budget.agyGoGc,
 					});
 		const startTransport = activeGovernor.wrapStartTransport(ownerHandle, rawStartTransport);
-		const inner = new AgyHost(geminiDir, {
+		// OMP 19.8 moved geminiDir from the AgyHost constructor to step options;
+		// the constructor now takes only the options object.
+		const inner = AgyHost.length >= 1
+			? new AgyHost(geminiDir, {
+				startTransport,
+				idleStopMs: activeGovernor.idleStopMs + 5_000,
+			})
+			: new AgyHost({
 			startTransport,
 			idleStopMs: activeGovernor.idleStopMs + 5_000,
 		});
@@ -780,7 +787,9 @@ export function installAgyFixPatch(
 					sentMessages === context?.messages && effectiveSystemPrompt === context?.systemPrompt
 						? context
 						: { ...context, messages: sentMessages, systemPrompt: effectiveSystemPrompt };
-				const res = await origStep.call(state.innerHost, model, nextContext, options, writer);
+				// OMP 19.8 reads geminiDir from step options instead of the constructor.
+				const innerOptions = options?.geminiDir ? options : { ...(options ?? {}), geminiDir: state.geminiDir };
+				const res = await origStep.call(state.innerHost, model, nextContext, innerOptions, writer);
 				stepSucceeded = true;
 				return res;
 			};
