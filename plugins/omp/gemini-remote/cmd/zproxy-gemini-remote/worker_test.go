@@ -92,10 +92,10 @@ func (f *fakeRobinClient) ResolveModel(id string) (advertisedModel, error) {
 	return resolveModelFromList(id, f.Models())
 }
 
-func (f *fakeRobinClient) Email() string        { return f.email }
-func (f *fakeRobinClient) Tier() string         { return f.tier }
-func (f *fakeRobinClient) ContextWindow() int   { return contextWindowForTier(f.tier) }
-func (f *fakeRobinClient) DeviceID() string     { return "DEV-1111" }
+func (f *fakeRobinClient) Email() string         { return f.email }
+func (f *fakeRobinClient) Tier() string          { return f.tier }
+func (f *fakeRobinClient) ContextWindow() int    { return contextWindowForTier(f.tier) }
+func (f *fakeRobinClient) DeviceID() string      { return "DEV-1111" }
 func (f *fakeRobinClient) CloseIdleConnections() {}
 func (f *fakeRobinClient) StartNativeTurn(ctx context.Context, params proto.ChatQueryParams, tools []nativeToolSpec) (*nativeTurnSession, error) {
 	return nil, errors.New("native mode not configured in this fake")
@@ -1177,8 +1177,8 @@ func TestRobinThoughtTrackerSuppressesIncrementalAndEmbeddedPromptEchoes(t *test
 	}
 
 	directives := []string{
-		`Call execute_mcp(ServerName="omp", ToolName="...", Arguments={...}) to invoke the required tool.`,
-		`Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`,
+		`Call the required declared client tool directly by name with its declared parameters.`,
+		`Respond directly with visible content or call a declared client tool; do not emit leading blank lines or an empty reply.`,
 	}
 	base := "Run the local build and report the failing packages."
 	for _, dir := range directives {
@@ -1427,12 +1427,12 @@ func TestRobinThoughtTrackerSuppressesShortPromptAndDirectivePrefixes(t *testing
 		}
 	}
 
-	directive := `Call execute_mcp(ServerName="omp", ToolName="...", Arguments={...}) to invoke the required tool.`
+	directive := `Call the required declared client tool directly by name with its declared parameters.`
 	retryPrompt := "Run the local build and report the failing packages.\n\n" + directive
 	// The directive is a fragment embedded after the base prompt. Its first
 	// bytes still identify a prompt echo even though the cumulative thoughts
 	// value does not exactly equal the whole prompt.
-	for i, cur := range []string{"C", "Ca", "Cal", "Call", "Call ", "Call execute_mcp"} {
+	for i, cur := range []string{"C", "Ca", "Cal", "Call", "Call ", "Call the required"} {
 		tr := newRobinThoughtTracker(retryPrompt)
 		if d, tot := tr.observeChunk(proto.ChatStreamChunk{Type: "data", Thoughts: cur}); d != "" || tot != "" {
 			t.Errorf("directive thoughts prefix %d %q leaked into reasoning, delta=%q total=%q", i, cur, d, tot)

@@ -663,11 +663,16 @@ export async function dispatchWorkerTurn({
   if (conflict) {
     const matched = built.plan?.matchedDepth ?? 0;
     const total = built.plan?.totalKeys ?? (prepared.messages?.length ?? 0);
-    if (conflict === "parked_gone" && built.plan?.action === "parked_resume" && built.plan?.anchor) {
+    if (
+      (conflict === "parked_gone" || conflict === "session_stale") &&
+      built.plan?.action === "parked_resume" &&
+      built.plan?.anchor
+    ) {
       const anchorBuilt = makePayload(true, built.plan);
       const anchorChunks = anchorBuilt.payload?.prefix_chunks?.length ?? 0;
+      const reason = conflict === "parked_gone" ? "parked_gone_to_anchor" : "session_stale_to_anchor";
       process.stderr.write(
-        "[gemini-session] fallback reason=parked_gone_to_anchor matched=" + matched + "/" + total +
+        "[gemini-session] fallback reason=" + reason + " matched=" + matched + "/" + total +
         " conflict=" + conflict + " prefixChunks=" + anchorChunks + "\n",
       );
       built = anchorBuilt;

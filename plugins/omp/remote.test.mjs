@@ -383,3 +383,173 @@ test("forwards session, cache, and custom provider request headers without allow
   expect(seen.headers.get("x-stencil-client")).toBe("omp-cli");
   expect(seen.headers.get("anthropic-beta")).toBe("interleaved-thinking-2025-05-14");
 });
+
+describe("dynamic-models-authoritative startup warm-up and miss-triggered refresh", () => {
+  test("eagerly warms up online discovery on startup when discovery=online-if-uncached and coalesces concurrent model misses", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "zproxy-omp-warmup-"));
+    const museModel = buildModel({
+      api: "openai-responses",
+      provider: "muse-code",
+      id: "muse-wonder-full-1.0-contributor",
+      name: "Muse Wonder Full",
+      baseUrl: "http://127.0.0.1:" + server.port + "/v1",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 8192,
+      maxTokens: 1024,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+
+    const strategies = [];
+    let markOnlineStarted;
+    const onlineStarted = new Promise((resolve) => { markOnlineStarted = resolve; });
+    let releaseOnline;
+    const onlineGate = new Promise((resolve) => { releaseOnline = resolve; });
+    let populated = false;
+
+    const fakeRegistry = {
+      getError: () => undefined,
+      async refresh(strategy) {
+        strategies.push(strategy);
+        if (strategy === "online") {
+          markOnlineStarted();
+          await onlineGate;
+          populated = true;
+        }
+      },
+      getAll() {
+        return populated ? [museModel] : [];
+      },
+    };
+
+    const modelsFile = join(tempDir, "models.yml");
+    await writeFile(modelsFile, JSON.stringify({ providers: {} }));
+    const gw = await createRemoteGateway(
+      {
+        version: 1,
+        authDatabase: join(tempDir, "auth.db"),
+        modelsFile,
+        discovery: "online-if-uncached",
+      },
+      { registry: fakeRegistry, missRefreshCooldownMs: 60_000 },
+    );
+    try {
+      gw.storage.keys.setRuntime("muse-code", JSON.stringify({ oauthAccessToken: "tok", apiKey: "key" }));
+      // Startup ran initial online-if-uncached, then eagerly launched non-blocking online warm-up.
+      await onlineStarted;
+      expect(strategies).toEqual(["online-if-uncached", "online"]);
+
+      // Fire 3 concurrent requests before warm-up completes; all must coalesce onto the single in-flight refresh.
+      const makeReq = () =>
+        gw.handle(new Request("http://private/v1/chat/completions", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: "muse-code/muse-wonder-full-1.0-contributor",
+            messages: [{ role: "user", content: "hello" }],
+            stream: true,
+          }),
+        }));
+
+      const pending = Promise.all([makeReq(), makeReq(), makeReq()]);
+      // Let requests reach the 404 -> maybeRefreshOnMiss coalescing path, then release the single online refresh.
+      await new Promise((r) => setTimeout(r, 20));
+      releaseOnline();
+      const responses = await pending;
+      for (const res of responses) {
+        expect(res.status).toBe(200);
+        await res.text();
+      }
+      // Still only one online refresh ran despite 3 concurrent misses.
+      expect(strategies).toEqual(["online-if-uncached", "online"]);
+    } finally {
+      releaseOnline();
+      await gw.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("coalesces on-demand miss refreshes after startup and enforces cooldown against unknown model stampedes", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "zproxy-omp-miss-"));
+    const museModel = buildModel({
+      api: "openai-responses",
+      provider: "muse-code",
+      id: "muse-wonder-full-1.0-contributor",
+      name: "Muse Wonder Full",
+      baseUrl: "http://127.0.0.1:" + server.port + "/v1",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 8192,
+      maxTokens: 1024,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+
+    const strategies = [];
+    let onlineCalls = 0;
+    let populated = false;
+
+    const fakeRegistry = {
+      getError: () => undefined,
+      async refresh(strategy) {
+        strategies.push(strategy);
+        if (strategy === "online") {
+          onlineCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          // First online call (startup) simulates transient failure leaving muse-code missing;
+          // second online call (on-demand miss) populates muse-code.
+          if (onlineCalls === 1) throw new Error("transient startup outage");
+          populated = true;
+        }
+      },
+      getAll() {
+        return populated ? [museModel] : [];
+      },
+    };
+
+    const modelsFile = join(tempDir, "models.yml");
+    await writeFile(modelsFile, JSON.stringify({ providers: {} }));
+    const gw = await createRemoteGateway(
+      {
+        version: 1,
+        authDatabase: join(tempDir, "auth.db"),
+        modelsFile,
+        discovery: "online-if-uncached",
+      },
+      { registry: fakeRegistry, missRefreshCooldownMs: 60_000 },
+    );
+    try {
+      gw.storage.keys.setRuntime("muse-code", JSON.stringify({ oauthAccessToken: "tok", apiKey: "key" }));
+      // Wait for startup warm-up to finish failing.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(onlineCalls).toBe(1);
+
+      // Two concurrent misses for muse-code coalesce into one on-demand online refresh and both succeed.
+      const makeReq = (model) =>
+        gw.handle(new Request("http://private/v1/chat/completions", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }], stream: true }),
+        }));
+
+      const [r1, r2] = await Promise.all([
+        makeReq("muse-code/muse-wonder-full-1.0-contributor"),
+        makeReq("muse-code/muse-wonder-full-1.0-contributor"),
+      ]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      await r1.text();
+      await r2.text();
+      expect(onlineCalls).toBe(2);
+
+      // Bogus unknown model hits cooldown and does NOT stampede upstream.
+      const r3 = await makeReq("bogus/does-not-exist");
+      const r4 = await makeReq("bogus/does-not-exist-2");
+      expect(r3.status).toBe(404);
+      expect(r4.status).toBe(404);
+      expect(onlineCalls).toBe(2);
+    } finally {
+      await gw.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -19,6 +19,7 @@ import { parseSseFrame } from "./lib/sse.mjs";
 import { abortable, replayPrefixedStream, stopAbortError as stopError, timeoutRead } from "./lib/streams.mjs";
 import { createByteUsageTap as usageTap } from "./lib/usage.mjs";
 import {
+  appendContextInvalidPromptSafetyNote,
   appendInvalidPromptSafetyNote,
   isOpenAIPromptRetryModel,
   MAX_INVALID_PROMPT_RETRIES,
@@ -46,7 +47,7 @@ async function* terminalEvents(message) {
 }
 
 
-const RAW_PATHS = /(?:\/chat\/completions|\/responses|\/messages|:streamGenerateContent|:rawPredict)$/;
+const RAW_PATHS = /(?:\/chat\/completions|\/responses|\/messages|:streamGenerateContent|:rawPredict)\/?$/;
 const MAX_EVENT_BYTES = 65536;
 const MAX_ADMISSION_BYTES = 8 * 1024 * 1024;
 
@@ -60,6 +61,7 @@ function eventObject(block) {
 }
 
 export {
+  appendContextInvalidPromptSafetyNote,
   appendInvalidPromptSafetyNote,
   INVALID_PROMPT_SAFETY_NOTE,
   isInvalidPromptErrorText,
@@ -236,6 +238,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
     let transferred = false;
     let attempts = 0;
     let lastFailure;
+    const promptRetryEligible = isOpenAIPromptRetryModel(turn.model);
+    let invalidPromptRetries = 0;
     let events;
     let finalized = false;
     const finish = async () => {
@@ -267,8 +271,6 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       if (!inference) {
         return await base(input, { ...currentInit, headers: currentHeaders });
       }
-      const promptRetryEligible = isOpenAIPromptRetryModel(turn.model);
-      let invalidPromptRetries = 0;
       let overflowStripped = false;
       const retryInvalidPrompt = async () => {
         if (!promptRetryEligible || invalidPromptRetries >= MAX_INVALID_PROMPT_RETRIES || controller.signal.aborted) return false;
@@ -387,8 +389,8 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           return admitted.error;
         }
         if (transferred) { await admitted.response.body.cancel(); throw new Error("A raw turn cannot transfer a second response."); }
-        const wireApi = hint?.api ?? (/\/responses$/.test(url.pathname) ? "openai-responses"
-          : /\/chat\/completions$/.test(url.pathname) ? "openai-completions" : undefined);
+        const wireApi = hint?.api ?? (/\/responses\/?$/.test(url.pathname) ? "openai-responses"
+          : /\/chat\/completions\/?$/.test(url.pathname) ? "openai-completions" : undefined);
         const recipe = hint?.recipe ?? descriptorFor(hint?.id ? { ...turn.model, id: hint.id } : turn.model,
           { ...turn.options, isOAuth: isOAuth(turn.model, currentHeaders) }, wireApi);
         if (!recipe) { await admitted.response.body.cancel(); throw new Error("The upstream wire has no local decoder."); }
@@ -427,12 +429,33 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
       }
     };
     try {
-      events = turn.stream();
-      const outcome = await Promise.race([
-        captured.then(value => ({ raw: value })),
-        events.result().then(value => ({ terminal: value })),
-        abortable(controller.signal),
-      ]);
+      let outcome;
+      while (true) {
+        events = turn.stream();
+        outcome = await Promise.race([
+          captured.then(value => ({ raw: value })),
+          events.result().then(value => ({ terminal: value })),
+          abortable(controller.signal),
+        ]);
+        if (outcome.raw) break;
+        const terminal = outcome.terminal;
+        if (
+          promptRetryEligible &&
+          terminal?.stopReason === "error" &&
+          typeof terminal.errorMessage === "string" &&
+          isInvalidPromptErrorText(terminal.errorMessage) &&
+          invalidPromptRetries < MAX_INVALID_PROMPT_RETRIES &&
+          !controller.signal.aborted &&
+          appendContextInvalidPromptSafetyNote(turn.parsed?.context)
+        ) {
+          invalidPromptRetries++;
+          lastFailure = undefined;
+          clearTimeout(deadline);
+          deadline = setTimeout(() => controller.abort(new Error("The upstream response headers timed out.")), headerTimeoutMs);
+          continue;
+        }
+        break;
+      }
       if (!outcome.raw) {
         await finish();
         const terminal = outcome.terminal;
@@ -449,7 +472,25 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
           }
           return Response.json(encodeResponse(message, turn.parsed.modelId));
         }
-        const { type = "upstream_error", detail: failureDetail, ...init } = lastFailure ?? { status: 502 };
+        const terminalInvalidPrompt =
+          terminal?.stopReason === "error" &&
+          typeof terminal.errorMessage === "string" &&
+          isInvalidPromptErrorText(terminal.errorMessage);
+        const baseFailure = lastFailure ?? (terminalInvalidPrompt
+          ? {
+              status: 400,
+              type: "invalid_request_error",
+              headers: new Headers({ "content-type": "application/json", "x-should-retry": "false" }),
+            }
+          : { status: 502 });
+        const { type = "upstream_error", detail: failureDetail, ...init } = baseFailure;
+        if (terminalInvalidPrompt || type === "invalid_request_error") {
+          const headers = new Headers(init.headers);
+          if (!headers.has("content-type")) headers.set("content-type", "application/json");
+          headers.set("x-should-retry", "false");
+          init.headers = headers;
+          if (!lastFailure) init.status = 400;
+        }
         const terminalDetail = typeof terminal?.errorMessage === "string" && terminal.errorMessage
           ? extractErrorText(terminal.errorMessage, MAX_ERROR_DETAIL_CHARS) : "";
         const detail = failureDetail || terminalDetail || undefined;

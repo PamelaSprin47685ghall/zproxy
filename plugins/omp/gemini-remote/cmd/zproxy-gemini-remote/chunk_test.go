@@ -170,8 +170,8 @@ func TestHandleNativeChatIngestsOversizedPrefixChunksAndContinuesFromLastChunk(t
 		t.Fatalf("final native turn must set AgentTask=true and TargetIsLocalSession=true: %+v", finalNativeCalls[0])
 	}
 	finalDecls, finalSrv, finalTools := decodeDesktopInfoNames(finalNativeCalls[0].TargetDesktopInfoRaw)
-	if strings.Join(finalDecls, ",") != "list_mcp,execute_mcp" || finalSrv != "omp" || strings.Join(finalTools, ",") != "read" {
-		t.Fatalf("final native turn lost MCP tool declaration: decls=%v srv=%q tools=%v", finalDecls, finalSrv, finalTools)
+	if strings.Join(finalDecls, ",") != "read" || finalSrv != "" || len(finalTools) != 0 {
+		t.Fatalf("final native turn lost direct tool declaration: decls=%v srv=%q tools=%v", finalDecls, finalSrv, finalTools)
 	}
 	if finalNativeCalls[0].ConversationID != "c_chunk_chain" || finalNativeCalls[0].ParentRequestID != "r_chunk_2" || finalNativeCalls[0].ParentResponseID != "rc_chunk_2" {
 		t.Fatalf("final native turn did not chain onto last prefix chunk: got (%s,%s,%s)",

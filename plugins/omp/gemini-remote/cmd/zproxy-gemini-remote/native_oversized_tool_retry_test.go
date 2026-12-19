@@ -10,20 +10,14 @@ import (
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
 
-func TestNativeBootstrapAndListMcpAdvertiseCompactArgsLimit(t *testing.T) {
+func TestNativeBootstrapAdvertisesCompactArgsLimit(t *testing.T) {
 	tools := []nativeToolSpec{{Name: "task", Description: "Dispatch tasks", Parameters: map[string]any{"type": "object"}}}
 	boot := nativeBootstrapInstruction(tools)
 	if !strings.Contains(boot, "under 8 KB") {
-		t.Fatalf("nativeBootstrapInstruction missing compact Arguments hint: %q", boot)
+		t.Fatalf("nativeBootstrapInstruction missing compact arguments hint: %q", boot)
 	}
-	payload := nativeListMcpPayload(tools)
-	servers, _ := payload["mcp_servers"].([]any)
-	if len(servers) != 1 {
-		t.Fatalf("expected 1 mcp server, got %+v", payload)
-	}
-	instr, _ := servers[0].(map[string]any)["instruction"].(string)
-	if !strings.Contains(instr, "under 8 KB") {
-		t.Fatalf("nativeListMcpPayload instruction missing compact Arguments hint: %q", instr)
+	if strings.Contains(boot, "execute_mcp") || strings.Contains(boot, "list_mcp") || strings.Contains(strings.ToLower(boot), "mcp") {
+		t.Fatalf("nativeBootstrapInstruction must not reference MCP: %q", boot)
 	}
 }
 
@@ -68,7 +62,7 @@ func TestNativeEmptyDoneAfterInternalBidiUsesCompactArgsDirective(t *testing.T) 
 	if attempts.Load() != 2 {
 		t.Fatalf("expected 2 attempts, got %d; body=%s", attempts.Load(), body)
 	}
-	if !strings.Contains(secondPrompt, "Arguments were too large") || !strings.Contains(secondPrompt, "under ~6 KB") {
+	if !strings.Contains(secondPrompt, "arguments were too large") || !strings.Contains(secondPrompt, "under ~6 KB") {
 		t.Fatalf("expected compact-Arguments retry directive on attempt 2, got: %q", secondPrompt)
 	}
 	if !strings.Contains(body, "\"finish_reason\":\"tool_calls\"") || !strings.Contains(body, "[DONE]") {
@@ -144,4 +138,3 @@ func TestNativeEmptyDoneRetryReusesIngestedPrefixChunks(t *testing.T) {
 		t.Fatalf("expected recovered reply, got: %s", body)
 	}
 }
-

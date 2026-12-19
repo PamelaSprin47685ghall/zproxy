@@ -207,6 +207,18 @@ export async function appendInvalidPromptSafetyNote(init, headersLike) {
 }
 
 /**
+ * Append INVALID_PROMPT_SAFETY_NOTE idempotently to a parsed OMP context's messages
+ * for reactive retry when a turn falls back past the raw fetch seam.
+ */
+export function appendContextInvalidPromptSafetyNote(context) {
+  if (!Array.isArray(context?.messages)) return false;
+  if (!messageEndsWithSafetyNote(context.messages.at(-1))) {
+    context.messages.push({ role: "user", content: INVALID_PROMPT_SAFETY_NOTE, timestamp: Date.now() });
+  }
+  return true;
+}
+
+/**
  * When a 400 error specifically reports that an explicit output-token cap pushed
  * the request past the model context window, strip the output cap fields for one retry.
  */

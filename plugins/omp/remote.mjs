@@ -93,7 +93,7 @@ export function chunkedResponse(response) {
   return ipcResponse(filtered);
 }
 
-export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, geminiRemoteWorker, enableAgyDiskGc = false } = {}) {
+export async function createRemoteGateway(input, { fetch: testFetch, routingFactory, geminiWebWorker, geminiRemoteWorker, enableAgyDiskGc = false, registry: testRegistry, missRefreshCooldownMs = 30_000 } = {}) {
   const config = validateConfig(input);
   await activateAgyFix(undefined, enableAgyDiskGc ? { conversationMaxAgeMs: 24 * 3600_000 } : undefined);
   let storage;
@@ -114,7 +114,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     });
     await chmod(config.authDatabase, 0o600);
     await storage.credentials.reload();
-    const registry = new ModelRegistry(storage, config.modelsFile, { cacheDbPath: config.modelCache, fetch: testFetch });
+    const registry = testRegistry ?? new ModelRegistry(storage, config.modelsFile, { cacheDbPath: config.modelCache, fetch: testFetch });
     if (registry.getError()) throw new Error("The server models file is invalid.");
     features = await createRemoteFeatures({ config, storage, registry, fetch: testFetch });
     const disabled = new Set(config.disabledProviders);
@@ -146,12 +146,18 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       worker: geminiRemoteWorker,
     });
     let refreshing;
-    const refresh = () => refreshing ??= (async () => {
+    let closed = false;
+    let lastMissRefreshAt = 0;
+    const refreshCooldownMs = Number.isFinite(missRefreshCooldownMs) ? Math.max(0, missRefreshCooldownMs) : 30_000;
+    const refresh = (strategy = config.discovery) => refreshing ??= (async () => {
+      if (closed) return;
       await storage.credentials.poll();
+      if (closed) return;
       await features.refresh();
       await geminiWeb.refresh();
       await geminiRemote.refresh();
-      await registry.refresh(config.discovery);
+      await registry.refresh(strategy);
+      if (closed) return;
       if (registry.getError()) throw new Error("The server models file is invalid.");
       const models = registry.getAll("chat")
         .filter((model) => !disabled.has(model.provider))
@@ -159,7 +165,27 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       index = indexModelsByRequestId(models, new Set(models.map((model) => model.provider)), config.providerOrder);
       listedModels = [...index.models, ...projectAgyVariantModels(index.models, disabled)];
     })().finally(() => { refreshing = undefined; });
+    const maybeRefreshOnMiss = async (modelId) => {
+      if (closed || config.discovery === "offline" || typeof modelId !== "string" || !modelId.trim()) return false;
+      if (resolveModel(modelId)) return false;
+      if (refreshing) {
+        await refreshing.catch(() => {});
+        return !closed && Boolean(resolveModel(modelId));
+      }
+      const now = Date.now();
+      if (now - lastMissRefreshAt < refreshCooldownMs) return false;
+      lastMissRefreshAt = now;
+      await refresh("online").catch(() => {
+        if (!closed) process.stderr.write("OMP on-demand catalog refresh failed; the prior catalog remains active.\n");
+      });
+      return !closed && Boolean(resolveModel(modelId));
+    };
     await refresh();
+    if (config.discovery !== "offline" && config.discovery !== "online") {
+      void refresh("online").catch(() => {
+        if (!closed) process.stderr.write("OMP startup catalog warm-up failed; the prior catalog remains active.\n");
+      });
+    }
     const chooseFetch = (model) => model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : fetch;
     const handoff = createRawHandoff({
       descriptorFor,
@@ -265,16 +291,29 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       observeTurn: (model) => routing?.observeTurn?.(model) ?? {},
       usesCustomTransport: (model) => features.usesCustomTransport(model),
     });
+    const runInnerDispatch = async (req, p, s) =>
+      (await geminiWeb.handle(req, s)) ??
+      (await geminiRemote.handle(req, s)) ??
+      (await passthrough(req, s)) ??
+      gateway.route(req, p, s);
     const dispatch = (request, peer, scope) =>
       features.dispatch(
         request,
         peer,
         scope,
-        async (req, p, s) =>
-          (await geminiWeb.handle(req, s)) ??
-          (await geminiRemote.handle(req, s)) ??
-          (await passthrough(req, s)) ??
-          gateway.route(req, p, s),
+        async (req, p, s) => {
+          if (config.discovery === "offline") return runInnerDispatch(req, p, s);
+          const retryReq = req.clone();
+          const response = await runInnerDispatch(req, p, s);
+          if (response.status === 404 && !closed) {
+            let missedModel;
+            try { missedModel = (await retryReq.clone().json())?.model; } catch {}
+            if (typeof missedModel === "string" && (await maybeRefreshOnMiss(missedModel))) {
+              return runInnerDispatch(retryReq, p, s);
+            }
+          }
+          return response;
+        },
       );
     if (routingFactory) routing = await routingFactory({ config, storage, registry, dispatch, resolveModel });
     else if (config.shimsConfig) {
@@ -282,7 +321,10 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       routing = await createRemoteRouting({ config, storage, registry, dispatch, resolveModel });
     }
     timer = setInterval(() => {
-      refresh().catch(() => process.stderr.write("OMP catalog refresh failed; the prior catalog remains active.\n"));
+      if (closed) return;
+      refresh().catch(() => {
+        if (!closed) process.stderr.write("OMP catalog refresh failed; the prior catalog remains active.\n");
+      });
     }, config.refreshMs);
     timer.unref();
     return {
@@ -423,9 +465,11 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       },
       close() {
         return closing ??= (async () => {
+          closed = true;
           clearInterval(timer);
           for (const controller of active) controller.abort(new DOMException("The gateway stopped.", "AbortError"));
           active.clear();
+          await refreshing?.catch(() => {});
           await routing?.close?.();
           await geminiWeb?.close?.();
           await geminiRemote?.close?.();
@@ -437,6 +481,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       },
     };
   } catch (error) {
+    closed = true;
     clearInterval(timer);
     await routing?.close?.();
     await geminiWeb?.close?.();

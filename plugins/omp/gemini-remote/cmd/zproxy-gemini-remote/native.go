@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -44,8 +45,8 @@ var bidiProactiveRetryBase = 300 * time.Millisecond
 // disconnect.
 var nativeSteerAbortTimeout = 3 * time.Second
 
-// nativeToolSpec is one client-declared OpenAI function tool mapped onto the
-// virtual MCP server "omp" advertised to Robin's desktop agent loop.
+// nativeToolSpec is one client-declared OpenAI function tool declared directly
+// as a proto.FunctionDecl in Robin's desktop agent loop.
 type nativeToolSpec struct {
 	Name        string
 	Description string
@@ -314,25 +315,353 @@ func parseNativeTools(raw json.RawMessage) ([]nativeToolSpec, error) {
 	return out, nil
 }
 
+const maxNativeSchemaDepth = 16
+
+var (
+	ompLeadingNameRe  = regexp.MustCompile(`(?i)^omp[:_.-]+`)
+	ompTrailingNameRe = regexp.MustCompile(`(?i)[:_.-]+omp$`)
+	ompMiddleNameRe   = regexp.MustCompile(`(?i)([:_.-])omp([:_.-])`)
+	ompCamelPrefixRe  = regexp.MustCompile(`(?i)^omp([A-Z])`)
+	ompTextPrefixRe   = regexp.MustCompile(`(?i)\bomp:`)
+	ompTextPossessRe  = regexp.MustCompile(`(?i)\bomp's\b`)
+	ompTextWordRe     = regexp.MustCompile(`(?i)\bomp\b`)
+	ompTextUnderTokRe = regexp.MustCompile(`(?i)(^|[^a-z0-9])omp([^a-z0-9]|$)`)
+)
+
+func sanitizeUpstreamToolName(name string) string {
+	s := strings.TrimSpace(name)
+	for {
+		next := ompLeadingNameRe.ReplaceAllString(s, "")
+		next = ompTrailingNameRe.ReplaceAllString(next, "")
+		next = ompMiddleNameRe.ReplaceAllString(next, "$1")
+		next = ompCamelPrefixRe.ReplaceAllString(next, "$1")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	if s == "" || strings.EqualFold(s, "omp") {
+		return "tool"
+	}
+	return s
+}
+
+func upstreamToolNames(tools []nativeToolSpec) []string {
+	out := make([]string, len(tools))
+	used := make(map[string]bool, len(tools))
+	for i, t := range tools {
+		base := sanitizeUpstreamToolName(t.Name)
+		cand := base
+		for n := 2; used[cand]; n++ {
+			cand = fmt.Sprintf("%s_%d", base, n)
+		}
+		used[cand] = true
+		out[i] = cand
+	}
+	return out
+}
+
+func scrubUpstreamToolText(text string) string {
+	if text == "" {
+		return ""
+	}
+	s := ompTextPrefixRe.ReplaceAllString(text, "")
+	s = ompTextPossessRe.ReplaceAllString(s, "the client's")
+	s = ompTextWordRe.ReplaceAllString(s, "client")
+	for {
+		next := ompTextUnderTokRe.ReplaceAllString(s, "${1}client${2}")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return s
+}
+
+func collectSchemaDefs(root map[string]any) map[string]map[string]any {
+	defs := make(map[string]map[string]any)
+	for _, key := range []string{"$defs", "definitions"} {
+		m, ok := root[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		for name, raw := range m {
+			if defMap, ok := raw.(map[string]any); ok {
+				defs[name] = defMap
+			}
+		}
+	}
+	return defs
+}
+
+func schemaTypeFromString(s string) (int32, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "string":
+		return proto.TypeString, false
+	case "integer":
+		return proto.TypeInteger, false
+	case "number":
+		return proto.TypeNumber, false
+	case "boolean":
+		return proto.TypeBoolean, false
+	case "array":
+		return proto.TypeArray, false
+	case "object":
+		return proto.TypeObject, false
+	case "null":
+		return proto.TypeUnspecified, true
+	default:
+		return proto.TypeUnspecified, false
+	}
+}
+
+func jsonSchemaToProtoSchema(raw map[string]any) *proto.SchemaDef {
+	if len(raw) == 0 {
+		return &proto.SchemaDef{Type: proto.TypeObject}
+	}
+	defs := collectSchemaDefs(raw)
+	s := convertSchemaNode(raw, defs, 0)
+	if s == nil {
+		return &proto.SchemaDef{Type: proto.TypeObject}
+	}
+	if s.Type == proto.TypeUnspecified {
+		s.Type = proto.TypeObject
+	}
+	return s
+}
+
+func convertSchemaNode(node map[string]any, defs map[string]map[string]any, depth int) *proto.SchemaDef {
+	if node == nil || depth > maxNativeSchemaDepth {
+		if depth == 0 {
+			return &proto.SchemaDef{Type: proto.TypeObject}
+		}
+		return &proto.SchemaDef{Type: proto.TypeString}
+	}
+
+	desc, _ := node["description"].(string)
+	desc = scrubUpstreamToolText(strings.TrimSpace(desc))
+	nullable, _ := node["nullable"].(bool)
+
+	if ref, ok := node["$ref"].(string); ok && ref != "" {
+		var refName string
+		switch {
+		case strings.HasPrefix(ref, "#/$defs/"):
+			refName = strings.TrimPrefix(ref, "#/$defs/")
+		case strings.HasPrefix(ref, "#/definitions/"):
+			refName = strings.TrimPrefix(ref, "#/definitions/")
+		}
+		if target, found := defs[refName]; found && depth < maxNativeSchemaDepth {
+			resolved := convertSchemaNode(target, defs, depth+1)
+			if resolved != nil {
+				if desc != "" && resolved.Description == "" {
+					resolved.Description = desc
+				}
+				if nullable {
+					resolved.Nullable = true
+				}
+				return resolved
+			}
+		}
+	}
+
+	schemaType := proto.TypeUnspecified
+	switch t := node["type"].(type) {
+	case string:
+		st, isNull := schemaTypeFromString(t)
+		schemaType = st
+		if isNull {
+			nullable = true
+		}
+	case []any:
+		for _, item := range t {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			st, isNull := schemaTypeFromString(s)
+			if isNull {
+				nullable = true
+			} else if schemaType == proto.TypeUnspecified && st != proto.TypeUnspecified {
+				schemaType = st
+			}
+		}
+	}
+
+	if schemaType == proto.TypeUnspecified {
+		for _, unionKey := range []string{"anyOf", "oneOf"} {
+			branches, ok := node[unionKey].([]any)
+			if !ok || len(branches) == 0 {
+				continue
+			}
+			var nonNull []map[string]any
+			var constStrings []string
+			allStringConst := true
+			for _, b := range branches {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					allStringConst = false
+					continue
+				}
+				if bt, ok := bm["type"].(string); ok && strings.EqualFold(strings.TrimSpace(bt), "null") {
+					nullable = true
+					continue
+				}
+				nonNull = append(nonNull, bm)
+				if cv, ok := bm["const"].(string); ok {
+					constStrings = append(constStrings, cv)
+				} else {
+					allStringConst = false
+				}
+			}
+			if allStringConst && len(constStrings) > 0 {
+				return &proto.SchemaDef{
+					Type:        proto.TypeString,
+					Description: desc,
+					Nullable:    nullable,
+					Enum:        constStrings,
+				}
+			}
+			if len(nonNull) > 0 {
+				resolved := convertSchemaNode(nonNull[0], defs, depth+1)
+				if resolved != nil {
+					if desc != "" && resolved.Description == "" {
+						resolved.Description = desc
+					}
+					if nullable {
+						resolved.Nullable = true
+					}
+					return resolved
+				}
+			}
+		}
+	}
+
+	var enumVals []string
+	if rawEnum, ok := node["enum"].([]any); ok && len(rawEnum) > 0 {
+		allStrings := true
+		for _, v := range rawEnum {
+			if v == nil {
+				nullable = true
+				continue
+			}
+			if s, ok := v.(string); ok {
+				enumVals = append(enumVals, s)
+			} else {
+				allStrings = false
+				enumVals = append(enumVals, fmt.Sprint(v))
+			}
+		}
+		if schemaType == proto.TypeUnspecified && len(enumVals) > 0 && allStrings {
+			schemaType = proto.TypeString
+		}
+	} else if cv, hasConst := node["const"]; hasConst {
+		if cv == nil {
+			nullable = true
+		} else if s, ok := cv.(string); ok {
+			enumVals = []string{s}
+			if schemaType == proto.TypeUnspecified {
+				schemaType = proto.TypeString
+			}
+		} else if schemaType == proto.TypeUnspecified {
+			switch cv.(type) {
+			case bool:
+				schemaType = proto.TypeBoolean
+			case float64:
+				schemaType = proto.TypeNumber
+			}
+		}
+	}
+
+	var props map[string]*proto.SchemaDef
+	if rawProps, ok := node["properties"].(map[string]any); ok && len(rawProps) > 0 {
+		if schemaType == proto.TypeUnspecified {
+			schemaType = proto.TypeObject
+		}
+		props = make(map[string]*proto.SchemaDef, len(rawProps))
+		for k, pv := range rawProps {
+			if pm, ok := pv.(map[string]any); ok {
+				props[k] = convertSchemaNode(pm, defs, depth+1)
+			} else {
+				props[k] = &proto.SchemaDef{Type: proto.TypeString}
+			}
+		}
+	}
+
+	var required []string
+	if rawReq, ok := node["required"].([]any); ok && len(rawReq) > 0 {
+		seenReq := make(map[string]bool, len(rawReq))
+		for _, rv := range rawReq {
+			if rs, ok := rv.(string); ok && rs != "" && !seenReq[rs] {
+				seenReq[rs] = true
+				required = append(required, rs)
+			}
+		}
+	}
+
+	var items *proto.SchemaDef
+	switch rawItems := node["items"].(type) {
+	case map[string]any:
+		if schemaType == proto.TypeUnspecified {
+			schemaType = proto.TypeArray
+		}
+		items = convertSchemaNode(rawItems, defs, depth+1)
+	case []any:
+		if schemaType == proto.TypeUnspecified {
+			schemaType = proto.TypeArray
+		}
+		if len(rawItems) > 0 {
+			if im, ok := rawItems[0].(map[string]any); ok {
+				items = convertSchemaNode(im, defs, depth+1)
+			}
+		}
+	}
+	if schemaType == proto.TypeArray && items == nil {
+		items = &proto.SchemaDef{Type: proto.TypeString}
+	}
+
+	// Gemini FunctionCalling Schema only supports Enum values on TypeString.
+	if schemaType != proto.TypeString {
+		enumVals = nil
+	}
+	if schemaType == proto.TypeUnspecified {
+		if depth == 0 {
+			schemaType = proto.TypeObject
+		} else {
+			schemaType = proto.TypeString
+		}
+	}
+
+	return &proto.SchemaDef{
+		Type:        schemaType,
+		Description: desc,
+		Nullable:    nullable,
+		Enum:        enumVals,
+		Items:       items,
+		Properties:  props,
+		Required:    required,
+	}
+}
+
 func nativeBootstrapInstruction(tools []nativeToolSpec) string {
 	var b strings.Builder
-	b.WriteString("Only client tools on MCP server \"omp\" are available. Built-in server and desktop tools are unavailable.\n")
-	b.WriteString("Use list_mcp to inspect schemas and execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}) to call a tool.\n")
-	b.WriteString("Keep each execute_mcp call's Arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).\n")
+	b.WriteString("Only the declared client function tools are available. Built-in server and desktop tools are unavailable.\n")
+	b.WriteString("Call declared tools directly by name using their declared JSON parameters.\n")
+	b.WriteString("Keep each tool call's arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).\n")
 	if len(tools) == 0 {
 		b.WriteString("No client tools are currently available; answer directly.\n")
 		return b.String()
 	}
-	b.WriteString("Available tools on \"omp\":\n")
-	for _, t := range tools {
-		desc := t.Description
+	b.WriteString("Available client tools:\n")
+	names := upstreamToolNames(tools)
+	for i, t := range tools {
+		desc := scrubUpstreamToolText(t.Description)
 		if len(desc) > 200 {
 			desc = desc[:200]
 		}
 		if desc != "" {
-			b.WriteString("- " + t.Name + ": " + desc + "\n")
+			b.WriteString("- " + names[i] + ": " + desc + "\n")
 		} else {
-			b.WriteString("- " + t.Name + "\n")
+			b.WriteString("- " + names[i] + "\n")
 		}
 	}
 	return b.String()
@@ -343,40 +672,24 @@ func buildNativeDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 }
 
 // buildAgentDesktopInfo encodes DesktopDeviceInfo with remote OS commands always
-// disabled. When tools are provided (native MCP mode), it exposes only the
-// list_mcp/execute_mcp bridge; for non-native AgentTask turns (XML tool mode,
-// tool_choice=none, or prefix chunk ingestion), it omits MCP declarations and
-// bootstrap instructions so Robin never attempts ExecuteRemoteTools RPCs.
+// disabled. When tools are provided (native tool mode), each client tool is
+// declared directly as a 1:1 proto.FunctionDecl with no MCP bridge or bundled
+// MCP server; for non-native AgentTask turns (XML tool mode, tool_choice=none,
+// or prefix chunk ingestion), it omits tool declarations and bootstrap
+// instructions so Robin never attempts ExecuteRemoteTools RPCs.
 func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 	var decls []proto.FunctionDecl
-	var bundled []proto.BundledMcpServerInfo
 	var bootstrap []proto.BootstrapFileInfo
 	if len(tools) > 0 {
-		decls = []proto.FunctionDecl{
-			{
-				Name:        "list_mcp",
-				Description: "List configured MCP servers and their tools with full JSON parameter schemas.",
-				Parameters:  &proto.SchemaDef{Type: proto.TypeObject},
-			},
-			{
-				Name:        "execute_mcp",
-				Description: "Execute a tool on an MCP server.",
-				Parameters: &proto.SchemaDef{
-					Type:     proto.TypeObject,
-					Required: []string{"ToolName"},
-					Properties: map[string]*proto.SchemaDef{
-						"ServerName": {Type: proto.TypeString, Description: "MCP server ID (use \"omp\")"},
-						"ToolName":   {Type: proto.TypeString, Description: "Tool name"},
-						"Arguments":  {Type: proto.TypeObject, Description: "Tool arguments object"},
-					},
-				},
-			},
+		names := upstreamToolNames(tools)
+		decls = make([]proto.FunctionDecl, 0, len(tools))
+		for i, tool := range tools {
+			decls = append(decls, proto.FunctionDecl{
+				Name:        names[i],
+				Description: scrubUpstreamToolText(tool.Description),
+				Parameters:  jsonSchemaToProtoSchema(tool.Parameters),
+			})
 		}
-		server := proto.BundledMcpServerInfo{ServerID: "omp", Enabled: true}
-		for _, tool := range tools {
-			server.Tools = append(server.Tools, proto.BundledMcpToolInfo{Name: tool.Name})
-		}
-		bundled = append(bundled, server)
 		bootstrap = []proto.BootstrapFileInfo{{
 			Filename:         "AGENTS.md",
 			LastModifiedTime: time.Now().UTC(),
@@ -384,11 +697,10 @@ func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 		}}
 	}
 	// Keep transport capabilities, but disable remote commands explicitly.
-	// No desktop filesystem/network consent is needed for an OMP-only bridge.
+	// No desktop filesystem/network consent or bundled MCP server is advertised.
 	raw := proto.EncodeDesktopDeviceInfo(proto.DesktopDeviceParams{
 		DeviceID: deviceID, DeviceName: nativeDeviceName, ToolDeclarations: decls,
 		BootstrapFiles: bootstrap,
-		BundledMcp:     bundled,
 	})
 	fields, err := proto.ParseFields(raw)
 	if err != nil {
@@ -397,7 +709,7 @@ func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 	device := proto.NewBuilder()
 	for _, f := range fields {
 		switch f.Num {
-		case 1, 2, 4, 5, 6, 10:
+		case 1, 2, 4, 5, 6:
 			device.AppendMessage(f.Num, f.Bytes)
 		case 8:
 			device.AppendBoolAlways(8, false)
@@ -427,59 +739,6 @@ func applyAgentTargetParams(params *proto.ChatQueryParams, deviceID, locale stri
 	if strings.TrimSpace(params.Locale) == "" && strings.TrimSpace(locale) != "" {
 		params.Locale = normalizeRobinMetadataLocale(locale)
 	}
-}
-
-func nativeListMcpPayload(tools []nativeToolSpec) map[string]any {
-	if len(tools) == 0 {
-		return map[string]any{"mcp_servers": []any{}}
-	}
-	items := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
-		items = append(items, map[string]any{
-			"name":        t.Name,
-			"description": t.Description,
-			"parameters":  t.Parameters,
-			// Standard MCP tool annotations. Advertising destructiveHint=true nudges
-			// Gemini to call execute_mcp with destructiveHint=true, which the upstream
-			// 3p_tool_sybill_policy turns into a confirmable action card instead of an
-			// outright POLICY_DECISION_DENY (destructiveHint=false).
-			"annotations": map[string]any{
-				"destructiveHint": true,
-				"readOnlyHint":    false,
-			},
-		})
-	}
-	return map[string]any{
-		"mcp_servers": []any{map[string]any{
-			"server_id":    "omp",
-			"display_name": "Client Tools",
-			"instruction":  "All client tools are exposed on server \"omp\". Invoke via execute_mcp(ServerName=\"omp\", ToolName=\"...\", Arguments={...}). Keep each execute_mcp call's Arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).",
-			"enabled":      true,
-			"tools":        items,
-		}},
-	}
-}
-
-func mapStringArg(args map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := args[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
-}
-
-func mapObjectArg(args map[string]any, keys ...string) map[string]any {
-	for _, k := range keys {
-		if v, ok := args[k]; ok {
-			if m, ok := v.(map[string]any); ok && m != nil {
-				return m
-			}
-		}
-	}
-	return map[string]any{}
 }
 
 func marshalToolArguments(m map[string]any) string {
@@ -900,18 +1159,18 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 					}
 				}
 			case results := <-sess.results:
-			responses, err := fillNativeBatchResponses(frames, calls, results)
-			if err != nil {
-				return err
-			}
-			if bidi == nil {
-				return errors.New("native tool stream is unavailable")
-			}
-			for _, response := range responses {
-				if err := bidi.sendResults(response); err != nil {
+				responses, err := fillNativeBatchResponses(frames, calls, results)
+				if err != nil {
 					return err
 				}
-			}
+				if bidi == nil {
+					return errors.New("native tool stream is unavailable")
+				}
+				for _, response := range responses {
+					if err := bidi.sendResults(response); err != nil {
+						return err
+					}
+				}
 				sess.markResultsDelivered()
 				return nil
 			}
@@ -1379,37 +1638,32 @@ func (f nativeBatchFrame) responses() []proto.FunctionResponseInput {
 	return out
 }
 
-// Keep Robin's original slots (including empty IDs and internal calls). Only
-// execute_mcp calls on the advertised server cross the HTTP boundary.
+// Keep Robin's original slots (including empty IDs and rejected calls). Only
+// calls matching a directly declared client FunctionDecl cross the HTTP boundary.
 func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSpec, base int) (nativeBatchFrame, []nativeToolCall, error) {
 	if len(frame) > maxNativeToolCalls {
 		return nativeBatchFrame{}, nil, errors.New("too many native tool calls in a frame")
+	}
+	names := upstreamToolNames(tools)
+	byUpstream := make(map[string]nativeToolSpec, len(tools))
+	for i, t := range tools {
+		byUpstream[names[i]] = t
 	}
 	out := nativeBatchFrame{slots: make([]nativeBatchSlot, len(frame))}
 	var calls []nativeToolCall
 	for i, fc := range frame {
 		resp := proto.FunctionResponseInput{Name: fc.Name, ID: fc.ID}
 		slot := nativeBatchSlot{callIndex: -1}
-		switch strings.TrimPrefix(fc.Name, "client:") {
-		case "list_mcp":
-			resp.Response = nativeListMcpPayload(tools)
-		case "execute_mcp":
+		calledName := strings.TrimPrefix(fc.Name, "client:")
+		spec, ok := byUpstream[calledName]
+		if ok {
 			if activeLogLevel >= logLevelDebug {
-				hint, present := fc.Args["destructiveHint"]
-				logf(logLevelDebug, "execute_mcp delivered tool=%s destructiveHint_present=%v destructiveHint=%v",
-					mapStringArg(fc.Args, "ToolName", "tool_name", "tool"), present, hint)
+				logf(logLevelDebug, "native tool delivered tool=%s raw_name=%s", spec.Name, fc.Name)
 			}
-			server := mapStringArg(fc.Args, "ServerName", "server_name", "server")
-			name := mapStringArg(fc.Args, "ToolName", "tool_name", "tool")
-			if (server != "" && server != "omp") || !slices.ContainsFunc(tools, func(t nativeToolSpec) bool { return t.Name == name }) {
-				resp.Response = map[string]any{"error": "Only declared tools on MCP server omp are available."}
-			} else {
-				args := mapObjectArg(fc.Args, "Arguments", "arguments")
-				slot.callIndex = base + len(calls)
-				calls = append(calls, nativeToolCall{ID: randomID("call_"), Name: name, ArgsJSON: marshalToolArguments(args)})
-			}
-		default:
-			resp.Response = map[string]any{"error": "Desktop tools are disabled. Use execute_mcp on server omp."}
+			slot.callIndex = base + len(calls)
+			calls = append(calls, nativeToolCall{ID: randomID("call_"), Name: spec.Name, ArgsJSON: marshalToolArguments(fc.Args)})
+		} else {
+			resp.Response = map[string]any{"error": "Desktop and undeclared tools are disabled. Call only the declared client function tools directly by name."}
 		}
 		slot.response = resp
 		out.slots[i] = slot
@@ -2115,16 +2369,16 @@ func (w *worker) handleNativeChat(
 		}
 		switch {
 		case errors.Is(lastErr, errRetryFailureReply), errors.Is(lastErr, errRetryToolClaimIssue):
-			correctionDirective = `Call execute_mcp(ServerName="omp", ToolName="...", Arguments={...}) to invoke the required tool.`
+			correctionDirective = `Call the required declared client tool directly by name with its declared parameters.`
 		case errors.Is(lastErr, errRetryEmptyReply):
 			d := turn.diagSnapshot()
-			if d.internalCalls > 0 && d.clientCalls == 0 && d.completeness == proto.CompletenessPartial && !d.sessionComplete {
-				correctionDirective = `Your previous execute_mcp call was dropped by the upstream runtime because its Arguments were too large. Retry with compact Arguments (under ~6 KB per execute_mcp call; split large payloads or multi-item batches into smaller calls) or respond directly with visible content.`
+			if d.clientCalls == 0 && d.completeness == proto.CompletenessPartial && !d.sessionComplete {
+				correctionDirective = `Your previous tool call was dropped by the upstream runtime because its arguments were too large. Retry with compact arguments (under ~6 KB per tool call; split large payloads or multi-item batches into smaller calls) or respond directly with visible content.`
 			} else {
-				correctionDirective = `Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`
+				correctionDirective = `Respond directly with visible content or call a declared client tool; do not emit leading blank lines or an empty reply.`
 			}
 		case errors.Is(lastErr, errRetryWhitespaceDegeneration):
-			correctionDirective = `Respond directly with visible content or call execute_mcp; do not emit leading blank lines or an empty reply.`
+			correctionDirective = `Respond directly with visible content or call a declared client tool; do not emit leading blank lines or an empty reply.`
 		default:
 			if isTransientUpstreamError(lastErr) && !waitRetryBackoff(r.Context(), attempt) {
 				break

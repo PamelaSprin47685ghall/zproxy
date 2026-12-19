@@ -237,14 +237,14 @@ func TestNativeModeParksResumesAndKeepsBuiltInToolsDisabled(t *testing.T) {
 
 	// Turn 1: new native turn parks on tool_calls and emits private zproxy_session.
 	rec1 := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
-		"account":       testCred(),
-		"model":         "gemini-4-neon",
-		"native_tools":  true,
-		"tools":         tools,
-		"tool_choice":   "auto",
-		"include_usage": true,
+		"account":        testCred(),
+		"model":          "gemini-4-neon",
+		"native_tools":   true,
+		"tools":          tools,
+		"tool_choice":    "auto",
+		"include_usage":  true,
 		"session_ttl_ms": 1800000,
-		"prompt":        "read a.txt and list files",
+		"prompt":         "read a.txt and list files",
 	})
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
@@ -289,23 +289,23 @@ func TestNativeModeParksResumesAndKeepsBuiltInToolsDisabled(t *testing.T) {
 		t.Fatalf("missing target device info: %+v", p)
 	}
 	decls, srvID, bundledTools := decodeDesktopInfoNames(p.TargetDesktopInfoRaw)
-	if strings.Join(decls, ",") != "list_mcp,execute_mcp" {
-		t.Fatalf("desktop ToolDeclarations must expose only MCP bridge, got %v", decls)
+	if strings.Join(decls, ",") != "read,bash" {
+		t.Fatalf("desktop ToolDeclarations must expose direct client tools, got %v", decls)
 	}
-	if srvID != "omp" || strings.Join(bundledTools, ",") != "read,bash" {
-		t.Fatalf("desktop BundledMcp mismatch: server=%q tools=%v", srvID, bundledTools)
+	if srvID != "" || len(bundledTools) != 0 {
+		t.Fatalf("desktop BundledMcp must be empty, got server=%q tools=%v", srvID, bundledTools)
 	}
 	fields, err := proto.ParseFields(p.TargetDesktopInfoRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range fields {
-		if f.Num == 3 || f.Num == 9 || (f.Num == 8 && f.Varint != 0) {
-			t.Fatalf("MCP-only device advertised desktop access in field %d", f.Num)
+		if f.Num == 3 || f.Num == 9 || f.Num == 10 || (f.Num == 8 && f.Varint != 0) {
+			t.Fatalf("direct-tool device advertised disallowed desktop/MCP field %d", f.Num)
 		}
 	}
-	if !strings.Contains(string(p.TargetDesktopInfoRaw), `MCP server "omp"`) || !strings.Contains(string(p.TargetDesktopInfoRaw), "Built-in server and desktop tools are unavailable") {
-		t.Fatalf("desktop bootstrap missing clean omp tool instruction")
+	if !strings.Contains(string(p.TargetDesktopInfoRaw), "Built-in server and desktop tools are unavailable") {
+		t.Fatalf("desktop bootstrap missing clean tool instruction")
 	}
 	if strings.Contains(p.Text, "[Native Tool Execution Reminder]") {
 		t.Fatalf("prompt must not inject redundant reminder text: %s", p.Text)
@@ -323,14 +323,14 @@ func TestNativeModeParksResumesAndKeepsBuiltInToolsDisabled(t *testing.T) {
 
 	// Turn 2: resume parked turn with tool_results delivered by JS Prefix Trie.
 	rec2 := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
-		"account":         testCred(),
-		"model":           "gemini-4-neon",
-		"native_tools":    true,
-		"tools":           tools,
-		"tool_choice":     "auto",
-		"include_usage":   true,
-		"session_ttl_ms":  1800000,
-		"parked_turn_id":  parkedTurnID,
+		"account":        testCred(),
+		"model":          "gemini-4-neon",
+		"native_tools":   true,
+		"tools":          tools,
+		"tool_choice":    "auto",
+		"include_usage":  true,
+		"session_ttl_ms": 1800000,
+		"parked_turn_id": parkedTurnID,
 		"tool_results": []map[string]any{
 			{"call_id": "call_1", "content": "file-content"},
 			{"call_id": "call_2", "content": "file2"},
@@ -558,11 +558,11 @@ func TestNativeActionCardAfterParallelResults(t *testing.T) {
 	}
 }
 
-func TestNativeMCPDispatch(t *testing.T) {
+func TestNativeDirectDispatch(t *testing.T) {
 	_, calls, err := parseNativeToolFrame([]proto.RemoteFunctionCall{
+		{Name: "read", Args: map[string]any{"path": "a.txt"}},
 		{Name: "execute_mcp", Args: map[string]any{"ToolName": "read"}},
-		{Name: "execute_mcp", Args: map[string]any{"ToolName": "read", "ServerName": "foreign"}},
-		{Name: "execute_mcp", Args: map[string]any{"ToolName": "other"}},
+		{Name: "other"},
 		{Name: "read_file"},
 	}, []nativeToolSpec{{Name: "read"}}, 0)
 	if err != nil || len(calls) != 1 || calls[0].Name != "read" {
@@ -691,9 +691,9 @@ func (c *nativeLoopClient) StartNativeTurn(ctx context.Context, p proto.ChatQuer
 
 func TestNativeMixedParallelFrame(t *testing.T) {
 	frame := []proto.RemoteFunctionCall{
-		{Name: "execute_mcp", Args: map[string]any{"ServerName": "omp", "ToolName": "read"}},
+		{Name: "read", Args: map[string]any{"path": "a.txt"}},
 		{Name: "run_command", ID: "blocked"},
-		{Name: "execute_mcp", Args: map[string]any{"ServerName": "omp", "ToolName": "glob"}},
+		{Name: "glob", Args: map[string]any{"pattern": "*.go"}},
 	}
 	parsed, calls, err := parseNativeToolFrame(frame, []nativeToolSpec{{Name: "read"}, {Name: "glob"}}, 0)
 	if err != nil {
@@ -740,13 +740,13 @@ func TestNativeBackToBackFramesKeepEachPublishedBatch(t *testing.T) {
 				return
 			}
 			writeNativeTestConnectAck(w, "c_batch")
-			call := func(name string) map[string]any {
-				return map[string]any{"ServerName": "omp", "ToolName": name, "Arguments": map[string]any{"path": name + ".txt"}}
+			args := func(name string) map[string]any {
+				return map[string]any{"path": name + ".txt"}
 			}
 			// Three back-to-back frames must surface as ONE parallel tool_calls response.
-			writeNativeTestRemoteFunctionCall(w, "execute_mcp", "", call("read"))
-			writeNativeTestRemoteFunctionCall(w, "execute_mcp", "", call("glob"))
-			writeNativeTestRemoteFunctionCall(w, "client:execute_mcp", "last-id", call("grep"))
+			writeNativeTestRemoteFunctionCall(w, "read", "", args("read"))
+			writeNativeTestRemoteFunctionCall(w, "glob", "", args("glob"))
+			writeNativeTestRemoteFunctionCall(w, "client:grep", "last-id", args("grep"))
 			for i, want := range []string{"result-read", "result-glob", "result-grep"} {
 				frame, err := readGRPCFrame(r.Body)
 				if err != nil {
@@ -869,26 +869,22 @@ func TestRealRobinNativeLoopbackHandlesListMcpExecuteMcpAndBlocksBuiltins(t *tes
 			if fl != nil {
 				fl.Flush()
 			}
-			// 1) list_mcp must be answered internally by the worker.
+			// 1) Legacy list_mcp must be rejected internally by the worker.
 			writeNativeTestRemoteFunctionCall(w, "list_mcp", "", nil)
 			res1, err := readGRPCFrame(r.Body)
 			if err != nil {
-				t.Errorf("read list_mcp result: %v", err)
+				t.Errorf("read list_mcp rejection: %v", err)
 				return
 			}
 			mu.Lock()
 			toolResultFrames = append(toolResultFrames, res1)
 			mu.Unlock()
 
-			// 2) Only the declared MCP call reaches the client.
-			writeNativeTestRemoteFunctionCall(w, "execute_mcp", "", map[string]any{
-				"ServerName": "omp",
-				"ToolName":   "read",
-				"Arguments":  map[string]any{"path": "x.txt"},
-			})
+			// 2) Only the declared direct tool call reaches the client.
+			writeNativeTestRemoteFunctionCall(w, "read", "", map[string]any{"path": "x.txt"})
 			res2, err := readGRPCFrame(r.Body)
 			if err != nil {
-				t.Errorf("read execute_mcp result: %v", err)
+				t.Errorf("read direct tool result: %v", err)
 				return
 			}
 			mu.Lock()
@@ -991,8 +987,8 @@ drained:
 	if len(frames) != 3 {
 		t.Fatalf("expected 3 tool result frames (list_mcp, execute_mcp, blocked builtin), got %d", len(frames))
 	}
-	if !strings.Contains(string(frames[0]), "mcp_servers") || !strings.Contains(string(frames[0]), "read") {
-		t.Fatalf("list_mcp result missing omp server/tool schema: %x", frames[0])
+	if !strings.Contains(string(frames[0]), "disabled") {
+		t.Fatalf("legacy list_mcp rejection missing disabled message: %x", frames[0])
 	}
 	if !strings.Contains(string(frames[1]), "file-body") {
 		t.Fatalf("execute_mcp result missing submitted tool output: %x", frames[1])
@@ -1051,11 +1047,7 @@ func TestRealRobinNativeContinuationHandlesStaleSessionComplete(t *testing.T) {
 			if fl != nil {
 				fl.Flush()
 			}
-			writeNativeTestRemoteFunctionCall(w, "execute_mcp", "call_2", map[string]any{
-				"ServerName": "omp",
-				"ToolName":   "bash",
-				"Arguments":  map[string]any{"command": "git status"},
-			})
+			writeNativeTestRemoteFunctionCall(w, "bash", "call_2", map[string]any{"command": "git status"})
 			if _, err := readGRPCFrame(r.Body); err != nil {
 				t.Errorf("read execute_mcp result: %v", err)
 				return
@@ -1173,11 +1165,7 @@ func TestRealRobinNativeReconnectsBidiAfterNotFoundAndIdleEOF(t *testing.T) {
 				if fl != nil {
 					fl.Flush()
 				}
-				writeNativeTestRemoteFunctionCall(w, "execute_mcp", "call_reconn", map[string]any{
-					"ServerName": "omp",
-					"ToolName":   "bash",
-					"Arguments":  map[string]any{"command": "echo ok"},
-				})
+				writeNativeTestRemoteFunctionCall(w, "bash", "call_reconn", map[string]any{"command": "echo ok"})
 				if _, err := readGRPCFrame(r.Body); err != nil {
 					t.Errorf("read execute_mcp result: %v", err)
 					return

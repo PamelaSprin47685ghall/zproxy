@@ -792,6 +792,163 @@ describe("OpenAI invalid_prompt safety-note retry", () => {
     expect(response.status).toBe(400);
     expect(calls).toBe(1);
   });
+
+  test("non-raw fallback reactively retries Codex invalid_prompt up to 2 times without duplicating the safety note", async () => {
+    const snapshots = [];
+    let streamCalls = 0;
+    const controller = new AbortController();
+    const context = {
+      messages: [{ role: "user", content: "inspect the auth flow", timestamp: 1 }],
+    };
+    const turn = {
+      model: codexModel,
+      controller,
+      options: { signal: controller.signal },
+      parsed: { modelId: "openai-codex/gpt-6.3-astra", stream: false, context, options: {} },
+      settle() {},
+      observeUsage() {},
+      stream() {
+        streamCalls++;
+        snapshots.push(context.messages.map(m => m.content));
+        if (streamCalls <= 2) {
+          return {
+            result: async () => ({
+              role: "assistant",
+              content: [],
+              stopReason: "error",
+              errorMessage: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+            }),
+          };
+        }
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "FALLBACK_RETRY_OK" }],
+            stopReason: "stop",
+            usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 },
+          }),
+        };
+      },
+    };
+    const response = await handoff()(turn);
+    expect(response.status).toBe(200);
+    expect(streamCalls).toBe(3);
+    // Strictly reactive: attempt 1 has NO safety note; attempts 2 & 3 have it appended exactly once.
+    expect(snapshots[0]).toEqual(["inspect the auth flow"]);
+    expect(snapshots[1]).toEqual(["inspect the auth flow", safetyNote]);
+    expect(snapshots[2]).toEqual(["inspect the auth flow", safetyNote]);
+    const body = await response.json();
+    expect(body.choices[0].message.content).toBe("FALLBACK_RETRY_OK");
+  });
+
+  test("non-raw fallback maps exhausted Codex invalid_prompt to 400 invalid_request_error with x-should-retry=false", async () => {
+    let streamCalls = 0;
+    const controller = new AbortController();
+    const context = {
+      messages: [{ role: "user", content: "blocked request", timestamp: 1 }],
+    };
+    const turn = {
+      model: codexModel,
+      controller,
+      options: { signal: controller.signal },
+      parsed: { modelId: "openai-codex/gpt-6.3-astra", stream: true, context, options: {} },
+      settle() {},
+      observeUsage() {},
+      stream() {
+        streamCalls++;
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+          }),
+        };
+      },
+    };
+    const response = await handoff()(turn);
+    expect(streamCalls).toBe(3);
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const body = await response.json();
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.message).toContain("flagged as potentially violating our usage policy");
+    expect(context.messages).toHaveLength(2);
+    expect(context.messages[1].content).toBe(safetyNote);
+  });
+
+  test("non-raw fallback leaves unrelated errors as 502 upstream_error without injecting safety note", async () => {
+    let streamCalls = 0;
+    const controller = new AbortController();
+    const context = {
+      messages: [{ role: "user", content: "ordinary prompt", timestamp: 1 }],
+    };
+    const turn = {
+      model: codexModel,
+      controller,
+      options: { signal: controller.signal },
+      parsed: { modelId: "openai-codex/gpt-6.3-astra", stream: true, context, options: {} },
+      settle() {},
+      observeUsage() {},
+      stream() {
+        streamCalls++;
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: "upstream connection reset",
+          }),
+        };
+      },
+    };
+    const response = await handoff()(turn);
+    expect(streamCalls).toBe(1);
+    expect(response.status).toBe(502);
+    const body = await response.json();
+    expect(body.error.type).toBe("upstream_error");
+    expect(context.messages).toHaveLength(1);
+  });
+
+  test("admits Codex /codex/responses/ with trailing slash on the raw seam", async () => {
+    let calls = 0;
+    const controller = new AbortController();
+    const options = {
+      signal: controller.signal,
+      fetch: async () => {
+        calls++;
+        return new Response(
+          event({ type: "response.output_text.delta", delta: "SLASH_OK" })
+            + event({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 2 } } }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    };
+    const turn = {
+      model: codexModel,
+      controller,
+      options,
+      parsed: { modelId: "openai-codex/gpt-6.3-astra", stream: true },
+      settle() {},
+      observeUsage() {},
+      stream() {
+        const promise = (async () => {
+          await options.fetch("https://chatgpt.com/backend-api/codex/responses/", {
+            method: "POST",
+            body: JSON.stringify({ model: "gpt-6.3-astra", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] }),
+            signal: controller.signal,
+          });
+          return { stopReason: "stop", content: [] };
+        })();
+        return { result: () => promise };
+      },
+    };
+    const response = await handoff()(turn);
+    expect(calls).toBe(1);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-zproxy-decode")).toBe("1");
+    await response.body?.cancel();
+  });
 });
 
 test("raw handoff marks parsed.context.markupDefused so streamSimple never one-way/double-defuses markup", async () => {

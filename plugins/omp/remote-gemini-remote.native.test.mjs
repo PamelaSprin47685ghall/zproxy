@@ -1127,6 +1127,139 @@ describe("session-driver prefix-tree regressions (5.1.0)", () => {
     expect(seenPayloads[1].session_anchor).toMatchObject({ cid: "c_409", rid: "r_409", rcid: "rc_409" });
   });
 
+  test("2c. parkedTurnId 409 session_stale retries saved (cid, rid, rcid) anchor with zero prefix_chunks before fresh", async () => {
+    const driver = createChannelSessionDriver();
+    const scope = { name: "acct-parked-stale-409" };
+    const tools = [{ type: "function", function: { name: "read", parameters: { type: "object" } } }];
+    driver.commitTurn({
+      sessionScope: scope.name,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [{ role: "user", content: "Read config" }],
+      assistantText: "",
+      assistantToolCalls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+      snapshot: { cid: "c_stale", rid: "r_stale", rcid: "rc_stale", parked_turn_id: "pt_stale", context_tokens: 250 },
+      native: true,
+      tools,
+    });
+
+    const seenPayloads = [];
+    const currentWorker = {
+      async chat(payload) {
+        seenPayloads.push(payload);
+        if (payload.parked_turn_id) {
+          return new Response(
+            JSON.stringify({ error: { code: "session_stale", message: "upstream ended without visible assistant content" } }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        const sse = [
+          'data: {"zproxy_session":{"cid":"c_stale","rid":"r_stale2","rcid":"rc_stale2","context_tokens":310}}\n\n',
+          'data: {"id":"cmpl-stale-1","choices":[{"index":0,"delta":{"content":"Recovered session_stale via anchor"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    };
+
+    const { reply } = await dispatchWorkerTurn({
+      currentWorker,
+      controller: new AbortController(),
+      settings: { continueSession: true, sessionTtlMs: 60_000 },
+      scope,
+      model: { id: "gemini-4-neon" },
+      prepared: {
+        messages: [
+          { role: "user", content: "Read config" },
+          { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "call_1", name: "read", content: "ok" },
+        ],
+        tools,
+        useXmlDecode: false,
+      },
+      account: { handle: "h1" },
+      handleId: "h1",
+      sessionDriver: driver,
+      native: true,
+    });
+
+    expect(reply.status).toBe(200);
+    const body = await reply.text();
+    expect(body).toContain("Recovered session_stale via anchor");
+    expect(seenPayloads).toHaveLength(2);
+    expect(seenPayloads[0].parked_turn_id).toBe("pt_stale");
+    expect(seenPayloads[1].parked_turn_id).toBeUndefined();
+    expect(seenPayloads[1].session_anchor).toMatchObject({ cid: "c_stale", rid: "r_stale", rcid: "rc_stale" });
+    expect(seenPayloads[1].prefix_chunks ?? []).toHaveLength(0);
+  });
+
+  test("2d. parkedTurnId 409 session_stale falls back to fresh replay when anchor retry also conflicts", async () => {
+    const driver = createChannelSessionDriver();
+    const scope = { name: "acct-parked-stale-double-409" };
+    const tools = [{ type: "function", function: { name: "read", parameters: { type: "object" } } }];
+    driver.commitTurn({
+      sessionScope: scope.name,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [{ role: "user", content: "Read config" }],
+      assistantText: "",
+      assistantToolCalls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+      snapshot: { cid: "c_stale2", rid: "r_stale2", rcid: "rc_stale2", parked_turn_id: "pt_stale2", context_tokens: 250 },
+      native: true,
+      tools,
+    });
+
+    const seenPayloads = [];
+    const currentWorker = {
+      async chat(payload) {
+        seenPayloads.push(payload);
+        if (payload.parked_turn_id || payload.session_anchor) {
+          return new Response(
+            JSON.stringify({ error: { code: "session_stale", message: "stale" } }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        const sse = [
+          'data: {"zproxy_session":{"cid":"c_fresh","rid":"r_fresh","rcid":"rc_fresh","context_tokens":320}}\n\n',
+          'data: {"id":"cmpl-fresh-1","choices":[{"index":0,"delta":{"content":"Recovered via fresh"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    };
+
+    const { reply } = await dispatchWorkerTurn({
+      currentWorker,
+      controller: new AbortController(),
+      settings: { continueSession: true, sessionTtlMs: 60_000 },
+      scope,
+      model: { id: "gemini-4-neon" },
+      prepared: {
+        messages: [
+          { role: "user", content: "Read config" },
+          { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "call_1", name: "read", content: "ok" },
+        ],
+        tools,
+        useXmlDecode: false,
+      },
+      account: { handle: "h1" },
+      handleId: "h1",
+      sessionDriver: driver,
+      native: true,
+    });
+
+    expect(reply.status).toBe(200);
+    const body = await reply.text();
+    expect(body).toContain("Recovered via fresh");
+    expect(seenPayloads).toHaveLength(3);
+    expect(seenPayloads[0].parked_turn_id).toBe("pt_stale2");
+    expect(seenPayloads[1].parked_turn_id).toBeUndefined();
+    expect(seenPayloads[1].session_anchor).toMatchObject({ cid: "c_stale2", rid: "r_stale2", rcid: "rc_stale2" });
+    expect(seenPayloads[2].parked_turn_id).toBeUndefined();
+    expect(seenPayloads[2].session_anchor).toBeUndefined();
+  });
+
   test("3. trailing action_card retry preserves attempt-0 streamed turnText in commitSession", async () => {
     const attempt0Sse = [
       'data: {"zproxy_session":{"cid":"c_card","rid":"r_card0","rcid":""}}\n\n',
