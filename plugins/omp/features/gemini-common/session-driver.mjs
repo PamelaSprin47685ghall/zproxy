@@ -281,26 +281,38 @@ export function createChannelSessionDriver({
     }
 
     const effectiveCatalogHash = catalogHash || (native ? hashToolsCatalog(tools) : "");
+    let deepestChecked = 0;
+    let lastRejectReason = "no_prefix_match";
     const hit = trie.query(scope, keys, {
       maxDepth,
       ttlMs,
       predicate: (payload, depthIdx) => {
+        if (depthIdx + 1 > deepestChecked) deepestChecked = depthIdx + 1;
         const msgIdx = origIndices[depthIdx];
-        if (messages[msgIdx]?.role !== "assistant") return false;
-        if (payload.modelId !== modelId) return false;
-        if (Boolean(payload.native) !== Boolean(native)) return false;
-        if ((payload.catalogHash ?? "") !== effectiveCatalogHash) return false;
+        if (messages[msgIdx]?.role !== "assistant") { lastRejectReason = "role_mismatch"; return false; }
+        if (payload.modelId !== modelId) { lastRejectReason = "model_mismatch"; return false; }
+        if (Boolean(payload.native) !== Boolean(native)) { lastRejectReason = "mode_mismatch"; return false; }
+        if ((payload.catalogHash ?? "") !== effectiveCatalogHash) { lastRejectReason = "catalog_mismatch"; return false; }
         const tail = messages.slice(msgIdx + 1);
-        if (tail.length === 0) return false;
+        if (tail.length === 0) { lastRejectReason = "empty_tail"; return false; }
         if (payload.parkedTurnId) {
-          return (
+          if (
             native &&
             payload.catalogHash === effectiveCatalogHash &&
             extractNativeToolResults(tail, payload.parkedCalls) !== null
-          );
+          ) {
+            return true;
+          }
+          // Non-tool followup on a parked node: fall back to saved (cid, rid, rcid) anchor.
+          if (native && tail[0]?.role === "tool") { lastRejectReason = "parked_tool_mismatch"; return false; }
+          if (payload.cid && payload.rid) return true;
+          lastRejectReason = "parked_no_anchor";
+          return false;
         }
-        if (native && tail[0]?.role === "tool") return false;
-        return Boolean(payload.cid && payload.rid && payload.rcid);
+        if (native && tail[0]?.role === "tool") { lastRejectReason = "unparked_tool_tail"; return false; }
+        if (payload.cid && payload.rid) return true;
+        lastRejectReason = "missing_cid_rid";
+        return false;
       },
     });
 
@@ -312,6 +324,9 @@ export function createChannelSessionDriver({
         parked: null,
         matchedNode: null,
         baseEdgeKeys: keys,
+        matchedDepth: deepestChecked,
+        totalKeys: keys.length,
+        missReason: lastRejectReason,
       };
     }
 
@@ -325,7 +340,17 @@ export function createChannelSessionDriver({
         return {
           action: "parked_resume",
           tailMessages,
-          anchor: null,
+          anchor: payload.cid && payload.rid
+            ? {
+                cid: payload.cid,
+                rid: payload.rid,
+                rcid: payload.rcid ?? "",
+                ...(payload.token ? { token: payload.token } : {}),
+                branch: hit.action === "fork",
+                context_tokens: payload.contextTokens ?? 0,
+                ...(payload.modelMode ? { model_mode: payload.modelMode } : {}),
+              }
+            : null,
           parked: {
             turnId: payload.parkedTurnId,
             toolResults: extracted.toolResults,
@@ -335,6 +360,8 @@ export function createChannelSessionDriver({
           },
           matchedNode: hit.node,
           baseEdgeKeys: keys,
+          matchedDepth: hit.matchedDepth,
+          totalKeys: keys.length,
         };
       }
     }
@@ -417,8 +444,8 @@ export function createChannelSessionDriver({
 
     return trie.insert(scope, fullKeys, payload, {
       conversationId: payload.cid,
-      cursorId: parkedTurnId ? "" : payload.rcid,
-      advanceHead: !parkedTurnId && Boolean(payload.cid && payload.rcid),
+      cursorId: parkedTurnId ? "" : (payload.rcid || payload.rid),
+      advanceHead: !parkedTurnId && Boolean(payload.cid && payload.rid),
       ttlMs,
       aliasPaths,
     });
@@ -487,6 +514,7 @@ export function buildWorkerChatPayload({
   sanitizeSystem = null,
   sanitizeUser = null,
   xmlSuffixHeader = false,
+  forceAnchorPlan = null,
 }) {
   const messages = Array.isArray(prepared.messages) ? prepared.messages : [];
   const tools = prepared.tools ?? [];
@@ -504,19 +532,25 @@ export function buildWorkerChatPayload({
     ...(!native && prepared.useXmlDecode ? { client_tools: true } : {}),
   };
 
-  const plan = settings.continueSession
-    ? sessionDriver.planTurn({
-        sessionScope,
-        accountHandle,
-        modelId,
-        messages,
-        native,
-        tools,
-        catalogHash,
-        continueSession: true,
-        ttlMs: settings.sessionTtlMs,
-      })
-    : { action: "fresh", tailMessages: messages, anchor: null, parked: null, matchedNode: null };
+  const plan = forceAnchorPlan
+    ? {
+        ...forceAnchorPlan,
+        action: forceAnchorPlan.anchor?.branch ? "fork" : "continue",
+        parked: null,
+      }
+    : settings.continueSession
+      ? sessionDriver.planTurn({
+          sessionScope,
+          accountHandle,
+          modelId,
+          messages,
+          native,
+          tools,
+          catalogHash,
+          continueSession: true,
+          ttlMs: settings.sessionTtlMs,
+        })
+      : { action: "fresh", tailMessages: messages, anchor: null, parked: null, matchedNode: null, matchedDepth: 0, totalKeys: messages.length, missReason: "disabled" };
 
   if (plan.action === "parked_resume" && plan.parked) {
     return {
@@ -590,7 +624,7 @@ export async function dispatchWorkerTurn({
   canonicalVariantFn = null,
   guardStream = null,
 }) {
-  const makePayload = (continueSession) =>
+  const makePayload = (continueSession, forceAnchorPlan = null) =>
     buildWorkerChatPayload({
       account,
       modelId: model.id,
@@ -605,20 +639,69 @@ export async function dispatchWorkerTurn({
       sanitizeSystem,
       sanitizeUser,
       xmlSuffixHeader,
+      forceAnchorPlan,
     });
 
   let built = makePayload(settings.continueSession);
+  if (
+    settings.continueSession &&
+    built.plan?.action === "fresh" &&
+    Array.isArray(prepared.messages) &&
+    prepared.messages.length > 2
+  ) {
+    const matched = built.plan.matchedDepth ?? 0;
+    const total = built.plan.totalKeys ?? prepared.messages.length;
+    const chunks = built.payload?.prefix_chunks?.length ?? 0;
+    process.stderr.write(
+      "[gemini-session] fresh_miss reason=" + (built.plan.missReason ?? "unknown") +
+      " matched=" + matched + "/" + total + " conflict=none prefixChunks=" + chunks + "\n",
+    );
+  }
   let reply = await currentWorker.chat(built.payload, { signal: controller.signal });
 
-  const conflict = await readRetryableSessionConflict(reply);
+  let conflict = await readRetryableSessionConflict(reply);
   if (conflict) {
-    if (built.plan?.matchedNode) {
-      sessionDriver.invalidateNode(built.plan.matchedNode);
-    } else if (built.plan?.anchor?.cid) {
-      sessionDriver.invalidateConversation(built.plan.anchor.cid);
+    const matched = built.plan?.matchedDepth ?? 0;
+    const total = built.plan?.totalKeys ?? (prepared.messages?.length ?? 0);
+    if (conflict === "parked_gone" && built.plan?.action === "parked_resume" && built.plan?.anchor) {
+      const anchorBuilt = makePayload(true, built.plan);
+      const anchorChunks = anchorBuilt.payload?.prefix_chunks?.length ?? 0;
+      process.stderr.write(
+        "[gemini-session] fallback reason=parked_gone_to_anchor matched=" + matched + "/" + total +
+        " conflict=" + conflict + " prefixChunks=" + anchorChunks + "\n",
+      );
+      built = anchorBuilt;
+      reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+      const anchorConflict = await readRetryableSessionConflict(reply);
+      if (anchorConflict) {
+        if (built.plan?.matchedNode) {
+          sessionDriver.invalidateNode(built.plan.matchedNode);
+        } else if (built.plan?.anchor?.cid) {
+          sessionDriver.invalidateConversation(built.plan.anchor.cid);
+        }
+        built = makePayload(false);
+        const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
+        process.stderr.write(
+          "[gemini-session] fallback reason=anchor_conflict_to_fresh matched=" + matched + "/" + total +
+          " conflict=" + anchorConflict + " prefixChunks=" + freshChunks + "\n",
+        );
+        reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+        conflict = anchorConflict;
+      }
+    } else {
+      if (built.plan?.matchedNode) {
+        sessionDriver.invalidateNode(built.plan.matchedNode);
+      } else if (built.plan?.anchor?.cid) {
+        sessionDriver.invalidateConversation(built.plan.anchor.cid);
+      }
+      built = makePayload(false);
+      const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
+      process.stderr.write(
+        "[gemini-session] fallback reason=conflict_to_fresh matched=" + matched + "/" + total +
+        " conflict=" + conflict + " prefixChunks=" + freshChunks + "\n",
+      );
+      reply = await currentWorker.chat(built.payload, { signal: controller.signal });
     }
-    built = makePayload(false);
-    reply = await currentWorker.chat(built.payload, { signal: controller.signal });
   }
 
   if (reply.ok && /text\/event-stream/i.test(reply.headers.get("content-type") ?? "")) {
@@ -630,7 +713,7 @@ export async function dispatchWorkerTurn({
       signal: controller.signal,
       modelAlias,
       onCardFollowUp: async ({ snapshot, approvalText }) => {
-        if (!snapshot?.cid || !snapshot?.rid || !snapshot?.rcid) {
+        if (!snapshot?.cid || !snapshot?.rid) {
           throw new Error("Gemini action card confirmation requires a complete session anchor.");
         }
         // Bare button value only: no prefix chunks, directives, reminders,
@@ -704,6 +787,7 @@ export function interceptSessionAndCards({
     let reply = response;
     let publicId;
     let previousUsage;
+    let turnText = "";
 
     for (let attempt = 0; attempt <= MAX_ACTION_CARD_APPROVALS; attempt += 1) {
       const scanner = createSseScanner();
@@ -712,7 +796,6 @@ export function interceptSessionAndCards({
       let done = false;
       let visible = false;
       let turnSnapshot = null;
-      let turnText = "";
       const toolCallsByIndex = new Map();
       let committed = false;
 

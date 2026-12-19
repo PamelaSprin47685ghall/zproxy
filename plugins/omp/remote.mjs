@@ -6,6 +6,11 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway/server";
 import { coworkFetch } from "@oh-my-pi/pi-ai/providers/cowork-fetch";
+import { tunnelZstdSupported } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
+import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
+import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -94,6 +99,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
   let storage;
   let timer;
   let gateway;
+  let deltaSessions;
   let routing;
   let features;
   let geminiWeb;
@@ -169,6 +175,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       headerTimeoutMs: config.headerTimeoutMs,
       idleTimeoutMs: config.idleTimeoutMs,
     });
+    deltaSessions = new DeltaTunnelSessions();
     gateway = createAuthGatewayRouter({
       storage,
       resolveModel,
@@ -193,7 +200,22 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           turn.options.headers = { ...forwardedHeaders, ...turn.options.headers };
         }
         applyProviderRequestPolicy(turn);
-        const base = turn.options.fetch ?? chooseFetch(turn.model);
+        let base = turn.options.fetch ?? chooseFetch(turn.model);
+        if (
+          config.stencilDeltaTunnel !== false &&
+          tunnelZstdSupported() &&
+          resolveCatalogPolicy(turn.model).supportsDeltaTunnel === true
+        ) {
+          const targetUrl = stencilCloudTunnelUrl(turn.model.baseUrl);
+          if (targetUrl) {
+            const sessionId =
+              turn.options.headers?.["x-session-id"] ??
+              turn.options.headers?.["X-Session-Id"] ??
+              turn.request?.headers?.get?.("x-session-id") ??
+              undefined;
+            base = tunnelFetch(base, { url: targetUrl, ...(sessionId ? { sessionId } : {}) }, deltaSessions);
+          }
+        }
         const custom = features.usesCustomTransport(turn.model);
         turn.options.fetch = async (input, init) => {
           const trace = custom ? traceContext.getStore() : null;
@@ -407,6 +429,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           await routing?.close?.();
           await geminiWeb?.close?.();
           await geminiRemote?.close?.();
+          deltaSessions.close();
           gateway.close();
           await features.close();
           storage.close();
@@ -418,6 +441,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
     await routing?.close?.();
     await geminiWeb?.close?.();
     await geminiRemote?.close?.();
+    deltaSessions?.close();
     gateway?.close();
     await features?.close?.();
     storage?.close();

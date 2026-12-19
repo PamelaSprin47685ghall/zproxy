@@ -24,6 +24,7 @@ export const CONFIG_KEYS = new Set([
   "textDialectProviders",
   "geminiWeb",
   "geminiRemote",
+  "stencilDeltaTunnel",
 ]);
 
 const GEMINI_WEB_KEYS = new Set([
@@ -200,6 +201,9 @@ export function validateConfig(value, base = process.cwd()) {
     if (gr.clientId !== undefined) plain(gr.clientId, 512, "geminiRemote.clientId");
     if (gr.clientSecret !== undefined) plain(gr.clientSecret, 512, "geminiRemote.clientSecret");
     config.geminiRemote = gr;
+  }
+  if (config.stencilDeltaTunnel !== undefined && typeof config.stencilDeltaTunnel !== "boolean") {
+    throw new Error("Invalid stencilDeltaTunnel.");
   }
   return config;
 }

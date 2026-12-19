@@ -22,7 +22,7 @@ import {
   hashNativeWorkerHistory,
   prepareGeminiRemoteRequest,
 } from "./features/gemini-remote/request.mjs";
-import { interceptSessionAndCards } from "./features/gemini-common/session-driver.mjs";
+import { createChannelSessionDriver, dispatchWorkerTurn, interceptSessionAndCards } from "./features/gemini-common/session-driver.mjs";
 
 const ACCESS_A = "ya29.secret-native-access-account-a-0123456789abcdef";
 const REFRESH_A = "1//0g-secret-native-refresh-account-a-fedcba9876543210";
@@ -992,5 +992,174 @@ describe("4-6. Gemini Remote native gateway E2E (streaming, non-streaming, fail-
     }
     expect(call.prompt).toContain("TAIL_MARKER_4C");
     expect(Buffer.byteLength(call.prompt, "utf8")).toBeLessThanOrEqual(600_000);
+  });
+});
+
+
+describe("session-driver prefix-tree regressions (5.1.0)", () => {
+  test("1. empty rcid continuation advances HEAD and matches on next turn", () => {
+    const driver = createChannelSessionDriver();
+    const scope = "acct-empty-rcid";
+    const messages1 = [{ role: "user", content: "Hello empty rcid" }];
+    driver.commitTurn({
+      sessionScope: scope,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: messages1,
+      assistantText: "Reply without rcid",
+      snapshot: { cid: "c_empty", rid: "r_1", rcid: "", context_tokens: 120 },
+      native: true,
+    });
+
+    const plan = driver.planTurn({
+      sessionScope: scope,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [
+        { role: "user", content: "Hello empty rcid" },
+        { role: "assistant", content: "Reply without rcid" },
+        { role: "user", content: "Followup turn" },
+      ],
+      native: true,
+      continueSession: true,
+    });
+    expect(plan.action).toBe("continue");
+    expect(plan.anchor).toMatchObject({ cid: "c_empty", rid: "r_1", rcid: "" });
+    expect(plan.tailMessages).toEqual([{ role: "user", content: "Followup turn" }]);
+  });
+
+  test("2a. parkedTurnId falls back to (cid, rid, rcid) anchor on non-tool followup", () => {
+    const driver = createChannelSessionDriver();
+    const scope = "acct-parked-nontool";
+    const tools = [{ type: "function", function: { name: "read", parameters: { type: "object" } } }];
+    driver.commitTurn({
+      sessionScope: scope,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [{ role: "user", content: "Check file" }],
+      assistantText: "",
+      assistantToolCalls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+      snapshot: { cid: "c_park", rid: "r_park", rcid: "rc_park", parked_turn_id: "pt_1", context_tokens: 200 },
+      native: true,
+      tools,
+    });
+
+    const plan = driver.planTurn({
+      sessionScope: scope,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [
+        { role: "user", content: "Check file" },
+        { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "user", content: "Never mind, answer directly" },
+      ],
+      native: true,
+      tools,
+      continueSession: true,
+    });
+    expect(plan.action).not.toBe("fresh");
+    expect(plan.action).not.toBe("parked_resume");
+    expect(plan.anchor).toMatchObject({ cid: "c_park", rid: "r_park", rcid: "rc_park" });
+  });
+
+  test("2b. parkedTurnId 409 parked_gone retries saved (cid, rid, rcid) anchor before fresh", async () => {
+    const driver = createChannelSessionDriver();
+    const scope = { name: "acct-parked-409" };
+    const tools = [{ type: "function", function: { name: "read", parameters: { type: "object" } } }];
+    driver.commitTurn({
+      sessionScope: scope.name,
+      accountHandle: "h1",
+      modelId: "gemini-4-neon",
+      messages: [{ role: "user", content: "Read config" }],
+      assistantText: "",
+      assistantToolCalls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+      snapshot: { cid: "c_409", rid: "r_409", rcid: "rc_409", parked_turn_id: "pt_gone", context_tokens: 250 },
+      native: true,
+      tools,
+    });
+
+    const seenPayloads = [];
+    const currentWorker = {
+      async chat(payload) {
+        seenPayloads.push(payload);
+        if (payload.parked_turn_id) {
+          return new Response(JSON.stringify({ error: { code: "parked_gone", message: "gone" } }), {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const sse = [
+          'data: {"zproxy_session":{"cid":"c_409","rid":"r_410","rcid":"rc_410","context_tokens":300}}\n\n',
+          'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"Recovered via anchor"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    };
+
+    const { reply } = await dispatchWorkerTurn({
+      currentWorker,
+      controller: new AbortController(),
+      settings: { continueSession: true, sessionTtlMs: 60_000 },
+      scope,
+      model: { id: "gemini-4-neon" },
+      prepared: {
+        messages: [
+          { role: "user", content: "Read config" },
+          { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "call_1", name: "read", content: "ok" },
+        ],
+        tools,
+        useXmlDecode: false,
+      },
+      account: { handle: "h1" },
+      handleId: "h1",
+      sessionDriver: driver,
+      native: true,
+    });
+
+    expect(reply.status).toBe(200);
+    const body = await reply.text();
+    expect(body).toContain("Recovered via anchor");
+    expect(seenPayloads).toHaveLength(2);
+    expect(seenPayloads[0].parked_turn_id).toBe("pt_gone");
+    expect(seenPayloads[1].parked_turn_id).toBeUndefined();
+    expect(seenPayloads[1].session_anchor).toMatchObject({ cid: "c_409", rid: "r_409", rcid: "rc_409" });
+  });
+
+  test("3. trailing action_card retry preserves attempt-0 streamed turnText in commitSession", async () => {
+    const attempt0Sse = [
+      'data: {"zproxy_session":{"cid":"c_card","rid":"r_card0","rcid":""}}\n\n',
+      'data: {"id":"cmpl-card","choices":[{"index":0,"delta":{"content":"First half. "},"finish_reason":null}]}\n\n',
+      'data: {"id":"cmpl-card","choices":[{"index":0,"delta":{"action_card":"approve"},"finish_reason":null}]}\n\n',
+      'data: {"id":"cmpl-card","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const attempt1Sse = [
+      'data: {"zproxy_session":{"cid":"c_card","rid":"r_card1","rcid":"rc_card1"}}\n\n',
+      'data: {"id":"cmpl-card","choices":[{"index":0,"delta":{"content":"Second half."},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+
+    let capturedText = "";
+    let followUpSeen = null;
+    const { response } = interceptSessionAndCards({
+      response: new Response(attempt0Sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      signal: new AbortController().signal,
+      onCardFollowUp: async ({ snapshot, approvalText }) => {
+        followUpSeen = { snapshot, approvalText };
+        return new Response(attempt1Sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+      onSessionSnapshot: async (_snapshot, captured) => {
+        capturedText = captured.text;
+      },
+    });
+
+    await response.text();
+    expect(followUpSeen).not.toBeNull();
+    expect(followUpSeen.snapshot.cid).toBe("c_card");
+    expect(followUpSeen.snapshot.rid).toBe("r_card0");
+    expect(capturedText).toContain("First half. ");
+    expect(capturedText).toContain("Second half.");
   });
 });

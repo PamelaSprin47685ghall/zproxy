@@ -155,12 +155,12 @@ module Session =
                 use request = new HttpRequestMessage(HttpMethod(method), uri)
                 if not hasEnd || List.exists (fun (name: string, _) -> name.StartsWith("content-", StringComparison.OrdinalIgnoreCase)) headers then
                     request.Content <- new StreamContent(new Flow.BorrowedStream(state.Body))
-                HttpUtils.addRequestHeaders request headers
+                HttpUtils.addTunnelRequestHeaders request headers
                 let! reply = upstream.Value request state.Token
                 use response = reply.Response
                 do! tunnel.SendAsync(
                     Frame.ResponseHeaders(state.Id, int response.StatusCode, HttpUtils.protocolByte response.Version,
-                                          HttpUtils.responseHeaders response, reply.Metadata, false), state.Token)
+                                          HttpUtils.tunnelResponseHeaders response, reply.Metadata, false), state.Token)
                 let! body = response.Content.ReadAsStreamAsync(state.Token)
                 do! sendBody state body
                 closeStream state.Id None false
@@ -205,7 +205,7 @@ module Session =
                     let response = new HttpResponseMessage(enum<HttpStatusCode> status)
                     response.Version <- HttpUtils.protocolVersion version
                     response.Content <- new StreamContent(state.Body)
-                    HttpUtils.addResponseHeaders response headers
+                    HttpUtils.addTunnelResponseHeaders response headers
                     if hasEnd then state.Body.Finish(None)
                     if not (state.Headers.TrySetResult({ Response = response; Metadata = metadata })) then response.Dispose()
             | Frame.Data(id, bytes, hasEnd) ->
@@ -308,7 +308,7 @@ module Session =
                         closeStream id (Some (OperationCanceledException(callerToken))) true)
                     do! tunnel.SendAsync(
                         Frame.OpenRequest(id, request.Method.Method, path,
-                                          HttpUtils.requestHeaders request, hasEnd), wait.Token)
+                                          HttpUtils.tunnelRequestHeaders request, hasEnd), wait.Token)
                     state.OpenQueued <- true
                     // Cancellation can run between enqueueing Open and marking it queued.
                     if state.IsClosed && state.TryNotifyCancel() then

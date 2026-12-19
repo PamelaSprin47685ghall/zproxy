@@ -75,6 +75,41 @@ module HttpUtils =
             if not (response.Headers.TryAddWithoutValidation(name, value)) then
                 response.Content.Headers.TryAddWithoutValidation(name, value) |> ignore
 
+    let private isDeltaHeader (name: string) =
+        name.StartsWith("x-zproxy-delta-", StringComparison.OrdinalIgnoreCase)
+
+    let safeTunnelRequestHeaders headers =
+        filterHeaders headers |> List.filter (fun (name, _) -> isDeltaHeader name || not (isDeniedRequestHeader name))
+
+    let safeTunnelResponseHeaders headers =
+        filterHeaders headers |> List.filter (fun (name, _) -> isDeltaHeader name || not (isDeniedResponseHeader name))
+
+    let tunnelRequestHeaders (request: HttpRequestMessage) =
+        [ for header in request.Headers do
+              for value in header.Value do yield header.Key, value
+          if request.Content <> null then
+              for header in request.Content.Headers do
+                  for value in header.Value do yield header.Key, value ]
+        |> safeTunnelRequestHeaders
+
+    let tunnelResponseHeaders (response: HttpResponseMessage) =
+        [ for header in response.Headers do
+              for value in header.Value do yield header.Key, value
+          for header in response.Content.Headers do
+              for value in header.Value do yield header.Key, value ]
+        |> safeTunnelResponseHeaders
+
+    let addTunnelRequestHeaders (request: HttpRequestMessage) headers =
+        for name, value in safeTunnelRequestHeaders headers do
+            if not (request.Headers.TryAddWithoutValidation(name, value)) then
+                if request.Content <> null then
+                    request.Content.Headers.TryAddWithoutValidation(name, value) |> ignore
+
+    let addTunnelResponseHeaders (response: HttpResponseMessage) headers =
+        for name, value in safeTunnelResponseHeaders headers do
+            if not (response.Headers.TryAddWithoutValidation(name, value)) then
+                response.Content.Headers.TryAddWithoutValidation(name, value) |> ignore
+
     let protocolByte (version: Version) = byte (max 1 (min 3 version.Major))
 
     let protocolVersion value =

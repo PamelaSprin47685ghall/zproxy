@@ -170,8 +170,9 @@ module Client =
            || (options.Server.AbsolutePath <> "/" && options.Server.AbsolutePath <> "/tunnel") then
             invalidArg "options" "The tunnel server must name an HTTP authority or /tunnel endpoint."
         use connection = new ConnectionOwner(options, ct)
+        use deltaStore = new Delta.AnchorStore()
         let send request token = task {
-            let! reply = connection.SendAsync request token
+            let! reply = Delta.wrapClient deltaStore Delta.DefaultMinKeepBytes connection.SendAsync request token
             return! Plugins.decode decoders request reply token
         }
         let handler = Plugins.compose plugins send

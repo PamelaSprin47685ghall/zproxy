@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Version>5.0.6</Version>
+    <Version>5.1.0</Version>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -21,6 +21,7 @@
     <Compile Include="Plugins.fs" />
     <Compile Include="Options.fs" />
     <Compile Include="HttpUtils.fs" />
+    <Compile Include="Delta.fs" />
     <Compile Include="OmpMetadata.fs" />
     <Compile Include="Flow.fs" />
     <Compile Include="Zstd.fs" />
@@ -44,6 +45,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
   <!-- The status page is built by scripts/build-status-page.py and committed.
