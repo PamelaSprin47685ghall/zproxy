@@ -2,6 +2,7 @@ namespace ZProxy.Tests
 
 open System
 open System.Collections.Generic
+open System.IO
 open System.Net
 open System.Net.Http
 open System.Text
@@ -250,4 +251,74 @@ module DeltaTests =
         let! reply = Delta.wrapClient store Delta.DefaultMinKeepBytes sendOnce req CancellationToken.None
         use _ = reply.Response
         Assert.True(sawNoDelta)
+    }
+
+    [<Fact>]
+    let ``full Client-Server tunnel roundtrip with 2-turn delta succeeds`` () = task {
+        use cts = new CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+        let ct = cts.Token
+        let dir = Path.Combine(Path.GetTempPath(), "zproxy-delta-e2e-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(dir) |> ignore
+        try
+            let userUuid =
+                use users = new Users.Store(dir)
+                let created = users.Create("delta-tester")
+                created.Uuid
+            let freePort () =
+                use l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0)
+                l.Start()
+                (l.LocalEndpoint :?> IPEndPoint).Port
+            let serverPort = freePort ()
+            let webPort = freePort ()
+            let clientPort = freePort ()
+
+            let receivedBodies = ResizeArray<string>()
+            let handler: RemoteHandler = fun _ req token -> task {
+                let! text = req.Content.ReadAsStringAsync(token)
+                receivedBodies.Add(text)
+                let resp = new HttpResponseMessage(HttpStatusCode.OK)
+                resp.Content <- new StringContent(text, Encoding.UTF8, "application/json")
+                return ({ Response = resp; Metadata = Contracts.identity("ok", false) }: Contracts.RemoteReply)
+            }
+            let serverOpts: Options.ServerOptions =
+                { Listen = IPEndPoint(IPAddress.Loopback, serverPort)
+                  WebListen = IPEndPoint(IPAddress.Loopback, webPort)
+                  Gateway = None
+                  GatewayToken = None
+                  DataDirectory = dir
+                  AdminPassword = "test-admin-password"
+                  Limits = Options.defaults
+                  HandshakeTimeout = TimeSpan.FromSeconds(5.0)
+                  MaxTunnels = 8
+                  MaxUserTunnels = 4
+                  Omp = None }
+            let clientOpts: Options.ClientOptions =
+                { Listen = IPEndPoint(IPAddress.Loopback, clientPort)
+                  Server = Uri($"http://127.0.0.1:{serverPort}")
+                  UserUuid = userUuid
+                  Limits = Options.defaults
+                  ConnectTimeout = TimeSpan.FromSeconds(5.0)
+                  Omp = None }
+
+            let serverTask = Server.runWithHandler serverOpts handler ct
+            let clientTask = Client.runWithDecoders clientOpts [] [] ct
+            do! Task.Delay(300, ct)
+
+            use http = new HttpClient()
+            let pad = String('Z', 2048)
+            for turn in [ 1; 2 ] do
+                let payload = pad + sprintf "|turn=%d" turn
+                use req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{clientPort}/v1/chat/completions")
+                req.Headers.TryAddWithoutValidation("x-session-id", "e2e-delta-sid") |> ignore
+                req.Content <- new StringContent(payload, Encoding.UTF8, "application/json")
+                use! resp = http.SendAsync(req, ct)
+                let! body = resp.Content.ReadAsStringAsync(ct)
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode)
+                Assert.Equal(payload, body)
+
+            Assert.Equal(2, receivedBodies.Count)
+            cts.Cancel()
+            try let! _ = Task.WhenAll(serverTask, clientTask) in () with _ -> ()
+        finally
+            try Directory.Delete(dir, true) with _ -> ()
     }

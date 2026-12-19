@@ -262,7 +262,7 @@ module Delta =
                             try
                                 let prefix = fullBody.AsSpan().CommonPrefixLength(prevBytes.AsSpan())
                                 if prefix >= minKeepBytes then
-                                    prefix, prevSeq + 1L, Some(sprintf "%d:%s" prevSeq prevSum)
+                                    prefix, prevSeq + 1L, Some($"{prevSeq}:{prevSum}")
                                 else
                                     0, prevSeq + 1L, None
                             finally
@@ -349,7 +349,7 @@ module Delta =
                                 let mutable valid = false
                                 let full = Array.zeroCreate<byte> fullLen
                                 try
-                                    let actualBase = sprintf "%d:%s" prevSeq prevSum
+                                    let actualBase = $"{prevSeq}:{prevSum}"
                                     if actualBase = expectedBase && keep <= prevBytes.Length then
                                         Buffer.BlockCopy(prevBytes, 0, full, 0, keep)
                                         Buffer.BlockCopy(tailBytes, 0, full, keep, tailBytes.Length)
