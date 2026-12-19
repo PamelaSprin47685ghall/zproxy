@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
@@ -225,5 +227,202 @@ func TestPrefixChunkHeaderMatchesJsDefault(t *testing.T) {
 	jsHeader := strings.ReplaceAll(string(m[1]), `\n`, "\n")
 	if jsHeader != prefixChunkHeader {
 		t.Fatalf("JS chunk header %q does not match Go prefixChunkHeader %q", jsHeader, prefixChunkHeader)
+	}
+}
+
+func TestPrefixChunksEarlyAbortOnFirstFrameAndChainEmptyRCID(t *testing.T) {
+	var mu sync.Mutex
+	var chunkParams []proto.ChatQueryParams
+	var finalParams []proto.ChatQueryParams
+	var chunkDoneChs []chan struct{}
+
+	fake := &fakeChunkNativeClient{
+		fakeRobinClient: fakeRobinClient{
+			email: "early-abort@example.com",
+			tier:  "pro",
+			models: []advertisedModel{{
+				ID:             "gemini-4-neon",
+				ModeVariantID:  "v-neon",
+				ModeCategory:   3,
+				ThinkingLevels: []string{"low", "high"},
+			}},
+		},
+		onStream: func(params proto.ChatQueryParams) (*streamFinal, error) {
+			return nil, fmt.Errorf("unexpected StreamQuery: %+v", params)
+		},
+		onNative: func(params proto.ChatQueryParams, tools []nativeToolSpec) (*nativeTurnSession, error) {
+			sess := newNativeTurnSession(context.Background())
+			if params.SkipThinking {
+				mu.Lock()
+				chunkParams = append(chunkParams, params)
+				idx := len(chunkParams)
+				chunkDoneChs = append(chunkDoneChs, sess.done)
+				mu.Unlock()
+				go func() {
+					defer close(sess.done)
+					defer close(sess.events)
+					defer sess.markClosed()
+					cid := params.ConversationID
+					if cid == "" {
+						cid = "c_early_chain"
+					}
+					rid := fmt.Sprintf("r_early_%d", idx)
+					// First frame populates CID and RID only (empty RCID), then stalls
+					// until turn.markClosed() cancels sess.ctx. Never emits "done".
+					sess.setSnapshot(conversationSnapshot{CID: cid, RID: rid})
+					<-sess.ctx.Done()
+				}()
+				return sess, nil
+			}
+			mu.Lock()
+			finalParams = append(finalParams, params)
+			mu.Unlock()
+			go func() {
+				defer close(sess.done)
+				defer close(sess.events)
+				defer sess.markClosed()
+				sess.emit(nativeEvent{Kind: "text", Delta: "EARLY_ABORT_OK"})
+				sess.emit(nativeEvent{
+					Kind: "done",
+					Final: &streamFinal{
+						ConversationID: params.ConversationID,
+						RequestID:      "r_final_early",
+						ResponseID:     "rc_final_early",
+						Text:           "EARLY_ABORT_OK",
+						TreeCompleted:  true,
+					},
+				})
+			}()
+			return sess, nil
+		},
+	}
+
+	w := newWorker(func(creds accountCredentials) (robinClient, error) { return fake, nil })
+	defer w.closeAll()
+	srv := httptest.NewServer(http.HandlerFunc(w.handleChat))
+	defer srv.Close()
+
+	reqBody := map[string]any{
+		"account":       map[string]any{"handle": "early-abort@example.com", "accessToken": "tok", "saveHistory": false},
+		"model":         "gemini-4-neon",
+		"native_tools":  true,
+		"prefix_chunks": []string{"first-chunk", "second-chunk"},
+		"prompt":        "recall both",
+		"tools": []map[string]any{{"type": "function", "function": map[string]any{"name": "read", "parameters": map[string]any{"type": "object"}}}},
+	}
+	raw, _ := json.Marshal(reqBody)
+	resp, err := http.Post(srv.URL+"/chat", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("POST /chat: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var out bytes.Buffer
+	_, _ = out.ReadFrom(resp.Body)
+	if !strings.Contains(out.String(), "EARLY_ABORT_OK") {
+		t.Fatalf("expected EARLY_ABORT_OK, got: %s", out.String())
+	}
+
+	fake.mu.Lock()
+	aborts := append([][2]string(nil), fake.abortCalls...)
+	fake.mu.Unlock()
+	if len(aborts) != 2 {
+		t.Fatalf("expected 2 AbortGeneration calls, got %v", aborts)
+	}
+	if aborts[0] != [2]string{"c_early_chain", "r_early_1"} || aborts[1] != [2]string{"c_early_chain", "r_early_2"} {
+		t.Fatalf("unexpected AbortGeneration calls: %v", aborts)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(chunkParams) != 2 {
+		t.Fatalf("expected 2 chunk calls, got %d", len(chunkParams))
+	}
+	if chunkParams[0].ConversationID != "" || chunkParams[0].ParentRequestID != "" || chunkParams[0].ParentResponseID != "" {
+		t.Fatalf("chunk 0 should start fresh, got (%q,%q,%q)", chunkParams[0].ConversationID, chunkParams[0].ParentRequestID, chunkParams[0].ParentResponseID)
+	}
+	if chunkParams[1].ConversationID != "c_early_chain" || chunkParams[1].ParentRequestID != "r_early_1" || chunkParams[1].ParentResponseID != "" {
+		t.Fatalf("chunk 1 should chain onto (c_early_chain, r_early_1, <empty><empty>), got (%q,%q,%q)",
+			chunkParams[1].ConversationID, chunkParams[1].ParentRequestID, chunkParams[1].ParentResponseID)
+	}
+	if len(finalParams) != 1 {
+		t.Fatalf("expected 1 final turn, got %d", len(finalParams))
+	}
+	if finalParams[0].ConversationID != "c_early_chain" || finalParams[0].ParentRequestID != "r_early_2" || finalParams[0].ParentResponseID != "" {
+		t.Fatalf("final turn should chain onto (c_early_chain, r_early_2, <empty><empty>), got (%q,%q,%q)",
+			finalParams[0].ConversationID, finalParams[0].ParentRequestID, finalParams[0].ParentResponseID)
+	}
+	for i, ch := range chunkDoneChs {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("chunk %d goroutine did not exit after markClosed()", i)
+		}
+	}
+}
+
+func TestPrefixChunkEarlyAbortFailureFallsBackToTerminalCompletion(t *testing.T) {
+	abortAttempted := make(chan struct{}, 1)
+	fake := &fakeChunkNativeClient{
+		fakeRobinClient: fakeRobinClient{
+			email: "fallback@example.com",
+			tier:  "pro",
+			abortHandler: func(ctx context.Context, cid, rid string) error {
+				select {
+				case abortAttempted <- struct{}{}:
+				default:
+				}
+				return errors.New("simulated abort RPC failure")
+			},
+		},
+		onNative: func(params proto.ChatQueryParams, tools []nativeToolSpec) (*nativeTurnSession, error) {
+			sess := newNativeTurnSession(context.Background())
+			go func() {
+				defer close(sess.done)
+				defer close(sess.events)
+				defer sess.markClosed()
+				sess.setSnapshot(conversationSnapshot{CID: "c_fb", RID: "r_fb"})
+				select {
+				case <-abortAttempted:
+				case <-sess.ctx.Done():
+					return
+				}
+				sess.setSnapshot(conversationSnapshot{CID: "c_fb", RID: "r_fb", RCID: "rc_fb"})
+				sess.emit(nativeEvent{
+					Kind: "done",
+					Final: &streamFinal{
+						ConversationID: "c_fb",
+						RequestID:      "r_fb",
+						ResponseID:     "rc_fb",
+						Text:           ".",
+						TreeCompleted:  true,
+					},
+				})
+			}()
+			return sess, nil
+		},
+	}
+
+	model := advertisedModel{ID: "gemini-4-neon", ModeVariantID: "v-neon", ModeCategory: 3}
+	snap, _, err := ingestPrefixChunks(context.Background(), fake, model, false, conversationSnapshot{}, []string{"fallback-payload"})
+	if err != nil {
+		t.Fatalf("expected fallback completion to succeed, got err: %v", err)
+	}
+	if snap.CID != "c_fb" || snap.RID != "r_fb" || snap.RCID != "rc_fb" {
+		t.Fatalf("unexpected fallback snapshot: %+v", snap)
+	}
+	fake.mu.Lock()
+	aborts := append([][2]string(nil), fake.abortCalls...)
+	fake.mu.Unlock()
+	if len(aborts) != 1 || aborts[0] != [2]string{"c_fb", "r_fb"} {
+		t.Fatalf("expected 1 failed AbortGeneration attempt for (c_fb, r_fb), got %v", aborts)
+	}
+}
+
+func TestPrefixChunkHeaderContainsNoOmpToken(t *testing.T) {
+	if strings.Contains(strings.ToLower(prefixChunkHeader), "omp") {
+		t.Fatalf("prefixChunkHeader must not contain forbidden substring: %q", prefixChunkHeader)
 	}
 }

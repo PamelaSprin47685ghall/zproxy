@@ -4,20 +4,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/sam/gemini-remote-linux/internal/proto"
 )
 
 const prefixChunkHeader = "[History context chunk — record silently without answering. Reply with a single ASCII period `.` and nothing else.]\n"
 
+// prefixChunkAbortTimeout bounds the early AbortGeneration RPC issued as soon
+// as a prefix chunk receives its first (CID, RID) frame.
+var prefixChunkAbortTimeout = nativeSteerAbortTimeout
+
 // ingestPrefixChunks streams JS-prechunked prefix blocks sequentially into
 // Robin with SkipThinking=true and AgentTask=true (toolless local target).
-// Each chunk uses the full native AgentTask turn path (including the
-// ExecuteRemoteTools bidi session) so Robin completes the AgentTask turn and
-// emits a ResponseID; StreamQuery without bidi only returns CID/RID and leaves
-// the snapshot incomplete. Chunks chain onto the preceding turn's
-// (CID, RID, RCID) so the final active turn sees the entire context inline.
+// As soon as each chunk receives its first (CID, RID) frame on ProcessQuery,
+// runNativePrefixChunk issues AbortGeneration(CID, RID) and closes the turn
+// immediately so Robin persists the user chunk without spending generation time
+// producing `.`. Chunks chain onto the preceding turn's (CID, RID, RCID) where
+// RCID may be empty after an early abort; if AbortGeneration fails or times
+// out, runNativePrefixChunk falls back seamlessly to waiting for normal `.`
+// terminal completion.
 func ingestPrefixChunks(
 	ctx context.Context,
 	client robinClient,
@@ -49,7 +57,7 @@ func ingestPrefixChunks(
 		if err != nil {
 			return snap, totalTokens, fmt.Errorf("gemini-remote prefix chunk %d ingestion failed: %w", i, err)
 		}
-		if final == nil || final.ConversationID == "" || final.RequestID == "" || final.ResponseID == "" {
+		if final == nil || final.ConversationID == "" || final.RequestID == "" {
 			return snap, totalTokens, fmt.Errorf(
 				"gemini-remote prefix chunk %d returned incomplete conversation snapshot (cid=%q rid=%q rcid=%q)",
 				i,
@@ -75,9 +83,11 @@ func snapshotField(final *streamFinal, field func(*streamFinal) string) string {
 }
 
 // runNativePrefixChunk executes one toolless AgentTask turn through the full
-// native session (with ExecuteRemoteTools bidi) and waits for its terminal
-// event or error. It never surfaces tool calls: with nil tools every Robin
-// function call is answered internally.
+// native session (with ExecuteRemoteTools bidi). On the first frame carrying
+// both ConversationID and RequestID, it calls AbortGeneration(CID, RID) and
+// closes the turn immediately; if AbortGeneration fails or times out, it falls
+// back to waiting for the turn's normal terminal event. It never surfaces tool
+// calls: with nil tools every Robin function call is answered internally.
 func runNativePrefixChunk(ctx context.Context, client robinClient, params proto.ChatQueryParams) (*streamFinal, error) {
 	turn, err := client.StartNativeTurn(ctx, params, nil)
 	if err != nil {
@@ -85,10 +95,41 @@ func runNativePrefixChunk(ctx context.Context, client robinClient, params proto.
 	}
 	defer turn.markClosed()
 
+	startedAt := time.Now()
+	idsReady := turn.idsReady
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-idsReady:
+			idsReady = nil
+			snap := turn.snapshotState()
+			if snap.CID != "" && snap.RID != "" {
+				firstFrameDur := time.Since(startedAt)
+				abortCtx, abortCancel := context.WithTimeout(ctx, prefixChunkAbortTimeout)
+				t0 := time.Now()
+				abortErr := client.AbortGeneration(abortCtx, snap.CID, snap.RID)
+				abortDur := time.Since(t0)
+				abortCancel()
+				if abortErr == nil {
+					fmt.Fprintf(os.Stderr,
+						"zproxy-gemini-remote: prefix-chunk early-abort ok cid=%s rid=%s rcid=%q firstFrameMs=%d abortMs=%d\n",
+						snap.CID, snap.RID, snap.RCID, firstFrameDur.Milliseconds(), abortDur.Milliseconds())
+					turn.markClosed()
+					return &streamFinal{
+						ConversationID: snap.CID,
+						RequestID:      snap.RID,
+						ResponseID:     snap.RCID,
+						Terminal:       true,
+					}, nil
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				fmt.Fprintf(os.Stderr,
+					"zproxy-gemini-remote: prefix-chunk early-abort failed, falling back to terminal completion cid=%s rid=%s firstFrameMs=%d abortMs=%d err=%v\n",
+					snap.CID, snap.RID, firstFrameDur.Milliseconds(), abortDur.Milliseconds(), abortErr)
+			}
 		case ev, ok := <-turn.events:
 			if !ok {
 				snap := turn.snapshotState()

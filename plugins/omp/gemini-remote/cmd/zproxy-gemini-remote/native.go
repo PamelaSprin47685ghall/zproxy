@@ -94,11 +94,13 @@ type nativeTurnSession struct {
 	results          chan []nativeToolResult
 	resultsDelivered chan struct{}
 	tracksDelivery   bool
+	idsReady         chan struct{}
 	done             chan struct{}
 
-	mu        sync.Mutex
-	closed    bool
-	expiresAt time.Time
+	mu             sync.Mutex
+	closed         bool
+	idsReadyClosed bool
+	expiresAt      time.Time
 	snapshot  conversationSnapshot
 	onClose   func()
 	diag      nativeTurnDiag
@@ -140,6 +142,7 @@ func newNativeTurnSession(parent context.Context) *nativeTurnSession {
 		events:           make(chan nativeEvent, 8),
 		results:          make(chan []nativeToolResult),
 		resultsDelivered: make(chan struct{}, 1),
+		idsReady:         make(chan struct{}),
 		done:             make(chan struct{}),
 	}
 }
@@ -195,6 +198,12 @@ func (s *nativeTurnSession) setSnapshot(snap conversationSnapshot) {
 	}
 	if snap.RCID != "" {
 		s.snapshot.RCID = snap.RCID
+	}
+	if !s.idsReadyClosed && s.snapshot.CID != "" && s.snapshot.RID != "" {
+		s.idsReadyClosed = true
+		if s.idsReady != nil {
+			close(s.idsReady)
+		}
 	}
 	s.mu.Unlock()
 }
