@@ -43,6 +43,7 @@ const (
 	pathListConversations   = "/assistant.mobile.robin.RobinService/ListConversations"
 	pathDeleteConversation  = "/assistant.mobile.robin.RobinService/DeleteConversation"
 	pathProcessQuery        = "/assistant.mobile.robin.RobinService/ProcessQuery"
+	pathAbortGeneration     = "/assistant.mobile.robin.RobinService/AbortGeneration"
 	pathExecuteRemoteTools  = "/assistant.mobile.robin.notify.GeminiNotifyService/ExecuteRemoteTools"
 )
 
@@ -613,6 +614,7 @@ type robinClient interface {
 	UploadAttachment(ctx context.Context, att fileAttachment) (proto.ChatAttachment, error)
 	StreamQuery(ctx context.Context, params proto.ChatQueryParams, emit func(streamEvent) error) (*streamFinal, error)
 	StartNativeTurn(ctx context.Context, params proto.ChatQueryParams, tools []nativeToolSpec) (*nativeTurnSession, error)
+	AbortGeneration(ctx context.Context, cid, rid string) error
 	DeleteConversation(ctx context.Context, cid string) error
 	CloseIdleConnections()
 }
@@ -1324,6 +1326,15 @@ func (c *realRobinClient) UploadAttachment(ctx context.Context, att fileAttachme
 		FileSource: 1, // standard user attachment
 		Name:       fileName,
 	}, nil
+}
+
+func (c *realRobinClient) AbortGeneration(ctx context.Context, cid, rid string) error {
+	if strings.TrimSpace(cid) == "" || strings.TrimSpace(rid) == "" {
+		return nil
+	}
+	reqBytes := proto.EncodeAbortGenerationRequest(c.chatMetadata(), cid, rid)
+	_, err := c.invokeUnary(ctx, pathAbortGeneration, reqBytes)
+	return err
 }
 
 func (c *realRobinClient) DeleteConversation(ctx context.Context, cid string) error {

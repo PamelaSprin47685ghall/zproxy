@@ -49,7 +49,7 @@ func (a *sessionAnchor) snapshot() conversationSnapshot {
 }
 
 func (a *sessionAnchor) valid() bool {
-	return a != nil && a.CID != "" && a.RID != "" && a.RCID != ""
+	return a != nil && a.CID != "" && a.RID != ""
 }
 
 type parkedEntry struct {

@@ -35,10 +35,14 @@ const (
 
 var bidiProactiveRetryBase = 300 * time.Millisecond
 
-// Short delay after delivering the last tool result of a parked turn before
-// interrupting the in-flight upstream turn and sending a trailing steer
-// as a continuation prompt on the same conversation.
-var nativeSteerInterruptDelay = 300 * time.Millisecond
+// Timeout for the unary RobinService/AbortGeneration RPC issued before
+// delivering the last tool result of a parked turn when a trailing user steer
+// is present. Calling AbortGeneration strictly before writing tool_result
+// ("negative-ms" ordering) marks the turn abort-pending on Robin before the
+// tool result arrives, so Robin commits the tool result and closes the turn
+// cleanly without racing into another tool dispatch or recording a device
+// disconnect.
+var nativeSteerAbortTimeout = 3 * time.Second
 
 // nativeToolSpec is one client-declared OpenAI function tool mapped onto the
 // virtual MCP server "omp" advertised to Robin's desktop agent loop.
@@ -856,12 +860,46 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		}
 		timer := time.NewTimer(defaultNativeParkTTL)
 		defer timer.Stop()
-		select {
-		case <-sess.ctx.Done():
-			return sess.ctx.Err()
-		case <-timer.C:
-			return errors.New("native tool turn expired while waiting for client tool results")
-		case results := <-sess.results:
+		for {
+			select {
+			case <-sess.ctx.Done():
+				return sess.ctx.Err()
+			case <-timer.C:
+				return errors.New("native tool turn expired while waiting for client tool results")
+			case item := <-pqCh:
+				if item.err != nil {
+					pqEndStatus = item.status
+					pqEndMsg = item.msg
+					pqEndErr = item.err.Error()
+					if sess.ctx.Err() != nil {
+						return sess.ctx.Err()
+					}
+					return item.err
+				}
+				receivedAny = true
+				pqFrames++
+				for _, ch := range item.chunks {
+					pqChunks++
+					if ch.CompletenessState != 0 {
+						lastCompleteness = ch.CompletenessState
+					}
+					if ch.ConversationID != "" {
+						final.ConversationID = ch.ConversationID
+					}
+					if ch.RequestID != "" {
+						final.RequestID = ch.RequestID
+					}
+					if ch.ResponseID != "" {
+						final.ResponseID = ch.ResponseID
+					}
+					if ch.TreeCompleted {
+						final.TreeCompleted = true
+					}
+					if final.ConversationID != "" || final.RequestID != "" || final.ResponseID != "" {
+						sess.setSnapshot(conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID})
+					}
+				}
+			case results := <-sess.results:
 			responses, err := fillNativeBatchResponses(frames, calls, results)
 			if err != nil {
 				return err
@@ -874,8 +912,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 					return err
 				}
 			}
-			sess.markResultsDelivered()
-			return nil
+				sess.markResultsDelivered()
+				return nil
+			}
 		}
 	}
 	defer func() {
@@ -1729,16 +1768,18 @@ func (w *worker) consumeNativeTurn(
 	}
 }
 
-// interruptParkedTurnForSteer waits until the last tool result of a parked
-// native turn has been delivered upstream, waits a short delay so upstream
-// commits the tool results, and then interrupts the in-flight turn (or uses
-// its natural completion if it finishes before the delay elapses) so the
-// caller can send the trailing user steer as a continuation prompt.
+// interruptParkedTurnForSteer aborts an in-flight parked native turn before
+// delivering its last tool results ("negative-ms" ordering), waits for the
+// tool results to be written onto ExecuteRemoteTools so Robin commits them
+// into conversation history, and then closes the parked turn immediately so
+// the caller can send the trailing user steer as a continuation prompt on
+// the same conversation.
 func (w *worker) interruptParkedTurnForSteer(
 	ctx context.Context,
+	client robinClient,
 	turn *nativeTurnSession,
-	delay time.Duration,
-) (conversationSnapshot, bool, error) {
+	results []nativeToolResult,
+) (conversationSnapshot, time.Duration, error, error) {
 	closeAndWait := func() {
 		w.sessions.deleteByParked(turn)
 		turn.markClosed()
@@ -1772,94 +1813,65 @@ func (w *worker) interruptParkedTurnForSteer(
 		}
 		return base
 	}
-
-	if err := turn.waitResultsDelivered(ctx); err != nil {
-		closeAndWait()
-		return conversationSnapshot{}, false, err
-	}
-
-	var (
-		timer  *time.Timer
-		timerC <-chan time.Time
-	)
-	if delay > 0 {
-		timer = time.NewTimer(delay)
-		timerC = timer.C
-		defer func() {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+	drainFinal := func() *streamFinal {
+		var final *streamFinal
+		for {
+			select {
+			case ev, ok := <-turn.events:
+				if !ok {
+					return final
 				}
-			}
-		}()
-	} else {
-		ch := make(chan time.Time, 1)
-		ch <- time.Now()
-		timerC = ch
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			closeAndWait()
-			return conversationSnapshot{}, false, ctx.Err()
-
-		case <-turn.done:
-			var final *streamFinal
-			for {
-				select {
-				case ev, ok := <-turn.events:
-					if !ok {
-						goto drained
-					}
-					switch ev.Kind {
-					case "done":
-						final = ev.Final
-					case "error":
-						closeAndWait()
-						if ev.Err != nil {
-							return conversationSnapshot{}, false, ev.Err
-						}
-						return conversationSnapshot{}, false, errors.New("native parked turn failed before steer continuation")
-					}
-				default:
-					goto drained
+				if ev.Kind == "done" {
+					final = ev.Final
 				}
+			default:
+				return final
 			}
-		drained:
-			snap := mergeSnap(conversationSnapshot{}, final)
-			closeAndWait()
-			return snap, false, nil
-
-		case ev, ok := <-turn.events:
-			if !ok {
-				snap := mergeSnap(conversationSnapshot{}, nil)
-				closeAndWait()
-				return snap, false, nil
-			}
-			switch ev.Kind {
-			case "done":
-				snap := mergeSnap(conversationSnapshot{}, ev.Final)
-				closeAndWait()
-				return snap, false, nil
-			case "error":
-				closeAndWait()
-				if ev.Err != nil {
-					return conversationSnapshot{}, false, ev.Err
-				}
-				return conversationSnapshot{}, false, errors.New("native parked turn failed before steer continuation")
-			case "thought", "text", "tool_calls":
-				// Discard pre-interrupt deltas while waiting for the short delay or natural finish.
-			}
-
-		case <-timerC:
-			snap := turn.snapshotState()
-			closeAndWait()
-			snap = mergeSnap(snap, nil)
-			return snap, true, nil
 		}
 	}
+
+	// Step 1 (negative-ms): mark the parked turn abort-pending on Robin
+	// BEFORE writing tool_results so Robin commits the tool results and ends
+	// the turn cleanly without racing into a new tool dispatch or recording a
+	// device disconnect.
+	snap0 := turn.snapshotState()
+	var (
+		abortDur time.Duration
+		abortErr error
+	)
+	if client != nil && snap0.CID != "" && snap0.RID != "" {
+		t0 := time.Now()
+		abortCtx, abortCancel := context.WithTimeout(ctx, nativeSteerAbortTimeout)
+		abortErr = client.AbortGeneration(abortCtx, snap0.CID, snap0.RID)
+		abortCancel()
+		abortDur = time.Since(t0)
+		if ctx.Err() != nil {
+			closeAndWait()
+			return conversationSnapshot{}, abortDur, abortErr, ctx.Err()
+		}
+	}
+
+	// Step 2: deliver the final tool results to the still-open bidi stream.
+	if !turn.submitResults(results) {
+		closeAndWait()
+		return conversationSnapshot{}, abortDur, abortErr, errors.New("Parked native tool stream closed.")
+	}
+	if err := turn.waitResultsDelivered(ctx); err != nil {
+		closeAndWait()
+		return conversationSnapshot{}, abortDur, abortErr, err
+	}
+
+	// Step 3: immediately close the parked turn (no artificial delay) and
+	// capture the latest (CID, RID, optional RCID) anchor.
+	final := drainFinal()
+	snap := mergeSnap(snap0, final)
+	closeAndWait()
+	if postFinal := drainFinal(); postFinal != nil {
+		snap = mergeSnap(snap, postFinal)
+	} else {
+		snap = mergeSnap(snap, nil)
+	}
+	return snap, abortDur, abortErr, nil
 }
 
 func (w *worker) handleNativeChat(
@@ -1918,17 +1930,13 @@ func (w *worker) handleNativeChat(
 			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "parked_gone", "Parked native tool turn is no longer available.")
 			return
 		}
-		if !entry.batch.turn.submitResults(req.ToolResults) {
-			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", "Parked native tool stream closed.")
-			return
-		}
 		cached := entry.contextTokens
 		prompt := cached
 		for _, result := range req.ToolResults {
 			prompt += estimateTokens(result.Content)
 		}
 		if steerPrompt := strings.TrimSpace(req.Prompt); steerPrompt != "" {
-			snap, interrupted, serr := w.interruptParkedTurnForSteer(r.Context(), entry.batch.turn, nativeSteerInterruptDelay)
+			snap, abortDur, abortErr, serr := w.interruptParkedTurnForSteer(r.Context(), account.client, entry.batch.turn, req.ToolResults)
 			if serr != nil {
 				if r.Context().Err() != nil {
 					return
@@ -1936,12 +1944,12 @@ func (w *worker) handleNativeChat(
 				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", serr.Error())
 				return
 			}
-			if snap.CID == "" || snap.RID == "" || snap.RCID == "" {
+			if snap.CID == "" || snap.RID == "" {
 				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", "Parked native turn lacked conversation anchor for steer continuation.")
 				return
 			}
-			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native steer continuation cid=%s rid=%s rcid=%s interrupted=%v delay=%s tools=%d steerBytes=%d\n",
-				snap.CID, snap.RID, snap.RCID, interrupted, nativeSteerInterruptDelay, len(req.ToolResults), len(steerPrompt))
+			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native steer continuation cid=%s rid=%s rcid=%s abortMs=%d abortErr=%v tools=%d steerBytes=%d\n",
+				snap.CID, snap.RID, snap.RCID, abortDur.Milliseconds(), abortErr, len(req.ToolResults), len(steerPrompt))
 			req.Prompt = steerPrompt
 			req.ParkedTurnID = ""
 			req.ToolResults = nil
@@ -1952,6 +1960,10 @@ func (w *worker) handleNativeChat(
 				ContextTokens: prompt,
 			}
 		} else {
+			if !entry.batch.turn.submitResults(req.ToolResults) {
+				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", "Parked native tool stream closed.")
+				return
+			}
 			outcome := w.consumeNativeTurn(rw, r, sse, entry.batch.turn, req, account, model, "", ttl, st, prompt, cached)
 			if outcome.err != nil && !sse.isStarted() {
 				if outcome.retryable || isTransientUpstreamError(outcome.err) || isSessionStaleError(outcome.err) {

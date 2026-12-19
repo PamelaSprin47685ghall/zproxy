@@ -28,6 +28,8 @@ type fakeRobinClient struct {
 	streamHandler  func(ctx context.Context, params proto.ChatQueryParams, emit func(streamEvent) error) (*streamFinal, error)
 	uploadCalls    []fileAttachment
 	deleteCalls    []string
+	abortCalls     [][2]string
+	abortHandler   func(ctx context.Context, cid, rid string) error
 	tosAcceptCalls int
 	refreshCalls   int
 	initErr        error
@@ -141,6 +143,17 @@ func (f *fakeRobinClient) StreamQuery(ctx context.Context, params proto.ChatQuer
 		TreeCompleted:  true,
 		Terminal:       true,
 	}, nil
+}
+
+func (f *fakeRobinClient) AbortGeneration(ctx context.Context, cid, rid string) error {
+	f.mu.Lock()
+	f.abortCalls = append(f.abortCalls, [2]string{cid, rid})
+	h := f.abortHandler
+	f.mu.Unlock()
+	if h != nil {
+		return h(ctx, cid, rid)
+	}
+	return nil
 }
 
 func (f *fakeRobinClient) DeleteConversation(ctx context.Context, cid string) error {
