@@ -1527,10 +1527,25 @@ func parseRunCommandDSLArgs(rawArgs string) (string, error) {
 	return "", errors.New("invalid JSON object arguments")
 }
 
-func parseRunCommandDSL(cmdLine string) (toolName string, argsJSON string, err error) {
+func formatDeclaredToolList(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	const maxListed = 24
+	if len(names) <= maxListed {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:maxListed], ", ") + fmt.Sprintf(", ... (%d total)", len(names))
+}
+
+func parseRunCommandDSL(cmdLine string, declaredNames []string) (toolName string, argsJSON string, err error) {
 	trimmed := strings.TrimSpace(cmdLine)
 	if !strings.HasPrefix(trimmed, "#") {
-		return "", "", errors.New("Desktop shell commands are disabled. To invoke a client tool, call run_command with CommandLine=\"#<tool_name> <raw JSON>\".")
+		msg := "Desktop shell commands are disabled. run_command only accepts #<tool_name> <raw JSON> calls from the declared client tool catalog, with raw unescaped JSON and no shell quoting."
+		if list := formatDeclaredToolList(declaredNames); list != "" {
+			msg += " Valid tools: " + list + "."
+		}
+		return "", "", errors.New(msg)
 	}
 	rest := strings.TrimLeft(trimmed[1:], " \t")
 	if rest == "" {
@@ -1584,7 +1599,7 @@ func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSp
 			out.slots[i] = slot
 			continue
 		}
-		toolName, argsJSON, dslErr := parseRunCommandDSL(extractRunCommandLine(fc.Args))
+		toolName, argsJSON, dslErr := parseRunCommandDSL(extractRunCommandLine(fc.Args), names)
 		if dslErr != nil {
 			resp.Response = map[string]any{"error": dslErr.Error()}
 			slot.response = resp

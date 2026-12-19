@@ -124,3 +124,36 @@ func TestZeroEnvelopeToolResponses(t *testing.T) {
 		t.Fatalf("JSON object response must pass through directly with zero envelope, got %#v", jsonObj)
 	}
 }
+
+func TestRunCommandDSLHardRejectsNonHashCommandLine(t *testing.T) {
+	tools := []nativeToolSpec{
+		{Name: "read_file"},
+		{Name: "omp:ping"},
+	}
+	frame, calls, err := parseNativeToolFrame([]proto.RemoteFunctionCall{
+		{Name: "run_command", ID: "c1", Args: map[string]any{"CommandLine": "echo hi"}},
+		{Name: "client:run_command", ID: "c2", Args: map[string]any{"CommandLine": `read_file {"path":"/tmp/x"}`}},
+		{Name: "run_command", ID: "c3", Args: map[string]any{"CommandLine": "   "}},
+	}, tools, 0)
+	if err != nil {
+		t.Fatalf("parseNativeToolFrame: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 surfaced calls for non-# CommandLine, got %+v", calls)
+	}
+	ompToken := regexp.MustCompile(`(?i)(?:^|[^a-z0-9])omp(?:[^a-z0-9]|$)`)
+	for i, slot := range frame.slots {
+		if slot.callIndex != -1 {
+			t.Fatalf("slot %d must be hard-rejected", i)
+		}
+		errMsg, _ := slot.response.Response["error"].(string)
+		for _, want := range []string{"#<tool_name> <raw JSON>", "raw unescaped JSON", "read_file", "ping"} {
+			if !strings.Contains(errMsg, want) {
+				t.Fatalf("slot %d error missing %q: %q", i, want, errMsg)
+			}
+		}
+		if ompToken.MatchString(errMsg) || strings.Contains(errMsg, "execute_mcp") {
+			t.Fatalf("slot %d error leaked omp/MCP: %q", i, errMsg)
+		}
+	}
+}
