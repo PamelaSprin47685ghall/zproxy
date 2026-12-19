@@ -14,6 +14,7 @@ import { createByteUsageTap as usageTap, createUsageTap } from "./lib/usage.mjs"
 import { admit, framed, rejectedResponse } from "./remote-handoff.mjs";
 import { traceContext, traceHeaders, traceStream } from "./trace.mjs";
 import { createTextDialectGuard, prepareTextDialectRequest } from "./text-dialect.mjs";
+import { sanitizeOutboundRequest } from "./lib/thinking-sanitize.mjs";
 
 function dialectFailure(status, message) {
   return openaiErrorResponse(status, message, { type: status < 500 ? "invalid_request_error" : "upstream_error" });
@@ -106,7 +107,7 @@ export function createPassthrough({ config, storage, registry, resolveModel, fet
     }
     const trace = traceContext.getStore();
     trace?.write("resolved_route", { model: body.model, provider: model.provider, api: model.api, upstreamModel: model.id, rawHandoffEligible: false });
-    const json = JSON.stringify(outgoing);
+    const json = JSON.stringify(sanitizeOutboundRequest(outgoing));
     let failure;
     try {
       const fetch = dialect ? baseFetch : transportFetch(model, baseFetch);

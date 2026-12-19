@@ -11,6 +11,7 @@ import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { indexModelsByRequestId, resolveGatewayModel } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-cli";
 import { setTransports } from "@oh-my-pi/pi-utils/logger";
+import { sanitizeOutboundRequest } from "./lib/thinking-sanitize.mjs";
 import { buildToolIdMap, descriptorFor, normalizeOpenAIRequest, serializeRecipe } from "./contract.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { classifyThrownError, extractErrorText, openaiErrorResponse } from "./lib/errors.mjs";
@@ -306,7 +307,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
           });
           scope.completionPath = url.pathname;
           scope.toolIds = buildToolIdMap(original);
-          body = normalizeOpenAIRequest(url.pathname, original);
+          body = sanitizeOutboundRequest(normalizeOpenAIRequest(url.pathname, original));
         } catch (error) {
           trace?.write("summary", { error: error.message, traceFile: trace.path });
           trace?.close();

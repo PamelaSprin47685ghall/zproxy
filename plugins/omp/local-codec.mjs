@@ -1,6 +1,7 @@
 // Run the official OMP response adapters against one supplied response.
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { pickSafeHeaders } from "./lib/headers.mjs";
+import { sanitizeThinkingIrEvents } from "./lib/thinking-sanitize.mjs";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { buildToolIdMap, normalizeOpenAIRequest, parseRecipe } from "./contract.mjs";
@@ -234,9 +235,10 @@ export async function decodeUpstream({
       : rawEvents;
     const providerEvents = trace ? traceIr(decodedEvents, trace.state.file, "provider") : decodedEvents;
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
+    const sanitizedEvents = sanitizeThinkingIrEvents(guardedEvents);
     const wrappedEvents = recipe.compat.officialEndpoint === true || inbandDialect
-      ? guardedEvents
-      : wrapLeakedThinkingStream(guardedEvents, { context: parsed.context });
+      ? sanitizedEvents
+      : wrapLeakedThinkingStream(sanitizedEvents, { context: parsed.context });
     const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
     if (!parsed.stream) {
       let message;
