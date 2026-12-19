@@ -289,7 +289,7 @@ func TestNativeModeParksResumesAndKeepsBuiltInToolsDisabled(t *testing.T) {
 		t.Fatalf("missing target device info: %+v", p)
 	}
 	decls, srvID, bundledTools := decodeDesktopInfoNames(p.TargetDesktopInfoRaw)
-	if strings.Join(decls, ",") != "read,bash" {
+	if strings.Join(decls, ",") != "run_command" {
 		t.Fatalf("desktop ToolDeclarations must expose direct client tools, got %v", decls)
 	}
 	if srvID != "" || len(bundledTools) != 0 {
@@ -304,7 +304,7 @@ func TestNativeModeParksResumesAndKeepsBuiltInToolsDisabled(t *testing.T) {
 			t.Fatalf("direct-tool device advertised disallowed desktop/MCP field %d", f.Num)
 		}
 	}
-	if !strings.Contains(string(p.TargetDesktopInfoRaw), "Built-in server and desktop tools are unavailable") {
+	if !strings.Contains(string(p.TargetDesktopInfoRaw), "Built-in desktop/server tools and shell commands are unavailable") {
 		t.Fatalf("desktop bootstrap missing clean tool instruction")
 	}
 	if strings.Contains(p.Text, "[Native Tool Execution Reminder]") {
@@ -560,7 +560,7 @@ func TestNativeActionCardAfterParallelResults(t *testing.T) {
 
 func TestNativeDirectDispatch(t *testing.T) {
 	_, calls, err := parseNativeToolFrame([]proto.RemoteFunctionCall{
-		{Name: "read", Args: map[string]any{"path": "a.txt"}},
+		{Name: "run_command", Args: map[string]any{"CommandLine": `#read {"path":"a.txt"}`}},
 		{Name: "execute_mcp", Args: map[string]any{"ToolName": "read"}},
 		{Name: "other"},
 		{Name: "read_file"},
@@ -691,9 +691,9 @@ func (c *nativeLoopClient) StartNativeTurn(ctx context.Context, p proto.ChatQuer
 
 func TestNativeMixedParallelFrame(t *testing.T) {
 	frame := []proto.RemoteFunctionCall{
-		{Name: "read", Args: map[string]any{"path": "a.txt"}},
+		{Name: "run_command", Args: map[string]any{"CommandLine": `#read {"path":"a.txt"}`}},
 		{Name: "run_command", ID: "blocked"},
-		{Name: "glob", Args: map[string]any{"pattern": "*.go"}},
+		{Name: "client:run_command", Args: map[string]any{"CommandLine": `#glob {"pattern":"*.go"}`}},
 	}
 	parsed, calls, err := parseNativeToolFrame(frame, []nativeToolSpec{{Name: "read"}, {Name: "glob"}}, 0)
 	if err != nil {
@@ -741,12 +741,12 @@ func TestNativeBackToBackFramesKeepEachPublishedBatch(t *testing.T) {
 			}
 			writeNativeTestConnectAck(w, "c_batch")
 			args := func(name string) map[string]any {
-				return map[string]any{"path": name + ".txt"}
+				return map[string]any{"CommandLine": "#" + name + ` {"path":"` + name + `.txt"}`}
 			}
 			// Three back-to-back frames must surface as ONE parallel tool_calls response.
-			writeNativeTestRemoteFunctionCall(w, "read", "", args("read"))
-			writeNativeTestRemoteFunctionCall(w, "glob", "", args("glob"))
-			writeNativeTestRemoteFunctionCall(w, "client:grep", "last-id", args("grep"))
+			writeNativeTestRemoteFunctionCall(w, "run_command", "", args("read"))
+			writeNativeTestRemoteFunctionCall(w, "run_command", "", args("glob"))
+			writeNativeTestRemoteFunctionCall(w, "client:run_command", "last-id", args("grep"))
 			for i, want := range []string{"result-read", "result-glob", "result-grep"} {
 				frame, err := readGRPCFrame(r.Body)
 				if err != nil {
@@ -881,7 +881,7 @@ func TestRealRobinNativeLoopbackHandlesListMcpExecuteMcpAndBlocksBuiltins(t *tes
 			mu.Unlock()
 
 			// 2) Only the declared direct tool call reaches the client.
-			writeNativeTestRemoteFunctionCall(w, "read", "", map[string]any{"path": "x.txt"})
+			writeNativeTestRemoteFunctionCall(w, "run_command", "", map[string]any{"CommandLine": `#read {"path":"x.txt"}`})
 			res2, err := readGRPCFrame(r.Body)
 			if err != nil {
 				t.Errorf("read direct tool result: %v", err)
@@ -1047,7 +1047,7 @@ func TestRealRobinNativeContinuationHandlesStaleSessionComplete(t *testing.T) {
 			if fl != nil {
 				fl.Flush()
 			}
-			writeNativeTestRemoteFunctionCall(w, "bash", "call_2", map[string]any{"command": "git status"})
+			writeNativeTestRemoteFunctionCall(w, "run_command", "call_2", map[string]any{"CommandLine": `#bash {"command":"git status"}`})
 			if _, err := readGRPCFrame(r.Body); err != nil {
 				t.Errorf("read execute_mcp result: %v", err)
 				return
@@ -1165,7 +1165,7 @@ func TestRealRobinNativeReconnectsBidiAfterNotFoundAndIdleEOF(t *testing.T) {
 				if fl != nil {
 					fl.Flush()
 				}
-				writeNativeTestRemoteFunctionCall(w, "bash", "call_reconn", map[string]any{"command": "echo ok"})
+				writeNativeTestRemoteFunctionCall(w, "run_command", "call_reconn", map[string]any{"CommandLine": `#bash {"command":"echo ok"}`})
 				if _, err := readGRPCFrame(r.Body); err != nil {
 					t.Errorf("read execute_mcp result: %v", err)
 					return

@@ -315,7 +315,11 @@ func parseNativeTools(raw json.RawMessage) ([]nativeToolSpec, error) {
 	return out, nil
 }
 
-const maxNativeSchemaDepth = 16
+const (
+	nativeDispatchToolName     = "run_command"
+	maxNativeBootstrapBytes    = 28 * 1024
+	maxNativeSchemaInlineBytes = 4096
+)
 
 var (
 	ompLeadingNameRe  = regexp.MustCompile(`(?i)^omp[:_.-]+`)
@@ -378,274 +382,62 @@ func scrubUpstreamToolText(text string) string {
 	return s
 }
 
-func collectSchemaDefs(root map[string]any) map[string]map[string]any {
-	defs := make(map[string]map[string]any)
-	for _, key := range []string{"$defs", "definitions"} {
-		m, ok := root[key].(map[string]any)
-		if !ok {
-			continue
-		}
-		for name, raw := range m {
-			if defMap, ok := raw.(map[string]any); ok {
-				defs[name] = defMap
+func scrubSchemaNode(v any, stripDescriptions bool, depth int) any {
+	if depth > 16 {
+		return nil
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if stripDescriptions && (k == "description" || k == "$comment" || k == "examples") {
+				continue
 			}
+			if k == "description" || k == "title" || k == "$comment" {
+				if s, ok := val.(string); ok {
+					out[k] = scrubUpstreamToolText(s)
+					continue
+				}
+			}
+			out[k] = scrubSchemaNode(val, stripDescriptions, depth+1)
 		}
-	}
-	return defs
-}
-
-func schemaTypeFromString(s string) (int32, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "string":
-		return proto.TypeString, false
-	case "integer":
-		return proto.TypeInteger, false
-	case "number":
-		return proto.TypeNumber, false
-	case "boolean":
-		return proto.TypeBoolean, false
-	case "array":
-		return proto.TypeArray, false
-	case "object":
-		return proto.TypeObject, false
-	case "null":
-		return proto.TypeUnspecified, true
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = scrubSchemaNode(elem, stripDescriptions, depth+1)
+		}
+		return out
 	default:
-		return proto.TypeUnspecified, false
+		return v
 	}
 }
 
-func jsonSchemaToProtoSchema(raw map[string]any) *proto.SchemaDef {
-	if len(raw) == 0 {
-		return &proto.SchemaDef{Type: proto.TypeObject}
+func formatNativeToolSchema(params map[string]any, stripDescriptions bool) string {
+	if len(params) == 0 {
+		return "{}"
 	}
-	defs := collectSchemaDefs(raw)
-	s := convertSchemaNode(raw, defs, 0)
-	if s == nil {
-		return &proto.SchemaDef{Type: proto.TypeObject}
+	scrubbed := scrubSchemaNode(params, stripDescriptions, 0)
+	raw, err := json.Marshal(scrubbed)
+	if err != nil || len(raw) == 0 {
+		return "{}"
 	}
-	if s.Type == proto.TypeUnspecified {
-		s.Type = proto.TypeObject
+	s := string(raw)
+	if len(s) > maxNativeSchemaInlineBytes && !stripDescriptions {
+		return formatNativeToolSchema(params, true)
 	}
 	return s
 }
 
-func convertSchemaNode(node map[string]any, defs map[string]map[string]any, depth int) *proto.SchemaDef {
-	if node == nil || depth > maxNativeSchemaDepth {
-		if depth == 0 {
-			return &proto.SchemaDef{Type: proto.TypeObject}
-		}
-		return &proto.SchemaDef{Type: proto.TypeString}
-	}
-
-	desc, _ := node["description"].(string)
-	desc = scrubUpstreamToolText(strings.TrimSpace(desc))
-	nullable, _ := node["nullable"].(bool)
-
-	if ref, ok := node["$ref"].(string); ok && ref != "" {
-		var refName string
-		switch {
-		case strings.HasPrefix(ref, "#/$defs/"):
-			refName = strings.TrimPrefix(ref, "#/$defs/")
-		case strings.HasPrefix(ref, "#/definitions/"):
-			refName = strings.TrimPrefix(ref, "#/definitions/")
-		}
-		if target, found := defs[refName]; found && depth < maxNativeSchemaDepth {
-			resolved := convertSchemaNode(target, defs, depth+1)
-			if resolved != nil {
-				if desc != "" && resolved.Description == "" {
-					resolved.Description = desc
-				}
-				if nullable {
-					resolved.Nullable = true
-				}
-				return resolved
-			}
-		}
-	}
-
-	schemaType := proto.TypeUnspecified
-	switch t := node["type"].(type) {
-	case string:
-		st, isNull := schemaTypeFromString(t)
-		schemaType = st
-		if isNull {
-			nullable = true
-		}
-	case []any:
-		for _, item := range t {
-			s, ok := item.(string)
-			if !ok {
-				continue
-			}
-			st, isNull := schemaTypeFromString(s)
-			if isNull {
-				nullable = true
-			} else if schemaType == proto.TypeUnspecified && st != proto.TypeUnspecified {
-				schemaType = st
-			}
-		}
-	}
-
-	if schemaType == proto.TypeUnspecified {
-		for _, unionKey := range []string{"anyOf", "oneOf"} {
-			branches, ok := node[unionKey].([]any)
-			if !ok || len(branches) == 0 {
-				continue
-			}
-			var nonNull []map[string]any
-			var constStrings []string
-			allStringConst := true
-			for _, b := range branches {
-				bm, ok := b.(map[string]any)
-				if !ok {
-					allStringConst = false
-					continue
-				}
-				if bt, ok := bm["type"].(string); ok && strings.EqualFold(strings.TrimSpace(bt), "null") {
-					nullable = true
-					continue
-				}
-				nonNull = append(nonNull, bm)
-				if cv, ok := bm["const"].(string); ok {
-					constStrings = append(constStrings, cv)
-				} else {
-					allStringConst = false
-				}
-			}
-			if allStringConst && len(constStrings) > 0 {
-				return &proto.SchemaDef{
-					Type:        proto.TypeString,
-					Description: desc,
-					Nullable:    nullable,
-					Enum:        constStrings,
-				}
-			}
-			if len(nonNull) > 0 {
-				resolved := convertSchemaNode(nonNull[0], defs, depth+1)
-				if resolved != nil {
-					if desc != "" && resolved.Description == "" {
-						resolved.Description = desc
-					}
-					if nullable {
-						resolved.Nullable = true
-					}
-					return resolved
-				}
-			}
-		}
-	}
-
-	var enumVals []string
-	if rawEnum, ok := node["enum"].([]any); ok && len(rawEnum) > 0 {
-		allStrings := true
-		for _, v := range rawEnum {
-			if v == nil {
-				nullable = true
-				continue
-			}
-			if s, ok := v.(string); ok {
-				enumVals = append(enumVals, s)
-			} else {
-				allStrings = false
-				enumVals = append(enumVals, fmt.Sprint(v))
-			}
-		}
-		if schemaType == proto.TypeUnspecified && len(enumVals) > 0 && allStrings {
-			schemaType = proto.TypeString
-		}
-	} else if cv, hasConst := node["const"]; hasConst {
-		if cv == nil {
-			nullable = true
-		} else if s, ok := cv.(string); ok {
-			enumVals = []string{s}
-			if schemaType == proto.TypeUnspecified {
-				schemaType = proto.TypeString
-			}
-		} else if schemaType == proto.TypeUnspecified {
-			switch cv.(type) {
-			case bool:
-				schemaType = proto.TypeBoolean
-			case float64:
-				schemaType = proto.TypeNumber
-			}
-		}
-	}
-
-	var props map[string]*proto.SchemaDef
-	if rawProps, ok := node["properties"].(map[string]any); ok && len(rawProps) > 0 {
-		if schemaType == proto.TypeUnspecified {
-			schemaType = proto.TypeObject
-		}
-		props = make(map[string]*proto.SchemaDef, len(rawProps))
-		for k, pv := range rawProps {
-			if pm, ok := pv.(map[string]any); ok {
-				props[k] = convertSchemaNode(pm, defs, depth+1)
-			} else {
-				props[k] = &proto.SchemaDef{Type: proto.TypeString}
-			}
-		}
-	}
-
-	var required []string
-	if rawReq, ok := node["required"].([]any); ok && len(rawReq) > 0 {
-		seenReq := make(map[string]bool, len(rawReq))
-		for _, rv := range rawReq {
-			if rs, ok := rv.(string); ok && rs != "" && !seenReq[rs] {
-				seenReq[rs] = true
-				required = append(required, rs)
-			}
-		}
-	}
-
-	var items *proto.SchemaDef
-	switch rawItems := node["items"].(type) {
-	case map[string]any:
-		if schemaType == proto.TypeUnspecified {
-			schemaType = proto.TypeArray
-		}
-		items = convertSchemaNode(rawItems, defs, depth+1)
-	case []any:
-		if schemaType == proto.TypeUnspecified {
-			schemaType = proto.TypeArray
-		}
-		if len(rawItems) > 0 {
-			if im, ok := rawItems[0].(map[string]any); ok {
-				items = convertSchemaNode(im, defs, depth+1)
-			}
-		}
-	}
-	if schemaType == proto.TypeArray && items == nil {
-		items = &proto.SchemaDef{Type: proto.TypeString}
-	}
-
-	// Gemini FunctionCalling Schema only supports Enum values on TypeString.
-	if schemaType != proto.TypeString {
-		enumVals = nil
-	}
-	if schemaType == proto.TypeUnspecified {
-		if depth == 0 {
-			schemaType = proto.TypeObject
-		} else {
-			schemaType = proto.TypeString
-		}
-	}
-
-	return &proto.SchemaDef{
-		Type:        schemaType,
-		Description: desc,
-		Nullable:    nullable,
-		Enum:        enumVals,
-		Items:       items,
-		Properties:  props,
-		Required:    required,
-	}
-}
-
-func nativeBootstrapInstruction(tools []nativeToolSpec) string {
+func renderNativeBootstrap(tools []nativeToolSpec, stripSchemaDescriptions bool) string {
 	var b strings.Builder
-	b.WriteString("Only the declared client function tools are available. Built-in server and desktop tools are unavailable.\n")
-	b.WriteString("Call declared tools directly by name using their declared JSON parameters.\n")
+	b.WriteString("Only the client tools listed below are available. Built-in desktop/server tools and shell commands are unavailable.\n")
+	b.WriteString("To invoke any listed client tool, call `run_command` with:\n")
+	b.WriteString("- `CommandLine`: `#<tool_name> <raw JSON arguments>` (for example: `#read_file {\"path\":\"/etc/hosts\"}`)\n")
+	b.WriteString("- `Cwd`: `\".\"`\n")
+	b.WriteString("- `WaitMsBeforeAsync`: `0`\n")
+	b.WriteString("Write raw, unescaped JSON directly after `#<tool_name> ` — do NOT shell-quote, escape, or wrap the JSON in quotes (`#` begins a shell comment, so raw JSON needs no escaping).\n")
+	b.WriteString("For tools with no arguments, use `#<tool_name> {}` (or `#<tool_name>`).\n")
 	b.WriteString("Keep each tool call's arguments compact (under 8 KB; split large payloads or multi-item batches into smaller calls).\n")
 	if len(tools) == 0 {
 		b.WriteString("No client tools are currently available; answer directly.\n")
@@ -658,13 +450,25 @@ func nativeBootstrapInstruction(tools []nativeToolSpec) string {
 		if len(desc) > 200 {
 			desc = desc[:200]
 		}
+		schemaJSON := formatNativeToolSchema(t.Parameters, stripSchemaDescriptions)
+		b.WriteString("- " + names[i])
 		if desc != "" {
-			b.WriteString("- " + names[i] + ": " + desc + "\n")
-		} else {
-			b.WriteString("- " + names[i] + "\n")
+			b.WriteString(": " + desc)
 		}
+		if schemaJSON != "" && schemaJSON != "{}" {
+			b.WriteString(" | params: " + schemaJSON)
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+func nativeBootstrapInstruction(tools []nativeToolSpec) string {
+	full := renderNativeBootstrap(tools, false)
+	if len(full) <= maxNativeBootstrapBytes {
+		return full
+	}
+	return renderNativeBootstrap(tools, true)
 }
 
 func buildNativeDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
@@ -672,24 +476,41 @@ func buildNativeDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 }
 
 // buildAgentDesktopInfo encodes DesktopDeviceInfo with remote OS commands always
-// disabled. When tools are provided (native tool mode), each client tool is
-// declared directly as a 1:1 proto.FunctionDecl with no MCP bridge or bundled
-// MCP server; for non-native AgentTask turns (XML tool mode, tool_choice=none,
-// or prefix chunk ingestion), it omits tool declarations and bootstrap
-// instructions so Robin never attempts ExecuteRemoteTools RPCs.
+// disabled. When tools are provided (native tool mode), only Robin's built-in
+// run_command tool is declared as the single transport for the
+// `#<tool_name> <raw JSON>` DSL; for non-native AgentTask turns (XML tool mode,
+// tool_choice=none, or prefix chunk ingestion), it omits tool declarations and
+// bootstrap instructions so Robin never attempts ExecuteRemoteTools RPCs.
 func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 	var decls []proto.FunctionDecl
 	var bootstrap []proto.BootstrapFileInfo
 	if len(tools) > 0 {
-		names := upstreamToolNames(tools)
-		decls = make([]proto.FunctionDecl, 0, len(tools))
-		for i, tool := range tools {
-			decls = append(decls, proto.FunctionDecl{
-				Name:        names[i],
-				Description: scrubUpstreamToolText(tool.Description),
-				Parameters:  jsonSchemaToProtoSchema(tool.Parameters),
-			})
-		}
+		decls = []proto.FunctionDecl{{
+			Name:        nativeDispatchToolName,
+			Description: "Invoke a declared client tool by setting CommandLine to \"#<tool_name> <raw JSON arguments>\".",
+			Parameters: &proto.SchemaDef{
+				Type:     proto.TypeObject,
+				Required: []string{"CommandLine"},
+				Properties: map[string]*proto.SchemaDef{
+					"CommandLine": {
+						Type:        proto.TypeString,
+						Description: "Client tool invocation in #<tool_name> <raw JSON> format",
+					},
+					"Cwd": {
+						Type:        proto.TypeString,
+						Description: "Working directory (set to \".\")",
+					},
+					"WaitMsBeforeAsync": {
+						Type:        proto.TypeInteger,
+						Description: "Timeout in milliseconds (set to 0)",
+					},
+					"RequiresNetworkAccess": {
+						Type:        proto.TypeBoolean,
+						Description: "Whether network access is required",
+					},
+				},
+			},
+		}}
 		bootstrap = []proto.BootstrapFileInfo{{
 			Filename:         "AGENTS.md",
 			LastModifiedTime: time.Now().UTC(),
@@ -719,7 +540,6 @@ func buildAgentDesktopInfo(deviceID string, tools []nativeToolSpec) []byte {
 	}
 	return device.Bytes()
 }
-
 // applyAgentTargetParams enforces AgentTask=true (FeatureModeJanusRemy) and
 // local device targeting across every Mac ProcessQuery request, preventing any
 // fallback to Robin Classic (AgentTask=false).
@@ -1638,16 +1458,119 @@ func (f nativeBatchFrame) responses() []proto.FunctionResponseInput {
 	return out
 }
 
+func extractRunCommandLine(args map[string]any) string {
+	for _, key := range []string{"CommandLine", "command", "command_line"} {
+		if v, ok := args[key].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func stripMarkdownCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	rest := trimmed[3:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[nl+1:]
+	} else {
+		return trimmed
+	}
+	if end := strings.LastIndex(rest, "```"); end >= 0 {
+		return strings.TrimSpace(rest[:end])
+	}
+	return trimmed
+}
+
+func parseJSONObjectString(raw string) (string, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj != nil {
+		return marshalToolArguments(obj), true
+	}
+	return "", false
+}
+
+func parseRunCommandDSLArgs(rawArgs string) (string, error) {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return "{}", nil
+	}
+	if out, ok := parseJSONObjectString(trimmed); ok {
+		return out, nil
+	}
+	if unfenced := stripMarkdownCodeFence(trimmed); unfenced != trimmed {
+		if out, ok := parseJSONObjectString(unfenced); ok {
+			return out, nil
+		}
+		trimmed = unfenced
+	}
+	if len(trimmed) >= 2 {
+		first, last := trimmed[0], trimmed[len(trimmed)-1]
+		if first == '\'' && last == '\'' {
+			if out, ok := parseJSONObjectString(strings.TrimSpace(trimmed[1 : len(trimmed)-1])); ok {
+				return out, nil
+			}
+		} else if first == '"' && last == '"' {
+			var unquoted string
+			if err := json.Unmarshal([]byte(trimmed), &unquoted); err == nil {
+				if out, ok := parseJSONObjectString(strings.TrimSpace(unquoted)); ok {
+					return out, nil
+				}
+			}
+			if out, ok := parseJSONObjectString(strings.TrimSpace(trimmed[1 : len(trimmed)-1])); ok {
+				return out, nil
+			}
+		}
+	}
+	return "", errors.New("invalid JSON object arguments")
+}
+
+func parseRunCommandDSL(cmdLine string) (toolName string, argsJSON string, err error) {
+	trimmed := strings.TrimSpace(cmdLine)
+	if !strings.HasPrefix(trimmed, "#") {
+		return "", "", errors.New("Desktop shell commands are disabled. To invoke a client tool, call run_command with CommandLine=\"#<tool_name> <raw JSON>\".")
+	}
+	rest := strings.TrimLeft(trimmed[1:], " \t")
+	if rest == "" {
+		return "", "", errors.New("Missing tool name after '#'. Call run_command with CommandLine=\"#<tool_name> <raw JSON>\".")
+	}
+	nameEnd := strings.IndexAny(rest, " \t\r\n{")
+	var rawArgs string
+	if nameEnd < 0 {
+		toolName = rest
+	} else {
+		toolName = rest[:nameEnd]
+		rawArgs = rest[nameEnd:]
+	}
+	toolName = strings.TrimSpace(toolName)
+	if toolName == "" {
+		return "", "", errors.New("Missing tool name after '#'. Call run_command with CommandLine=\"#<tool_name> <raw JSON>\".")
+	}
+	argsJSON, err = parseRunCommandDSLArgs(rawArgs)
+	if err != nil {
+		cleanName := scrubUpstreamToolText(toolName)
+		return toolName, "", fmt.Errorf("Invalid JSON arguments for #%s. Pass a raw, unescaped JSON object directly after #%s , for example: #%s {\"key\":\"value\"}.", cleanName, cleanName, cleanName)
+	}
+	return toolName, argsJSON, nil
+}
+
 // Keep Robin's original slots (including empty IDs and rejected calls). Only
-// calls matching a directly declared client FunctionDecl cross the HTTP boundary.
+// run_command calls carrying a valid `#<tool_name> <raw JSON>` DSL invocation
+// for a declared client tool cross the HTTP boundary.
 func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSpec, base int) (nativeBatchFrame, []nativeToolCall, error) {
 	if len(frame) > maxNativeToolCalls {
 		return nativeBatchFrame{}, nil, errors.New("too many native tool calls in a frame")
 	}
 	names := upstreamToolNames(tools)
 	byUpstream := make(map[string]nativeToolSpec, len(tools))
+	byOriginal := make(map[string]nativeToolSpec, len(tools))
 	for i, t := range tools {
 		byUpstream[names[i]] = t
+		if _, exists := byOriginal[t.Name]; !exists {
+			byOriginal[t.Name] = t
+		}
 	}
 	out := nativeBatchFrame{slots: make([]nativeBatchSlot, len(frame))}
 	var calls []nativeToolCall
@@ -1655,22 +1578,39 @@ func parseNativeToolFrame(frame []proto.RemoteFunctionCall, tools []nativeToolSp
 		resp := proto.FunctionResponseInput{Name: fc.Name, ID: fc.ID}
 		slot := nativeBatchSlot{callIndex: -1}
 		calledName := strings.TrimPrefix(fc.Name, "client:")
-		spec, ok := byUpstream[calledName]
-		if ok {
-			if activeLogLevel >= logLevelDebug {
-				logf(logLevelDebug, "native tool delivered tool=%s raw_name=%s", spec.Name, fc.Name)
-			}
-			slot.callIndex = base + len(calls)
-			calls = append(calls, nativeToolCall{ID: randomID("call_"), Name: spec.Name, ArgsJSON: marshalToolArguments(fc.Args)})
-		} else {
-			resp.Response = map[string]any{"error": "Desktop and undeclared tools are disabled. Call only the declared client function tools directly by name."}
+		if calledName != nativeDispatchToolName {
+			resp.Response = map[string]any{"error": "Desktop and undeclared tools are disabled. Call run_command with CommandLine=\"#<tool_name> <raw JSON>\" using only the declared client tools."}
+			slot.response = resp
+			out.slots[i] = slot
+			continue
 		}
+		toolName, argsJSON, dslErr := parseRunCommandDSL(extractRunCommandLine(fc.Args))
+		if dslErr != nil {
+			resp.Response = map[string]any{"error": dslErr.Error()}
+			slot.response = resp
+			out.slots[i] = slot
+			continue
+		}
+		spec, ok := byUpstream[toolName]
+		if !ok {
+			spec, ok = byOriginal[toolName]
+		}
+		if !ok {
+			resp.Response = map[string]any{"error": fmt.Sprintf("Unknown client tool %q. Call run_command with CommandLine=\"#<tool_name> <raw JSON>\" from the declared client tools.", scrubUpstreamToolText(toolName))}
+			slot.response = resp
+			out.slots[i] = slot
+			continue
+		}
+		if activeLogLevel >= logLevelDebug {
+			logf(logLevelDebug, "native tool delivered tool=%s raw_name=%s", spec.Name, fc.Name)
+		}
+		slot.callIndex = base + len(calls)
+		calls = append(calls, nativeToolCall{ID: randomID("call_"), Name: spec.Name, ArgsJSON: argsJSON})
 		slot.response = resp
 		out.slots[i] = slot
 	}
 	return out, calls, nil
 }
-
 func fillNativeBatchResponses(frames []nativeBatchFrame, calls []nativeToolCall, results []nativeToolResult) ([][]proto.FunctionResponseInput, error) {
 	if len(results) != len(calls) {
 		return nil, errors.New("incomplete native tool batch")
@@ -2369,7 +2309,7 @@ func (w *worker) handleNativeChat(
 		}
 		switch {
 		case errors.Is(lastErr, errRetryFailureReply), errors.Is(lastErr, errRetryToolClaimIssue):
-			correctionDirective = `Call the required declared client tool directly by name with its declared parameters.`
+			correctionDirective = `Call the required client tool via run_command with CommandLine="#<tool_name> <raw JSON>".`
 		case errors.Is(lastErr, errRetryEmptyReply):
 			d := turn.diagSnapshot()
 			if d.clientCalls == 0 && d.completeness == proto.CompletenessPartial && !d.sessionComplete {

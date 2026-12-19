@@ -170,7 +170,7 @@ func TestHandleNativeChatIngestsOversizedPrefixChunksAndContinuesFromLastChunk(t
 		t.Fatalf("final native turn must set AgentTask=true and TargetIsLocalSession=true: %+v", finalNativeCalls[0])
 	}
 	finalDecls, finalSrv, finalTools := decodeDesktopInfoNames(finalNativeCalls[0].TargetDesktopInfoRaw)
-	if strings.Join(finalDecls, ",") != "read" || finalSrv != "" || len(finalTools) != 0 {
+	if strings.Join(finalDecls, ",") != "run_command" || finalSrv != "" || len(finalTools) != 0 {
 		t.Fatalf("final native turn lost direct tool declaration: decls=%v srv=%q tools=%v", finalDecls, finalSrv, finalTools)
 	}
 	if finalNativeCalls[0].ConversationID != "c_chunk_chain" || finalNativeCalls[0].ParentRequestID != "r_chunk_2" || finalNativeCalls[0].ParentResponseID != "rc_chunk_2" {
