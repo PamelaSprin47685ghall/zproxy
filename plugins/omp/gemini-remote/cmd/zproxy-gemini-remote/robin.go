@@ -37,8 +37,9 @@ const (
 	defaultOAuthTokenURL    = "https://www.googleapis.com/oauth2/v4/token"
 	defaultUserInfoURL      = "https://www.googleapis.com/oauth2/v3/userinfo"
 	maxGRPCFrameBytes       = 64 << 20
-	defaultMidStreamTimeout = 120 * time.Second
-	defaultPostTreeTimeout  = 8 * time.Second
+	defaultMidStreamTimeout               = 120 * time.Second
+	defaultContinuationFirstOutputTimeout = 30 * time.Second
+	defaultPostTreeTimeout                = 8 * time.Second
 	pathGetUserStatus       = "/assistant.mobile.robin.RobinService/GetUserStatus"
 	pathListConversations   = "/assistant.mobile.robin.RobinService/ListConversations"
 	pathDeleteConversation  = "/assistant.mobile.robin.RobinService/DeleteConversation"
@@ -651,8 +652,9 @@ type realRobinClient struct {
 	h2Client         *http.Client
 	httpClient       *http.Client
 	uploadClient     *http.Client
-	midStreamTimeout time.Duration
-	postTreeTimeout  time.Duration
+	midStreamTimeout               time.Duration
+	continuationFirstOutputTimeout time.Duration
+	postTreeTimeout                time.Duration
 }
 
 func randomDeviceUUID() string {
@@ -1552,6 +1554,13 @@ func (c *realRobinClient) effectiveMidStreamTimeout() time.Duration {
 		return c.midStreamTimeout
 	}
 	return defaultMidStreamTimeout
+}
+
+func (c *realRobinClient) effectiveContinuationFirstOutputTimeout() time.Duration {
+	if c.continuationFirstOutputTimeout > 0 {
+		return c.continuationFirstOutputTimeout
+	}
+	return defaultContinuationFirstOutputTimeout
 }
 
 func (c *realRobinClient) effectivePostTreeTimeout() time.Duration {

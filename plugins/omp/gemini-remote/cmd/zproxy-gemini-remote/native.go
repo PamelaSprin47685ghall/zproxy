@@ -45,6 +45,10 @@ var bidiProactiveRetryBase = 300 * time.Millisecond
 // disconnect.
 var nativeSteerAbortTimeout = 3 * time.Second
 
+// cancelAbortTimeout bounds the best-effort AbortGeneration RPC fired when a
+// native turn is canceled mid-stream after Robin already assigned (CID, RID).
+var cancelAbortTimeout = 2 * time.Second
+
 // nativeToolSpec is one client-declared OpenAI function tool declared directly
 // as a proto.FunctionDecl in Robin's desktop agent loop.
 type nativeToolSpec struct {
@@ -97,6 +101,7 @@ type nativeTurnSession struct {
 	idsReady         chan struct{}
 	done             chan struct{}
 
+	abortSent      atomic.Bool
 	mu             sync.Mutex
 	closed         bool
 	idsReadyClosed bool
@@ -145,6 +150,10 @@ func newNativeTurnSession(parent context.Context) *nativeTurnSession {
 		idsReady:         make(chan struct{}),
 		done:             make(chan struct{}),
 	}
+}
+
+func (s *nativeTurnSession) markAbortSent() bool {
+	return s.abortSent.CompareAndSwap(false, true)
 }
 
 func (s *nativeTurnSession) isAlive() bool {
@@ -858,9 +867,28 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		watchdogC           <-chan time.Time
 		firstTimer          = time.NewTimer(defaultFirstEventTimeout)
 		firstTimerC         = firstTimer.C
+		contOutputTimer     *time.Timer
+		contOutputTimerC    <-chan time.Time
 		stopWatchdog        func()
 		resetWatchdog       func(time.Duration)
 	)
+	if isContinuation {
+		contOutputTimer = time.NewTimer(c.effectiveContinuationFirstOutputTimeout())
+		contOutputTimerC = contOutputTimer.C
+	}
+	stopContOutputTimer := func() {
+		if contOutputTimer != nil {
+			if !contOutputTimer.Stop() {
+				select {
+				case <-contOutputTimer.C:
+				default:
+				}
+			}
+			contOutputTimer = nil
+		}
+		contOutputTimerC = nil
+	}
+	defer stopContOutputTimer()
 	stopBidiRetry := func() {
 		if bidiRetryTimer != nil {
 			if !bidiRetryTimer.Stop() {
@@ -1170,6 +1198,20 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 			recordDiag(reason)
 			d = sess.diagSnapshot()
 		}
+		if ctx.Err() != nil && !final.TreeCompleted && !bidiSessionComplete {
+			snap := sess.snapshotState()
+			if snap.CID != "" && snap.RID != "" && sess.markAbortSent() {
+				go func(cid, rid string) {
+					abortCtx, abortCancel := context.WithTimeout(context.Background(), cancelAbortTimeout)
+					defer abortCancel()
+					if err := c.AbortGeneration(abortCtx, cid, rid); err != nil {
+						fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: cancel best-effort AbortGeneration failed cid=%s rid=%s err=%v\n", cid, rid, err)
+					} else {
+						fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: cancel best-effort AbortGeneration ok cid=%s rid=%s\n", cid, rid)
+					}
+				}(snap.CID, snap.RID)
+			}
+		}
 		// Turns parked on client tool calls are still running; their HTTP
 		// responses are logged by consumeNativeTurn.
 		if len(batchCalls) == 0 {
@@ -1215,6 +1257,12 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 			}
 		case <-firstTimerC:
 			emitError(errFirstEventTimeout)
+			return
+		case <-contOutputTimerC:
+			contOutputTimer = nil
+			contOutputTimerC = nil
+			recordDiag("continuation_first_output_timeout")
+			emitError(errMidStreamIdleTimeout)
 			return
 		case <-watchdogC:
 			watchdog = nil
@@ -1314,11 +1362,16 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				if final.ConversationID != "" && bidiRetryC == nil && !bidiSessionComplete && (!isContinuation || final.RequestID != "") {
 					startBidi(final.ConversationID, token)
 				}
+				if len(ch.ToolActivities) > 0 {
+					stopContOutputTimer()
+				}
 				if ch.TreeCompleted {
+					stopContOutputTimer()
 					final.TreeCompleted = true
 				}
 				tDelta, totalThoughts := thoughts.observeChunk(ch)
 				if tDelta != "" {
+					stopContOutputTimer()
 					final.Thoughts = totalThoughts
 					if !sess.emit(nativeEvent{Kind: "thought", Delta: tDelta}) {
 						return
@@ -1326,6 +1379,7 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				}
 				if ch.Text != "" {
 					if delta := incrementalDelta(prevText, ch.Text); delta != "" {
+						stopContOutputTimer()
 						prevText = ch.Text
 						final.Text = ch.Text
 						if !sess.emit(nativeEvent{Kind: "text", Delta: delta}) {
@@ -1396,6 +1450,7 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				bidiAcks++
 			}
 			if len(ev.FunctionCalls) > 0 {
+				stopContOutputTimer()
 				bidiSawCalls = true
 				stopWatchdog()
 				frame, calls, err := parseNativeToolFrame(ev.FunctionCalls, tools, len(batchCalls))
@@ -2059,6 +2114,7 @@ func (w *worker) interruptParkedTurnForSteer(
 	)
 	if client != nil && snap0.CID != "" && snap0.RID != "" {
 		t0 := time.Now()
+		turn.markAbortSent()
 		abortCtx, abortCancel := context.WithTimeout(ctx, nativeSteerAbortTimeout)
 		abortErr = client.AbortGeneration(abortCtx, snap0.CID, snap0.RID)
 		abortCancel()

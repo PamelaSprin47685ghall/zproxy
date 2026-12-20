@@ -643,6 +643,29 @@ export async function dispatchWorkerTurn({
     });
 
   let built = makePayload(settings.continueSession);
+  let invalidated = false;
+  const invalidateCurrentSession = (reason, snapshot = null) => {
+    if (invalidated) return;
+    const cid = built.plan?.anchor?.cid || snapshot?.cid || "";
+    if (!cid && !built.plan?.matchedNode) return;
+    invalidated = true;
+    if (cid) {
+      sessionDriver.invalidateConversation(cid);
+    } else if (built.plan?.matchedNode) {
+      sessionDriver.invalidateNode(built.plan.matchedNode);
+    }
+    process.stderr.write(
+      "[gemini-session] invalidate reason=" + reason + " cid=" + (cid || "none") + "\n",
+    );
+  };
+  const sendChat = async (payload) => {
+    try {
+      return await currentWorker.chat(payload, { signal: controller.signal });
+    } catch (err) {
+      invalidateCurrentSession("chat_error");
+      throw err;
+    }
+  };
   if (
     settings.continueSession &&
     built.plan?.action === "fresh" &&
@@ -657,7 +680,7 @@ export async function dispatchWorkerTurn({
       " matched=" + matched + "/" + total + " conflict=none prefixChunks=" + chunks + "\n",
     );
   }
-  let reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+  let reply = await sendChat(built.payload);
 
   let conflict = await readRetryableSessionConflict(reply);
   if (conflict) {
@@ -676,7 +699,7 @@ export async function dispatchWorkerTurn({
         " conflict=" + conflict + " prefixChunks=" + anchorChunks + "\n",
       );
       built = anchorBuilt;
-      reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+      reply = await sendChat(built.payload);
       const anchorConflict = await readRetryableSessionConflict(reply);
       if (anchorConflict) {
         if (built.plan?.matchedNode) {
@@ -690,7 +713,7 @@ export async function dispatchWorkerTurn({
           "[gemini-session] fallback reason=anchor_conflict_to_fresh matched=" + matched + "/" + total +
           " conflict=" + anchorConflict + " prefixChunks=" + freshChunks + "\n",
         );
-        reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+        reply = await sendChat(built.payload);
         conflict = anchorConflict;
       }
     } else {
@@ -705,7 +728,7 @@ export async function dispatchWorkerTurn({
         "[gemini-session] fallback reason=conflict_to_fresh matched=" + matched + "/" + total +
         " conflict=" + conflict + " prefixChunks=" + freshChunks + "\n",
       );
-      reply = await currentWorker.chat(built.payload, { signal: controller.signal });
+      reply = await sendChat(built.payload);
     }
   }
 
@@ -717,6 +740,7 @@ export async function dispatchWorkerTurn({
       response: reply,
       signal: controller.signal,
       modelAlias,
+      onIncomplete: (snapshot, reason) => invalidateCurrentSession(reason || "stream_incomplete", snapshot),
       onCardFollowUp: async ({ snapshot, approvalText }) => {
         if (!snapshot?.cid || !snapshot?.rid) {
           throw new Error("Gemini action card confirmation requires a complete session anchor.");
@@ -766,6 +790,8 @@ export async function dispatchWorkerTurn({
       },
     });
     reply = typeof guardStream === "function" ? guardStream(wrapped.response) : wrapped.response;
+  } else if (!reply.ok) {
+    invalidateCurrentSession("http_" + reply.status);
   }
   return { reply, plan: built.plan, payload: built.payload, conflict };
 }
@@ -785,8 +811,23 @@ export function interceptSessionAndCards({
   modelAlias = "",
   onCardFollowUp,
   onSessionSnapshot,
+  onIncomplete,
 }) {
   let latestSnapshot = null;
+  let completed = false;
+  let incompleteNotified = false;
+  const notifyIncomplete = (reason = "stream_incomplete") => {
+    if (completed || incompleteNotified) return;
+    incompleteNotified = true;
+    if (typeof onIncomplete === "function") {
+      onIncomplete(latestSnapshot, reason);
+    }
+  };
+  const onSignalAbort = () => notifyIncomplete("signal_abort");
+  if (signal) {
+    if (signal.aborted) notifyIncomplete("signal_abort");
+    else signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
 
   async function* frames() {
     let reply = response;
@@ -794,6 +835,7 @@ export function interceptSessionAndCards({
     let previousUsage;
     let turnText = "";
 
+    try {
     for (let attempt = 0; attempt <= MAX_ACTION_CARD_APPROVALS; attempt += 1) {
       const scanner = createSseScanner();
       let card = false;
@@ -831,6 +873,7 @@ export function interceptSessionAndCards({
             done = true;
             if (!card) {
               await commitSession();
+              completed = true;
               yield utf8.encode(`${block}\n\n`);
             }
             continue;
@@ -922,6 +965,10 @@ export function interceptSessionAndCards({
         throw new Error(`Gemini action card confirmation failed (${reply?.status ?? "no response"}).`);
       }
     }
+    } finally {
+      signal?.removeEventListener?.("abort", onSignalAbort);
+      if (!completed) notifyIncomplete(signal?.aborted ? "signal_abort" : "stream_incomplete");
+    }
   }
 
   const iterator = frames();
@@ -932,6 +979,7 @@ export function interceptSessionAndCards({
       else controller.enqueue(item.value);
     },
     cancel() {
+      notifyIncomplete("stream_cancel");
       return iterator.return();
     },
   });

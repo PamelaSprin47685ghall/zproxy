@@ -106,6 +106,7 @@ func runNativePrefixChunk(ctx context.Context, client robinClient, params proto.
 			snap := turn.snapshotState()
 			if snap.CID != "" && snap.RID != "" {
 				firstFrameDur := time.Since(startedAt)
+				turn.markAbortSent()
 				abortCtx, abortCancel := context.WithTimeout(ctx, prefixChunkAbortTimeout)
 				t0 := time.Now()
 				abortErr := client.AbortGeneration(abortCtx, snap.CID, snap.RID)
