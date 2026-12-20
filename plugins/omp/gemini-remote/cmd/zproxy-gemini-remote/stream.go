@@ -681,7 +681,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		var guardErr error
-		res, serr := account.client.StreamQuery(attemptCtx, params, func(ev streamEvent) error {
+		res, serr := account.client.StreamQuery(withGenuineContinuation(attemptCtx, continuing), params, func(ev streamEvent) error {
 			if ev.ThoughtsDelta != "" {
 				markFirstEvent()
 				if err := emitThoughtDelta(attempt, ev.ThoughtsDelta); err != nil {

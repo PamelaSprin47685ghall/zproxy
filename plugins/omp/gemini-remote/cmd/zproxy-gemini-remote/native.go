@@ -49,6 +49,23 @@ var nativeSteerAbortTimeout = 3 * time.Second
 // native turn is canceled mid-stream after Robin already assigned (CID, RID).
 var cancelAbortTimeout = 2 * time.Second
 
+type genuineContinuationKey struct{}
+
+// withGenuineContinuation marks a turn as continuing a prior downstream
+// session anchor. Fresh turns whose CID was only created by prefix-chunk
+// ingestion are NOT genuine continuations.
+func withGenuineContinuation(ctx context.Context, continuing bool) context.Context {
+	if !continuing {
+		return ctx
+	}
+	return context.WithValue(ctx, genuineContinuationKey{}, true)
+}
+
+func isGenuineContinuation(ctx context.Context) bool {
+	v, _ := ctx.Value(genuineContinuationKey{}).(bool)
+	return v
+}
+
 // nativeToolSpec is one client-declared OpenAI function tool declared directly
 // as a proto.FunctionDecl in Robin's desktop agent loop.
 type nativeToolSpec struct {
@@ -872,7 +889,7 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		stopWatchdog        func()
 		resetWatchdog       func(time.Duration)
 	)
-	if isContinuation {
+	if isContinuation && isGenuineContinuation(ctx) {
 		contOutputTimer = time.NewTimer(c.effectiveContinuationFirstOutputTimeout())
 		contOutputTimerC = contOutputTimer.C
 	}
@@ -2344,7 +2361,7 @@ func (w *worker) handleNativeChat(
 			params.ParentResponseID = activeSnap.RCID
 		}
 
-		turn, serr := account.client.StartNativeTurn(context.Background(), params, tools)
+		turn, serr := account.client.StartNativeTurn(withGenuineContinuation(context.Background(), continuing), params, tools)
 		if serr != nil {
 			lastErr = serr
 			if continuing && !sse.isStarted() && isSessionStaleError(serr) {

@@ -38,7 +38,7 @@ const (
 	defaultUserInfoURL      = "https://www.googleapis.com/oauth2/v3/userinfo"
 	maxGRPCFrameBytes       = 64 << 20
 	defaultMidStreamTimeout               = 120 * time.Second
-	defaultContinuationFirstOutputTimeout = 30 * time.Second
+	defaultContinuationFirstOutputTimeout = 60 * time.Second
 	defaultPostTreeTimeout                = 8 * time.Second
 	pathGetUserStatus       = "/assistant.mobile.robin.RobinService/GetUserStatus"
 	pathListConversations   = "/assistant.mobile.robin.RobinService/ListConversations"

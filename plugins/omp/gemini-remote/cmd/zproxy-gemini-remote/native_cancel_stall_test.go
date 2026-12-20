@@ -269,3 +269,80 @@ func TestContinuationWithOutputDoesNotTriggerFirstOutputTimeout(t *testing.T) {
 	}
 }
 
+
+func TestFreshChunkedTurnDoesNotTripContinuationFirstOutputTimeout(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pathProcessQuery:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			writeNativeTestProcessQueryIdentifiers(w, "c_fresh_chunk", "r_fresh_chunk")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Silent thinking longer than continuationFirstOutputTimeout.
+			time.Sleep(400 * time.Millisecond)
+			writeNativeTestProcessQueryTextFlags(w, "rc_fresh_chunk", "fresh answer", true)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+		case pathExecuteRemoteTools:
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			_, _ = readGRPCFrame(r.Body)
+			writeNativeTestConnectAck(w, "c_fresh_chunk")
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+		case pathAbortGeneration:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer close(stop)
+
+	cli, err := newRealRobinClient(testCred())
+	if err != nil {
+		t.Fatalf("newRealRobinClient: %v", err)
+	}
+	cli.baseURL = srv.URL
+	cli.h2Client = srv.Client()
+	cli.expiry = time.Now().Add(time.Hour)
+	cli.midStreamTimeout = 3 * time.Second
+	cli.continuationFirstOutputTimeout = 100 * time.Millisecond
+	cli.postTreeTimeout = 150 * time.Millisecond
+
+	// Fresh turn (no genuine continuation marker) whose CID already exists from prefix-chunk ingestion.
+	turn, err := cli.StartNativeTurn(context.Background(), proto.ChatQueryParams{Text: "final", Temporary: true, ConversationID: "c_fresh_chunk", ParentRequestID: "r_chunk"}, nil)
+	if err != nil {
+		t.Fatalf("StartNativeTurn: %v", err)
+	}
+	defer turn.markClosed()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev, ok := <-turn.events:
+			if !ok {
+				t.Fatal("events closed before done")
+			}
+			if ev.Kind == "error" {
+				t.Fatalf("fresh chunked turn errored: %v", ev.Err)
+			}
+			if ev.Kind == "done" {
+				if d := turn.diagSnapshot(); d.endReason == "continuation_first_output_timeout" {
+					t.Fatalf("fresh turn tripped continuation timeout")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for fresh chunked turn")
+		}
+	}
+}
