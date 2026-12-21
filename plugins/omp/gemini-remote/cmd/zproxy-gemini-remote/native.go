@@ -35,8 +35,8 @@ const (
 	bidiMaxStaleSessionCompletes = 3
 )
 
-var bidiProactiveRetryBase = 300 * time.Millisecond
-var bidiStaleSessionRetryBase = 150 * time.Millisecond
+var bidiProactiveRetryBase = 50 * time.Millisecond
+var bidiStaleSessionRetryBase = 100 * time.Millisecond
 
 // Timeout for the unary RobinService/AbortGeneration RPC issued before
 // delivering the last tool result of a parked turn when a trailing user steer
@@ -1592,7 +1592,10 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				// session. Back off and reconnect instead of permanently closing bidi
 				// while ProcessQuery is still active.
 				if isContinuation && !bidiSawCalls && !final.TreeCompleted && staleSessionCompletes < bidiMaxStaleSessionCompletes && final.ConversationID != "" {
-					delay := bidiStaleSessionRetryBase << staleSessionCompletes
+					var delay time.Duration
+					if staleSessionCompletes > 0 {
+						delay = bidiStaleSessionRetryBase << (staleSessionCompletes - 1)
+					}
 					staleSessionCompletes++
 					bidiSessionComplete = false
 					if scheduleBidiReconnect(delay) {
@@ -1993,10 +1996,6 @@ func (w *worker) consumeNativeTurn(
 				if isActionCard(buffered) {
 					continue
 				}
-				if looksLikeFailureReply(buffered) {
-					turn.markClosed()
-					return nativeConsumeOutcome{err: errRetryFailureReply, retryable: true}
-				}
 				if len(trimmed) < openingHoldBytes {
 					continue
 				}
@@ -2119,6 +2118,21 @@ func (w *worker) consumeNativeTurn(
 						}
 						_ = sse.writeSybillRefusalAndDone(sessionMeta)
 						return nativeConsumeOutcome{done: true}
+					}
+				}
+				if !flushedOpening && !st.contentFlushed && !st.toolCallsFlushed {
+					candidate := openingBuf.String()
+					if strings.TrimSpace(candidate) == "" {
+						candidate = final.Text
+					}
+					if looksLikeFailureReply(candidate) {
+						preview := sanitizeErrorText(candidate)
+						if len(preview) > 160 {
+							preview = preview[:160] + "..."
+						}
+						fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native canned failure reply drained cleanly len=%d preview=%q\n", len(candidate), preview)
+						turn.markClosed()
+						return nativeConsumeOutcome{err: errRetryFailureReply, retryable: true}
 					}
 				}
 				if !flushedOpening && openingBuf.Len() > 0 {

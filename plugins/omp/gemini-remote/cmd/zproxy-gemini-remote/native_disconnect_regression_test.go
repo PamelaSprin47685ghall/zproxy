@@ -33,8 +33,8 @@ func TestNativeRetryWaitsForPriorTurnTeardownAndAbortBeforeNextAttempt(t *testin
 			// Simulate runNativeTurn defer spawning an async AbortGeneration on cancel.
 			abortDone := make(chan struct{})
 			turn.setAbortDone(abortDone)
-			// Emit a canned failure reply so consumeNativeTurn cancels attempt 1 and retries.
-			turn.emit(nativeEvent{Kind: "text", Delta: "Something went wrong. Please try again later."})
+			// Emit excessive leading whitespace so consumeNativeTurn cancels attempt 1 mid-stream and retries.
+			turn.emit(nativeEvent{Kind: "text", Delta: strings.Repeat(" ", maxLeadingWhitespaceBytes+8)})
 			<-turn.ctx.Done()
 			mu.Lock()
 			events = append(events, "attempt1_done")
@@ -360,3 +360,102 @@ func TestNativeContinuationBidiRecoversMultipleStaleSessionCompletes(t *testing.
 	}
 }
 
+
+func TestNativeCannedFailureReplyDrainsToDoneWithoutMidStreamAbort(t *testing.T) {
+	var (
+		mu                sync.Mutex
+		attemptCount      int
+		attempt1Aborted   bool
+		attempt1Canceled  bool
+	)
+
+	fake := &fakeNativeRobinClient{fakeRobinClient: newFakeRobinClient()}
+	fake.abortHandler = func(ctx context.Context, cid, rid string) error {
+		mu.Lock()
+		attempt1Aborted = true
+		mu.Unlock()
+		return nil
+	}
+	fake.onNative = func(ctx context.Context, params proto.ChatQueryParams, tools []nativeToolSpec, turn *nativeTurnSession) {
+		mu.Lock()
+		attemptCount++
+		idx := attemptCount
+		mu.Unlock()
+
+		if idx == 1 {
+			turn.setSnapshot(conversationSnapshot{CID: "c_canned_1", RID: "r_canned_1"})
+			msg := "Something went wrong. Please try again later. https://support.google.com/gemini"
+			turn.emit(nativeEvent{Kind: "text", Delta: msg})
+			// Give consumeNativeTurn a moment; it must NOT cancel turn.ctx mid-stream.
+			time.Sleep(30 * time.Millisecond)
+			if turn.ctx.Err() != nil {
+				mu.Lock()
+				attempt1Canceled = true
+				mu.Unlock()
+				return
+			}
+			turn.emit(nativeEvent{
+				Kind: "done",
+				Final: &streamFinal{
+					Text:           msg,
+					ConversationID: "c_canned_1",
+					RequestID:      "r_canned_1",
+					ResponseID:     "rc_canned_1",
+					TreeCompleted:  true,
+					Terminal:       true,
+				},
+			})
+			return
+		}
+
+		turn.emit(nativeEvent{Kind: "text", Delta: "Clean retry after drained canned failure."})
+		turn.emit(nativeEvent{
+			Kind: "done",
+			Final: &streamFinal{
+				Text:           "Clean retry after drained canned failure.",
+				ConversationID: "c_canned_1",
+				RequestID:      "r_canned_2",
+				ResponseID:     "rc_canned_2",
+				TreeCompleted:  true,
+				Terminal:       true,
+			},
+		})
+	}
+
+	w := newWorker(func(cred accountCredentials) (robinClient, error) { return fake, nil })
+	defer w.closeAll()
+	tools := []map[string]any{{"type": "function", "function": map[string]any{"name": "bash", "parameters": map[string]any{"type": "object"}}}}
+
+	rec := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
+		"account":      testCred(),
+		"model":        "gemini-auto",
+		"native_tools": true,
+		"tools":        tools,
+		"prompt":       "Continue",
+		"session_anchor": map[string]any{
+			"cid":  "c_canned_1",
+			"rid":  "r_prev",
+			"rcid": "rc_prev",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "Something went wrong") {
+		t.Fatalf("canned failure reply leaked into SSE: %s", body)
+	}
+	if !strings.Contains(body, "Clean retry after drained canned failure.") {
+		t.Fatalf("expected clean retry output, got: %s", body)
+	}
+	mu.Lock()
+	gotAborted := attempt1Aborted
+	gotCanceled := attempt1Canceled
+	mu.Unlock()
+	if gotCanceled {
+		t.Fatalf("expected canned failure reply to drain to done without mid-stream cancel")
+	}
+	if gotAborted {
+		t.Fatalf("expected no AbortGeneration when canned failure reply drained cleanly to done")
+	}
+}
