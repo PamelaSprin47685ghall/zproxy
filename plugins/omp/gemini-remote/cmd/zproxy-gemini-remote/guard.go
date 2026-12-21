@@ -50,6 +50,45 @@ func isActionCard(text string) bool {
 	return actionCardPattern.MatchString(strings.TrimSpace(text))
 }
 
+// isPermissionActionCard reports whether text is a Robin-generated confirmation
+// card whose prose is solely a system permission notice followed by a trailing
+// action_card_content URL (e.g. network-access permission confirmation for
+// client:run_command). Unlike model-authored prose followed by a trailing card,
+// this notice must be suppressed completely rather than leaked to the user
+// before the session driver auto-confirms the card.
+func isPermissionActionCard(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	start := trailingActionCardStart(trimmed)
+	if start < 0 {
+		return false
+	}
+	prefix := strings.TrimSpace(trimmed[:start])
+	if prefix == "" || len(prefix) > openingHoldBytes {
+		return false
+	}
+	low := strings.ToLower(prefix)
+	markers := []string{
+		"support.google.com/gemini",
+		"requires network access",
+		"需要网络访问权限",
+		"gemini may make mistakes or share personal data",
+		"gemini 可能会犯错或共享个人数据",
+	}
+	for _, marker := range markers {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSuppressedActionCard reports whether an entire un-flushed turn should be
+// withheld as an internal Gemini action card (no visible delta.content emitted,
+// only the action_card SSE signal for automatic confirmation).
+func isSuppressedActionCard(text string) bool {
+	return isActionCard(text) || isPermissionActionCard(text)
+}
+
 func isSybillRefusalText(text string) bool {
 	return strings.Contains(text, "POLICY_DECISION_DENY") || strings.Contains(text, "3p_tool_sybill_policy")
 }

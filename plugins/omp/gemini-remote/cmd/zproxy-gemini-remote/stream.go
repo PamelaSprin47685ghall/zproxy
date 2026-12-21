@@ -745,7 +745,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 					}
 					return nil
 				}
-				if isActionCard(buffered) {
+				if isSuppressedActionCard(buffered) {
 					return nil
 				}
 				if looksLikeFailureReply(buffered) {
@@ -768,7 +768,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 			}
 			if ev.Terminal {
 				markFirstEvent()
-				if isActionCard(openingBuf.String()) {
+				if isSuppressedActionCard(openingBuf.String()) {
 					return nil
 				}
 				if !flushedOpening {
@@ -799,7 +799,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		}
 
 		if serr == nil && res != nil && res.Terminal {
-			if !flushedOpening && isActionCard(openingBuf.String()) {
+			if !flushedOpening && (isSuppressedActionCard(openingBuf.String()) || isSuppressedActionCard(res.Text)) {
 				if err := sse.writeDelta("action_card", "cancel"); err != nil {
 					return
 				}

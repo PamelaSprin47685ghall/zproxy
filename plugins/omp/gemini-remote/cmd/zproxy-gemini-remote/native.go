@@ -1993,7 +1993,7 @@ func (w *worker) consumeNativeTurn(
 					}
 					continue
 				}
-				if isActionCard(buffered) {
+				if isSuppressedActionCard(buffered) {
 					continue
 				}
 				if len(trimmed) < openingHoldBytes {
@@ -2005,7 +2005,7 @@ func (w *worker) consumeNativeTurn(
 					return nativeConsumeOutcome{err: err, retryable: retryable}
 				}
 			case "tool_calls":
-				if isActionCard(openingBuf.String()) {
+				if isSuppressedActionCard(openingBuf.String()) {
 					openingBuf.Reset()
 				}
 				if len(ev.ToolCalls) == 0 {
@@ -2069,8 +2069,9 @@ func (w *worker) consumeNativeTurn(
 				if final == nil {
 					final = &streamFinal{}
 				}
-				if !flushedOpening && (isActionCard(openingBuf.String()) || isActionCard(final.Text)) {
+				if !flushedOpening && (isSuppressedActionCard(openingBuf.String()) || isSuppressedActionCard(final.Text)) {
 					flushedOpening = true
+					cardSignalled = true
 					st.cardSignalled = true
 					if err := sse.writeDelta("action_card", "cancel"); err != nil {
 						turn.markClosed()

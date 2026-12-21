@@ -241,6 +241,10 @@ func TestNetworkAccessPermissionActionCardNotMisclassifiedAsFailure(t *testing.T
 			name: "en",
 			text: "I need to run a command that requires network access. This could include accessing the internet to download or share data. Gemini may make mistakes or share personal data. [Learn more](https://support.google.com/gemini/answer/13594961)\n\nhttp://googleusercontent.com/action_card_content/1959152063792017231",
 		},
+		{
+			name: "en_review_risks_zh_hl",
+			text: "I need to run a command that requires network access. This could include accessing the internet to download or share data. Gemini may make mistakes or share personal data. Review the risks (https://support.google.com/gemini/answer/17011627?hl=zh-CN).\n\nhttp://googleusercontent.com/action_card_content/1959152063792017231",
+		},
 	}
 
 	if !looksLikeFailureReply("Something went wrong. Visit https://support.google.com/gemini/answer/13594961 for help.") {
@@ -275,6 +279,9 @@ func TestNetworkAccessPermissionActionCardNotMisclassifiedAsFailure(t *testing.T
 			if !strings.Contains(body, "action_card") || strings.Contains(body, "googleusercontent") || !strings.Contains(body, "[DONE]") {
 				t.Fatalf("native permission card not signalled or leaked: %s", body)
 			}
+			if got := sseContent(body); got != "" {
+				t.Fatalf("native permission card prose leaked into visible content: %q", got)
+			}
 		})
 
 		t.Run("stream/"+tc.name, func(t *testing.T) {
@@ -300,6 +307,16 @@ func TestNetworkAccessPermissionActionCardNotMisclassifiedAsFailure(t *testing.T
 			if !strings.Contains(body, "action_card") || strings.Contains(body, "googleusercontent") || !strings.Contains(body, "[DONE]") {
 				t.Fatalf("stream permission card not signalled or leaked: %s", body)
 			}
+			if got := sseContent(body); got != "" {
+				t.Fatalf("stream permission card prose leaked into visible content: %q", got)
+			}
 		})
+	}
+}
+
+func TestNormalShortProseTrailingCardNotSuppressed(t *testing.T) {
+	text := "我先检查一下构建日志，然后继续修复。\n\nhttp://googleusercontent.com/action_card_content/1959152063792017231"
+	if isPermissionActionCard(text) || isSuppressedActionCard(text) {
+		t.Fatalf("normal short prose before trailing card was wrongly classified as permission card")
 	}
 }
