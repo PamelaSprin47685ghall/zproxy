@@ -313,5 +313,78 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['response']['choices'][0]['message']['tool_calls'][0]['function']['name'], 'lookup')
 
 
+
+    async def test_unlimited_concurrent_tasks_and_duplicate_id_rejection(self):
+        import asyncio
+        import json as _json
+
+        class FakeReader:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            async def readline(self):
+                if not self._lines:
+                    await asyncio.sleep(0.05)
+                    return b""
+                return self._lines.pop(0)
+
+        class FakeWriter:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        gate = asyncio.Event()
+        entered = 0
+        all_entered = asyncio.Event()
+        count = 40
+
+        async def fake_execute(peer, identifier, request, options):
+            nonlocal entered
+            entered += 1
+            if entered == count:
+                all_entered.set()
+            await gate.wait()
+            await peer.send({"type": "result", "id": identifier, "response": {"ok": True}, "meta": {}})
+
+        lines = [
+            (_json.dumps({"type": "run", "id": str(i), "request": {}, "options": {}}) + "\n").encode()
+            for i in range(count)
+        ]
+        # Also send a duplicate id while task "0" is still in flight
+        lines.append((_json.dumps({"type": "run", "id": "0", "request": {}, "options": {}}) + "\n").encode())
+
+        reader = FakeReader(lines)
+        writer = FakeWriter()
+        peer = worker.Peer(reader, writer)
+        orig_execute = worker.execute
+        worker.execute = fake_execute
+        try:
+            run_task = asyncio.create_task(peer.run())
+            await asyncio.wait_for(all_entered.wait(), timeout=2.0)
+            self.assertEqual(len(peer.tasks), count)
+            gate.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+        finally:
+            worker.execute = orig_execute
+
+        sent = [_json.loads(line.decode()) for line in writer.lines]
+        errors = [m for m in sent if m.get("type") == "error"]
+        results = [m for m in sent if m.get("type") == "result"]
+        self.assertEqual(len(results), count)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["id"], "0")
+        self.assertEqual(errors[0]["error"], "duplicate id")
+
 if __name__ == "__main__":
     unittest.main()

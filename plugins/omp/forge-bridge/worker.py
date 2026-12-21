@@ -43,7 +43,6 @@ from forge.proxy.convert import (
 from forge.tools.respond import RESPOND_TOOL_NAME, respond_definition
 
 LIMIT = 16 * 1024 * 1024
-MAX_REQUESTS = 32
 
 INJECTED_RESPOND_RETRY_NUDGE = (
     "Your previous response was not a valid tool call. If more tool work is needed, "
@@ -396,8 +395,8 @@ class Peer:
                 msg = json.loads(line)
                 kind, identifier = msg.get("type"), msg.get("id")
                 if kind == "run":
-                    if identifier in self.tasks or len(self.tasks) >= MAX_REQUESTS:
-                        await self.send({"type": "error", "id": identifier, "error": "request limit or duplicate id"})
+                    if identifier in self.tasks:
+                        await self.send({"type": "error", "id": identifier, "error": "duplicate id"})
                     else:
                         self.tasks[identifier] = asyncio.create_task(execute(self, identifier, msg["request"], msg.get("options") or {}))
                 elif kind == "cancel":

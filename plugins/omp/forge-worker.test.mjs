@@ -176,3 +176,32 @@ test("malformed arguments exhaust the tool error budget", async () => {
     expect(result.meta.validationErrors).toEqual(["tool_arg_validation", "tool_arg_validation", "tool_arg_validation"]);
   } finally { await worker.close(); }
 });
+
+test("allows more than 32 concurrent in-flight requests", async () => {
+  const worker = createForgeWorker();
+  try {
+    const count = 40;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let inFlight = 0;
+    let allEntered;
+    const ready = new Promise(resolve => { allEntered = resolve; });
+    const promises = Array.from({ length: count }, () =>
+      worker.runForge({
+        request: request(),
+        infer: async () => {
+          if (++inFlight === count) allEntered();
+          await gate;
+          return call("lookup");
+        },
+      })
+    );
+    await ready;
+    release();
+    const results = await Promise.all(promises);
+    expect(results).toHaveLength(count);
+    for (const result of results) {
+      expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    }
+  } finally { await worker.close(); }
+});

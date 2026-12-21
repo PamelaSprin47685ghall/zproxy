@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { createPrivateSocketProcess } from "./lib/worker-process.mjs";
 
 const LIMIT = 16 * 1024 * 1024;
-const MAX_REQUESTS = 32;
 const pythonPath = fileURLToPath(new URL("./forge/venv/bin/python", import.meta.url));
 const bridgePath = fileURLToPath(new URL("./forge-bridge/worker.py", import.meta.url));
 const bundleSite = fileURLToPath(new URL("./forge/site-packages/forge", import.meta.url));
@@ -130,7 +129,6 @@ export function createForgeWorker({ python = pythonPath, bridge = bridgePath, on
       await start();
       if (stopping) throw new Error("Forge worker is closed.");
       if (signal?.aborted) throw signal.reason ?? new Error("Forge request cancelled.");
-      if (pending.size >= MAX_REQUESTS) throw new Error("Forge request limit reached.");
       const id = String(++nextId);
       return new Promise((resolve, reject) => {
         const finish = (fn) => (value) => {
