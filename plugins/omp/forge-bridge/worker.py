@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 
 from forge.clients.base import (
@@ -19,6 +20,7 @@ from forge.clients.requests import request_extras
 from forge.context.manager import ContextManager
 from forge.context.strategies import NoCompact
 from forge.core.codecs import argument_value, render_openai, replay_messages
+from forge.core.reasoning import REASONING_MESSAGE_FIELDS
 from forge.core.inference import run_inference
 from forge.core.messages import (
     ConversationState,
@@ -121,15 +123,59 @@ def extract_reasoning(reply: RichMessage | None, fallback: str | None = None) ->
     return fallback
 
 
+def prepare_forge_messages(raw_messages):
+    """Normalize OpenAI messages for Forge codecs while preserving multimodal blocks for replay."""
+    sentinel = f"__zproxy_raw_content_{id(raw_messages)}__"
+    raw_contents = {}
+    prepared = []
+    for index, message in enumerate(raw_messages):
+        if not isinstance(message, dict):
+            prepared.append(message)
+            continue
+        item = dict(message)
+        if item.get("role") == "developer":
+            item["role"] = "system"
+        if item.get("role") == "assistant":
+            for key in REASONING_MESSAGE_FIELDS:
+                if key in item and item[key] is None:
+                    item.pop(key)
+        content = item.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, dict) and isinstance(block.get("type"), str) and block.get("type") != "text"
+            for block in content
+        ):
+            raw_contents[index] = content
+            item["content"] = [
+                block
+                for block in content
+                if isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text")
+            ]
+            item[sentinel] = index
+        prepared.append(item)
+    return prepared, raw_contents, sentinel
+
+
 class Client:
     api_format = "openai"
 
-    def __init__(self, peer, identifier, model, reasoning_replay="full", raw_openai_messages=None, raw_tools=None):
+    def __init__(
+        self,
+        peer,
+        identifier,
+        model,
+        reasoning_replay="full",
+        raw_openai_messages=None,
+        raw_tools=None,
+        raw_contents=None,
+        raw_content_sentinel=None,
+    ):
         self.peer, self.identifier, self.model = peer, identifier, model
         self.injected_respond = False
         self.reasoning_replay = reasoning_replay
         self.raw_openai_messages = raw_openai_messages
         self.raw_tools = raw_tools if raw_tools is not None else []
+        self.raw_contents = raw_contents if raw_contents is not None else {}
+        self.raw_content_sentinel = raw_content_sentinel
         self.attempts = 0
         self.pending = None
         self.reasoning = None
@@ -146,6 +192,11 @@ class Client:
             messages = list(self.raw_openai_messages)
         else:
             messages = render_openai(replay_messages(state, metadata.reasoning_replay))
+            if self.raw_content_sentinel and self.raw_contents:
+                for message in messages:
+                    index = message.pop(self.raw_content_sentinel, None)
+                    if index in self.raw_contents:
+                        message["content"] = deepcopy(self.raw_contents[index])
         body = request_extras(metadata, "openai")
         body["messages"] = messages
         body["stream"] = False
@@ -253,8 +304,9 @@ async def execute_request(peer, identifier, body, options):
             output = emit_text(text, model, stream, usage, reasoning)
         else:
             try:
-                messages = [{**message, "role": "system"} if message.get("role") == "developer" else message
-                            for message in body.get("messages", [])]
+                messages, raw_contents, sentinel = prepare_forge_messages(body.get("messages", []))
+                client.raw_contents = raw_contents
+                client.raw_content_sentinel = sentinel
                 metadata = RequestMetadata(model=model, extra_fields=passthrough, reasoning_replay=replay)
                 result = await run_inference(
                     state=openai_to_messages(messages),

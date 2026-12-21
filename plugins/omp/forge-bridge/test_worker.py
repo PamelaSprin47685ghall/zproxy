@@ -263,5 +263,55 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['response']['choices'][0]['message']['tool_calls'][0]['function']['name'], name)
 
 
+    async def test_multimodal_compaction_and_null_reasoning_survive_retries(self):
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    message = ({'content': 'bare'} if data['attempt'] == 1 else
+                               {'tool_calls': [{'function': {'name': 'lookup', 'arguments': '{}'}}]})
+                    self.clients['id'].pending.set_result({'choices': [{'message': message}]})
+
+        frame_1 = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}
+        frame_2 = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,BBBB'}}
+        tool_img = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,CCCC'}}
+        compaction_content = [{'type': 'text', 'text': 'compacted summary'}, frame_1, frame_2]
+        image_only_content = [frame_1]
+        tool_content = [{'type': 'text', 'text': 'ok'}, tool_img]
+        body = {
+            'model': 'muse-code/muse-ember-1.1',
+            'messages': [
+                {'role': 'developer', 'content': 'system instructions'},
+                {'role': 'user', 'content': compaction_content},
+                {
+                    'role': 'assistant',
+                    'content': None,
+                    'reasoning_content': None,
+                    'tool_calls': [{'id': 'call_1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{}'}}],
+                },
+                {'role': 'tool', 'tool_call_id': 'call_1', 'content': tool_content},
+                {'role': 'user', 'content': image_only_content},
+            ],
+            'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}],
+        }
+        peer = Peer()
+        await worker.execute_request(peer, 'id', body, {})
+        first, second, result = peer.sent
+        self.assertEqual(first['body']['messages'][1]['content'], compaction_content)
+        self.assertEqual(first['body']['messages'][3]['content'], tool_content)
+        self.assertEqual(first['body']['messages'][4]['content'], image_only_content)
+        self.assertEqual(second['body']['messages'][1]['content'], compaction_content)
+        self.assertEqual(second['body']['messages'][3]['content'], tool_content)
+        self.assertEqual(second['body']['messages'][4]['content'], image_only_content)
+        for msg in second['body']['messages']:
+            for key in msg:
+                self.assertFalse(key.startswith('__zproxy_raw_content_'), f'leaked sentinel key: {key}')
+        self.assertEqual(result['meta']['attempts'], 2)
+        self.assertEqual(result['response']['choices'][0]['message']['tool_calls'][0]['function']['name'], 'lookup')
+
+
 if __name__ == "__main__":
     unittest.main()
