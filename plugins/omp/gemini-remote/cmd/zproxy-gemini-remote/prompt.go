@@ -47,6 +47,7 @@ type chatRequest struct {
 	ToolChoice   json.RawMessage    `json:"tool_choice,omitempty"`
 	ParkedTurnID string             `json:"parked_turn_id,omitempty"`
 	ToolResults  []nativeToolResult `json:"tool_results,omitempty"`
+	AllowSybillRetry bool           `json:"allow_sybill_retry,omitempty"`
 
 	// Protocol-level options.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`

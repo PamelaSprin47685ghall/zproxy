@@ -1757,6 +1757,8 @@ func (w *worker) emitNativeThoughtDelta(sse *sseWriter, st *nativeStreamState, d
 	return sse.writeDelta("reasoning_content", out)
 }
 
+var errRetrySybillRefusal = errors.New("upstream returned 3p sybill refusal without tool calls")
+
 type nativeConsumeOutcome struct {
 	parked    bool
 	done      bool
@@ -1986,6 +1988,48 @@ func (w *worker) consumeNativeTurn(
 						return nativeConsumeOutcome{err: err}
 					}
 					textAccum.WriteString(cancelledCard)
+				}
+				if req.AllowSybillRetry && !st.toolCallsFlushed && !st.contentFlushed && !flushedOpening && turn.diagSnapshot().clientCalls == 0 {
+					candidate := openingBuf.String()
+					if strings.TrimSpace(candidate) == "" {
+						candidate = final.Text
+					}
+					if isSybillRefusalText(candidate) {
+						snap := conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID}
+						if snap.CID == "" || snap.RID == "" || snap.RCID == "" {
+							prev := turn.snapshotState()
+							if snap.CID == "" {
+								snap.CID = prev.CID
+							}
+							if snap.RID == "" {
+								snap.RID = prev.RID
+							}
+							if snap.RCID == "" {
+								snap.RCID = prev.RCID
+							}
+						}
+						w.sessions.deleteByParked(turn)
+						turn.markClosed()
+						if snap.CID != "" && !req.Account.SaveHistory {
+							w.sessions.markTemporary(snap.CID, account.handle, ttl)
+						}
+						fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native sybill refusal detected before content flush sseStarted=%v textLen=%d cid=%s\n",
+							sse.isStarted(), len(candidate), snap.CID)
+						if !sse.isStarted() {
+							return nativeConsumeOutcome{err: errRetrySybillRefusal, retryable: false}
+						}
+						var sessionMeta map[string]any
+						if snap.CID != "" && snap.RID != "" && snap.RCID != "" {
+							sessionMeta = map[string]any{
+								"cid":            snap.CID,
+								"rid":            snap.RID,
+								"rcid":           snap.RCID,
+								"context_tokens": promptTokensEst,
+							}
+						}
+						_ = sse.writeSybillRefusalAndDone(sessionMeta)
+						return nativeConsumeOutcome{done: true}
+					}
 				}
 				if !flushedOpening && openingBuf.Len() > 0 {
 					if err := flushOpening(); err != nil {
@@ -2257,6 +2301,10 @@ func (w *worker) handleNativeChat(
 			}
 			outcome := w.consumeNativeTurn(rw, r, sse, entry.batch.turn, req, account, model, "", ttl, st, prompt, cached)
 			if outcome.err != nil && !sse.isStarted() {
+				if errors.Is(outcome.err, errRetrySybillRefusal) {
+					writeErrorJSON(rw, http.StatusConflict, "conflict_error", "sybill_refusal", outcome.err.Error())
+					return
+				}
 				if outcome.retryable || isTransientUpstreamError(outcome.err) || isSessionStaleError(outcome.err) {
 					writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", outcome.err.Error())
 					return
@@ -2393,6 +2441,10 @@ func (w *worker) handleNativeChat(
 		}
 		fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native attempt=%d/%d failed retryable=%v sseStarted=%v continuing=%v promptBytes=%d chunks=%d err=%v\n",
 			attempt+1, maxChatRetries, outcome.retryable, sse.isStarted(), continuing, len(promptText), len(req.PrefixChunks), lastErr)
+		if errors.Is(lastErr, errRetrySybillRefusal) && !sse.isStarted() {
+			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "sybill_refusal", lastErr.Error())
+			return
+		}
 		if continuing && !sse.isStarted() && isSessionStaleError(lastErr) {
 			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", lastErr.Error())
 			return

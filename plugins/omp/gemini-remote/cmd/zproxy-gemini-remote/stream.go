@@ -422,6 +422,38 @@ func (s *sseWriter) writeSessionAndDone(session any) error {
 	return nil
 }
 
+// writeSybillRefusalAndDone emits a private zproxy_sybill_refusal control
+// frame (consumed and stripped by JS) followed by optional zproxy_session
+// and data: [DONE] when SSE has already started (e.g. thoughts were
+// streamed) so JS can invalidate the poisoned session and seamlessly rebuild.
+func (s *sseWriter) writeSybillRefusalAndDone(session any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.beginLocked(); err != nil {
+		return err
+	}
+	if err := s.writeChunkLocked(map[string]any{
+		"id":                    s.id,
+		"zproxy_sybill_refusal": true,
+	}); err != nil {
+		return err
+	}
+	if session != nil {
+		if err := s.writeChunkLocked(map[string]any{
+			"id":             s.id,
+			"zproxy_session": session,
+		}); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprint(s.rw, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	s.flushLocked()
+	s.lastIO = time.Now()
+	return nil
+}
+
 func (s *sseWriter) writePingIfIdle(threshold time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

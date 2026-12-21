@@ -16,6 +16,11 @@ const utf8 = new TextEncoder();
 // user clicks the card's primary button: the bare button value is submitted as
 // the next user turn on the SAME (cid, rid, rcid) anchor.
 const ACTION_CARD_APPROVAL_OPTIONS = ["始终允许", "允许", "Always allow", "Allow"];
+const SYBILL_REFUSAL_RE = /\b3p[a-z0-9_.:/-]{0,64}sybil/i;
+
+export function isSybillRefusalText(text) {
+  return typeof text === "string" && text.length > 0 && SYBILL_REFUSAL_RE.test(text);
+}
 const MAX_ACTION_CARD_APPROVALS = ACTION_CARD_APPROVAL_OPTIONS.length;
 
 function isRecord(value) {
@@ -473,7 +478,7 @@ export async function readRetryableSessionConflict(response) {
     const cloned = response.clone();
     const body = await cloned.json();
     const code = body?.error?.code;
-    if (code === "cid_busy" || code === "session_stale" || code === "parked_gone") {
+    if (code === "cid_busy" || code === "session_stale" || code === "parked_gone" || code === "sybill_refusal") {
       return code;
     }
   } catch {}
@@ -515,6 +520,7 @@ export function buildWorkerChatPayload({
   sanitizeUser = null,
   xmlSuffixHeader = false,
   forceAnchorPlan = null,
+  allowSybillRetry = false,
 }) {
   const messages = Array.isArray(prepared.messages) ? prepared.messages : [];
   const tools = prepared.tools ?? [];
@@ -527,7 +533,12 @@ export function buildWorkerChatPayload({
     include_usage: true,
     ...(settings.continueSession && settings.sessionTtlMs ? { session_ttl_ms: settings.sessionTtlMs } : {}),
     ...(native
-      ? { native_tools: true, ...(tools ? { tools } : {}), ...(toolChoice ? { tool_choice: toolChoice } : {}) }
+      ? {
+          native_tools: true,
+          ...(allowSybillRetry ? { allow_sybill_retry: true } : {}),
+          ...(tools ? { tools } : {}),
+          ...(toolChoice ? { tool_choice: toolChoice } : {}),
+        }
       : {}),
     ...(!native && prepared.useXmlDecode ? { client_tools: true } : {}),
   };
@@ -624,7 +635,7 @@ export async function dispatchWorkerTurn({
   canonicalVariantFn = null,
   guardStream = null,
 }) {
-  const makePayload = (continueSession, forceAnchorPlan = null) =>
+  const makePayload = (continueSession, forceAnchorPlan = null, { allowSybillRetry = native } = {}) =>
     buildWorkerChatPayload({
       account,
       modelId: model.id,
@@ -640,9 +651,11 @@ export async function dispatchWorkerTurn({
       sanitizeUser,
       xmlSuffixHeader,
       forceAnchorPlan,
+      allowSybillRetry,
     });
 
-  let built = makePayload(settings.continueSession);
+  let built = makePayload(settings.continueSession, null, { allowSybillRetry: native });
+  let sybillRetried = false;
   let invalidated = false;
   const invalidateCurrentSession = (reason, snapshot = null) => {
     if (invalidated) return;
@@ -686,12 +699,27 @@ export async function dispatchWorkerTurn({
   if (conflict) {
     const matched = built.plan?.matchedDepth ?? 0;
     const total = built.plan?.totalKeys ?? (prepared.messages?.length ?? 0);
-    if (
+    if (conflict === "sybill_refusal") {
+      if (built.plan?.anchor?.cid) {
+        sessionDriver.invalidateConversation(built.plan.anchor.cid);
+      } else if (built.plan?.matchedNode) {
+        sessionDriver.invalidateNode(built.plan.matchedNode);
+      }
+      sybillRetried = true;
+      invalidated = false;
+      built = makePayload(false, null, { allowSybillRetry: false });
+      const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
+      process.stderr.write(
+        "[gemini-session] fallback reason=sybill_refusal_to_fresh matched=" + matched + "/" + total +
+        " conflict=" + conflict + " prefixChunks=" + freshChunks + "\n",
+      );
+      reply = await sendChat(built.payload);
+    } else if (
       (conflict === "parked_gone" || conflict === "session_stale") &&
       built.plan?.action === "parked_resume" &&
       built.plan?.anchor
     ) {
-      const anchorBuilt = makePayload(true, built.plan);
+      const anchorBuilt = makePayload(true, built.plan, { allowSybillRetry: native && !sybillRetried });
       const anchorChunks = anchorBuilt.payload?.prefix_chunks?.length ?? 0;
       const reason = conflict === "parked_gone" ? "parked_gone_to_anchor" : "session_stale_to_anchor";
       process.stderr.write(
@@ -702,27 +730,32 @@ export async function dispatchWorkerTurn({
       reply = await sendChat(built.payload);
       const anchorConflict = await readRetryableSessionConflict(reply);
       if (anchorConflict) {
-        if (built.plan?.matchedNode) {
-          sessionDriver.invalidateNode(built.plan.matchedNode);
-        } else if (built.plan?.anchor?.cid) {
+        if (built.plan?.anchor?.cid) {
           sessionDriver.invalidateConversation(built.plan.anchor.cid);
+        } else if (built.plan?.matchedNode) {
+          sessionDriver.invalidateNode(built.plan.matchedNode);
         }
-        built = makePayload(false);
+        const isAnchorSybill = anchorConflict === "sybill_refusal";
+        if (isAnchorSybill) sybillRetried = true;
+        invalidated = false;
+        built = makePayload(false, null, { allowSybillRetry: native && !sybillRetried });
         const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
         process.stderr.write(
-          "[gemini-session] fallback reason=anchor_conflict_to_fresh matched=" + matched + "/" + total +
+          "[gemini-session] fallback reason=" + (isAnchorSybill ? "anchor_sybill_refusal_to_fresh" : "anchor_conflict_to_fresh") +
+          " matched=" + matched + "/" + total +
           " conflict=" + anchorConflict + " prefixChunks=" + freshChunks + "\n",
         );
         reply = await sendChat(built.payload);
         conflict = anchorConflict;
       }
     } else {
-      if (built.plan?.matchedNode) {
-        sessionDriver.invalidateNode(built.plan.matchedNode);
-      } else if (built.plan?.anchor?.cid) {
+      if (built.plan?.anchor?.cid) {
         sessionDriver.invalidateConversation(built.plan.anchor.cid);
+      } else if (built.plan?.matchedNode) {
+        sessionDriver.invalidateNode(built.plan.matchedNode);
       }
-      built = makePayload(false);
+      invalidated = false;
+      built = makePayload(false, null, { allowSybillRetry: native && !sybillRetried });
       const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
       process.stderr.write(
         "[gemini-session] fallback reason=conflict_to_fresh matched=" + matched + "/" + total +
@@ -741,6 +774,27 @@ export async function dispatchWorkerTurn({
       signal: controller.signal,
       modelAlias,
       onIncomplete: (snapshot, reason) => invalidateCurrentSession(reason || "stream_incomplete", snapshot),
+      onSybillRebuild: native && !sybillRetried
+        ? async ({ snapshot, reason, textLen }) => {
+            const prevCid = built.plan?.anchor?.cid || snapshot?.cid || "";
+            if (prevCid) {
+              sessionDriver.invalidateConversation(prevCid);
+            } else if (built.plan?.matchedNode) {
+              sessionDriver.invalidateNode(built.plan.matchedNode);
+            }
+            sybillRetried = true;
+            invalidated = false;
+            built = makePayload(false, null, { allowSybillRetry: false });
+            const freshChunks = built.payload?.prefix_chunks?.length ?? 0;
+            process.stderr.write(
+              "[gemini-session] fallback reason=" + reason +
+              " prevCid=" + (prevCid || "none") +
+              " textLen=" + textLen +
+              " prefixChunks=" + freshChunks + "\n",
+            );
+            return await sendChat(built.payload);
+          }
+        : null,
       onCardFollowUp: async ({ snapshot, approvalText }) => {
         if (!snapshot?.cid || !snapshot?.rid) {
           throw new Error("Gemini action card confirmation requires a complete session anchor.");
@@ -810,6 +864,7 @@ export function interceptSessionAndCards({
   signal,
   modelAlias = "",
   onCardFollowUp,
+  onSybillRebuild = null,
   onSessionSnapshot,
   onIncomplete,
 }) {
@@ -834,16 +889,25 @@ export function interceptSessionAndCards({
     let publicId;
     let previousUsage;
     let turnText = "";
+    let cardApprovals = 0;
+    let sybillRetried = false;
+    let emittedDownstream = false;
+    let isContinuation = false;
 
     try {
-    for (let attempt = 0; attempt <= MAX_ACTION_CARD_APPROVALS; attempt += 1) {
+    while (true) {
       const scanner = createSseScanner();
+      const canSybillRetry = typeof onSybillRebuild === "function" && !sybillRetried;
       let card = false;
+      let sybillSignalled = false;
+      let sybillRebuildNeeded = false;
+      let sybillRebuildReason = "";
       let stopped = false;
       let done = false;
       let visible = false;
       let turnSnapshot = null;
       const toolCallsByIndex = new Map();
+      const heldTerminalBlocks = [];
       let committed = false;
 
       const commitSession = async () => {
@@ -861,25 +925,71 @@ export function interceptSessionAndCards({
         }
       };
 
+      const encodeDataFrame = (block, value, delta) => {
+        if (!isContinuation) {
+          emittedDownstream = true;
+          if (modelAlias && value && typeof value === "object" && typeof value.model === "string" && value.model !== modelAlias) {
+            return utf8.encode("data: " + JSON.stringify({ ...value, model: modelAlias }) + "\n\n");
+          }
+          return utf8.encode(block + "\n\n");
+        }
+        if (!value || value.error) throw new Error("Gemini continuation failed.");
+        if (delta?.role && !visible && !delta.reasoning_content && !(Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)) {
+          return null;
+        }
+        if (value.id && publicId) value.id = publicId;
+        if (modelAlias && typeof value.model === "string") value.model = modelAlias;
+        if (value.usage && previousUsage) {
+          const usage = value.usage;
+          usage.completion_tokens += previousUsage.completion_tokens;
+          usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+          const reasoning = previousUsage.completion_tokens_details?.reasoning_tokens;
+          if (reasoning) {
+            const details = usage.completion_tokens_details ??= {};
+            details.reasoning_tokens = (details.reasoning_tokens ?? 0) + reasoning;
+          }
+        }
+        emittedDownstream = true;
+        return utf8.encode("data: " + JSON.stringify(value) + "\n\n");
+      };
+
       async function* process(blocks) {
         for (const block of blocks) {
           const frame = parseSseFrame(block);
           if (!frame.data) {
-            yield utf8.encode(`${block}\n\n`);
+            yield utf8.encode(block + "\n\n");
             continue;
           }
           if (done) throw new Error("Unexpected event after Gemini completion.");
           if (frame.isDone) {
             done = true;
             if (!card) {
+              const shouldSybillRebuild = canSybillRetry && (
+                sybillSignalled || (toolCallsByIndex.size === 0 && isSybillRefusalText(turnText))
+              );
+              if (shouldSybillRebuild) {
+                sybillRebuildNeeded = true;
+                sybillRebuildReason = sybillSignalled
+                  ? "sybill_refusal_signal_to_fresh"
+                  : "sybill_refusal_stream_to_fresh";
+                continue;
+              }
+              for (const held of heldTerminalBlocks) {
+                const encoded = encodeDataFrame(held.block, held.value, held.delta);
+                if (encoded) yield encoded;
+              }
               await commitSession();
               completed = true;
-              yield utf8.encode(`${block}\n\n`);
+              yield utf8.encode(block + "\n\n");
             }
             continue;
           }
           const value = frame.json();
-          // Private worker-to-JS session snapshot frame: consume & strip.
+          // Private worker-to-JS control frames: consume & strip.
+          if (value && typeof value === "object" && value.zproxy_sybill_refusal === true) {
+            sybillSignalled = true;
+            continue;
+          }
           if (value && typeof value === "object" && isRecord(value.zproxy_session)) {
             turnSnapshot = value.zproxy_session;
             latestSnapshot = turnSnapshot;
@@ -917,52 +1027,60 @@ export function interceptSessionAndCards({
               toolCallsByIndex.set(index, prev);
             }
           }
+          const isTerminalStopFrame = choice?.finish_reason === "stop" && toolCallsByIndex.size === 0;
+          const isPostStopFrame = stopped && !choice?.finish_reason && toolCallsByIndex.size === 0;
           if (choice?.finish_reason) stopped = true;
-          if (attempt === 0) {
-            if (modelAlias && value && typeof value === "object" && typeof value.model === "string" && value.model !== modelAlias) {
-              yield utf8.encode(`data: ${JSON.stringify({ ...value, model: modelAlias })}\n\n`);
-            } else {
-              yield utf8.encode(`${block}\n\n`);
-            }
+
+          if (canSybillRetry && (isTerminalStopFrame || isPostStopFrame)) {
+            heldTerminalBlocks.push({ block, value, delta });
             continue;
           }
-          if (!value || value.error) throw new Error("Gemini continuation failed.");
-          if (delta?.role && !visible && !delta.reasoning_content && !(Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)) continue;
-          if (value.id && publicId) value.id = publicId;
-          if (modelAlias && typeof value.model === "string") value.model = modelAlias;
-          if (value.usage && previousUsage) {
-            const usage = value.usage;
-            usage.completion_tokens += previousUsage.completion_tokens;
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
-            const reasoning = previousUsage.completion_tokens_details?.reasoning_tokens;
-            if (reasoning) {
-              const details = usage.completion_tokens_details ??= {};
-              details.reasoning_tokens = (details.reasoning_tokens ?? 0) + reasoning;
-            }
-          }
-          yield utf8.encode(`data: ${JSON.stringify(value)}\n\n`);
+
+          const encoded = encodeDataFrame(block, value, delta);
+          if (encoded) yield encoded;
         }
       }
 
       for await (const chunk of reply.body) yield* process(scanner.push(chunk));
       yield* process(scanner.flush());
 
+      if (sybillRebuildNeeded) {
+        sybillRetried = true;
+        isContinuation = emittedDownstream;
+        const refusedTextLen = turnText.length;
+        turnText = "";
+        previousUsage = undefined;
+        signal?.throwIfAborted();
+        reply = await onSybillRebuild({
+          snapshot: turnSnapshot ?? latestSnapshot,
+          reason: sybillRebuildReason,
+          textLen: refusedTextLen,
+        });
+        if (!reply?.ok || !reply.body) {
+          await reply?.body?.cancel?.();
+          throw new Error("Gemini sybill rebuild failed (" + (reply?.status ?? "no response") + ").");
+        }
+        continue;
+      }
+
       if (!card) return;
       if (!stopped || !done) throw new Error("Incomplete Gemini action card turn.");
-      if (attempt >= MAX_ACTION_CARD_APPROVALS) throw new Error("Gemini action card remained unconfirmed after approval attempts.");
+      if (cardApprovals >= MAX_ACTION_CARD_APPROVALS) throw new Error("Gemini action card remained unconfirmed after approval attempts.");
       signal?.throwIfAborted();
       if (typeof onCardFollowUp !== "function") {
         throw new Error("Gemini action card follow-up is unavailable.");
       }
 
+      isContinuation = emittedDownstream;
       reply = await onCardFollowUp({
         snapshot: turnSnapshot ?? latestSnapshot,
-        approvalText: ACTION_CARD_APPROVAL_OPTIONS[attempt],
-        attempt,
+        approvalText: ACTION_CARD_APPROVAL_OPTIONS[cardApprovals],
+        attempt: cardApprovals,
       });
+      cardApprovals += 1;
       if (!reply?.ok || !reply.body) {
         await reply?.body?.cancel?.();
-        throw new Error(`Gemini action card confirmation failed (${reply?.status ?? "no response"}).`);
+        throw new Error("Gemini action card confirmation failed (" + (reply?.status ?? "no response") + ").");
       }
     }
     } finally {
