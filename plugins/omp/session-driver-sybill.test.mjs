@@ -50,10 +50,11 @@ function makeArgs(sessionDriver, currentWorker, messages, { native = true, safeL
 describe("mac-native sybill refusal full-history chunked rebuild retry", () => {
   test("isSybillRefusalText matches 3p...sybil(l) variants only", () => {
     expect(isSybillRefusalText("Blocked by 3p_tool_sybill_policy.")).toBe(true);
-    expect(isSybillRefusalText("Denied due to 3p_tool_sybil_policy")).toBe(true);
-    expect(isSybillRefusalText("因3p_tool_sybill_policy拒绝")).toBe(true);
-    expect(isSybillRefusalText("Normal reply without refusal")).toBe(false);
-    expect(isSybillRefusalText("3p tools and later sybil in another sentence")).toBe(false);
+    expect(isSybillRefusalText("status POLICY_DECISION_DENY")).toBe(true);
+    expect(isSybillRefusalText("3p_tool_sybil_policy")).toBe(false);
+    expect(isSybillRefusalText("policy_decision_deny")).toBe(false);
+    expect(isSybillRefusalText("3P-SYBILL")).toBe(false);
+    expect(isSybillRefusalText("Normal reply")).toBe(false);
   });
 
   test("409 sybill_refusal invalidates poisoned session and rebuilds via full-history prefix chunks", async () => {

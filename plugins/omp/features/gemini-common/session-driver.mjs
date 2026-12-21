@@ -16,10 +16,9 @@ const utf8 = new TextEncoder();
 // user clicks the card's primary button: the bare button value is submitted as
 // the next user turn on the SAME (cid, rid, rcid) anchor.
 const ACTION_CARD_APPROVAL_OPTIONS = ["始终允许", "允许", "Always allow", "Allow"];
-const SYBILL_REFUSAL_RE = /\b3p[a-z0-9_.:/-]{0,64}sybil/i;
 
 export function isSybillRefusalText(text) {
-  return typeof text === "string" && text.length > 0 && SYBILL_REFUSAL_RE.test(text);
+  return typeof text === "string" && (text.includes("POLICY_DECISION_DENY") || text.includes("3p_tool_sybill_policy"));
 }
 const MAX_ACTION_CARD_APPROVALS = ACTION_CARD_APPROVAL_OPTIONS.length;
 

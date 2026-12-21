@@ -28,7 +28,6 @@ var (
 	quotaClaimRe  = regexp.MustCompile(`(?i)\b(?:quota|usage\s+limit|rate\s+limit|tool\s+limit|call\s+limit)\b.*\b(?:exhausted|exceeded|reached|hit|remaining)\b`)
 	toolRefusalRe = regexp.MustCompile(`(?i)\b(?:i\s+(?:cannot|can't|do\s+not\s+have\s+access\s+to|don't\s+have\s+access\s+to|am\s+unable\s+to)\s+(?:run|execute|use|invoke|call|access)\s+(?:local\s+)?(?:tools?|commands?|files?|shell|bash|the\s+filesystem)|no\s+tools?\s+(?:are\s+)?available)\b`)
 	barePromiseRe = regexp.MustCompile(`(?i)^\s*(?:i(?:'ll|\s+will)\s+(?:now\s+)?(?:check|inspect|read|run|search|look\s+at|open|execute)\b|let\s+me\s+(?:check|inspect|read|run|search|look\s+at|open|execute)\b)[^<\n]{0,160}[.:]?\s*$`)
-	sybillRefusalRe = regexp.MustCompile(`(?i)\b3p[a-z0-9_.:/-]{0,64}sybil`)
 )
 
 func sanitizeClientPromptText(text string) string {
@@ -52,7 +51,7 @@ func isActionCard(text string) bool {
 }
 
 func isSybillRefusalText(text string) bool {
-	return strings.TrimSpace(text) != "" && sybillRefusalRe.MatchString(text)
+	return strings.Contains(text, "POLICY_DECISION_DENY") || strings.Contains(text, "3p_tool_sybill_policy")
 }
 
 const cancelledCard = "[Action card cancelled]"

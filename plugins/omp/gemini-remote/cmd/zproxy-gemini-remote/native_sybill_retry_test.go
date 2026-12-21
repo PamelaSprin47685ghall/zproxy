@@ -11,10 +11,9 @@ import (
 
 func TestIsSybillRefusalText(t *testing.T) {
 	matches := []string{
-		"Blocked by 3p_tool_sybill_policy (POLICY_DECISION_DENY).",
-		"I cannot call that tool because of 3p_tool_sybil_policy.",
+		"Blocked by 3p_tool_sybill_policy.",
+		"status POLICY_DECISION_DENY",
 		"因3p_tool_sybill_policy拒绝执行",
-		"3P-SYBILL",
 	}
 	for _, s := range matches {
 		if !isSybillRefusalText(s) {
@@ -23,9 +22,10 @@ func TestIsSybillRefusalText(t *testing.T) {
 	}
 	nonMatches := []string{
 		"",
-		"   ",
 		"Sure, here is the normal answer.",
-		"We support 3p integrations and also mention sybil much later in another sentence.",
+		"3p_tool_sybil_policy",
+		"policy_decision_deny",
+		"3P-SYBILL",
 	}
 	for _, s := range nonMatches {
 		if isSybillRefusalText(s) {
