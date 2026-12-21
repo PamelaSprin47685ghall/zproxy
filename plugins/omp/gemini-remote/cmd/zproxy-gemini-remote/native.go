@@ -31,10 +31,12 @@ const (
 	// sometimes several hundred milliseconds apart. Collect the burst before
 	// publishing one parallel tool_calls response to the downstream client.
 	nativeToolBatchQuiet = 1 * time.Second
-	bidiMaxReconnects    = 8
+	bidiMaxReconnects            = 8
+	bidiMaxStaleSessionCompletes = 3
 )
 
 var bidiProactiveRetryBase = 300 * time.Millisecond
+var bidiStaleSessionRetryBase = 150 * time.Millisecond
 
 // Timeout for the unary RobinService/AbortGeneration RPC issued before
 // delivering the last tool result of a parked turn when a trailing user steer
@@ -44,6 +46,11 @@ var bidiProactiveRetryBase = 300 * time.Millisecond
 // cleanly without racing into another tool dispatch or recording a device
 // disconnect.
 var nativeSteerAbortTimeout = 3 * time.Second
+
+// nativeSteerGraceTimeout bounds how long interruptParkedTurnForSteer waits
+// after half-closing ExecuteRemoteTools (bidi.closeWrite) for an already-aborted
+// parked turn to close cleanly before hard-canceling its context.
+var nativeSteerGraceTimeout = 300 * time.Millisecond
 
 // cancelAbortTimeout bounds the best-effort AbortGeneration RPC fired when a
 // native turn is canceled mid-stream after Robin already assigned (CID, RID).
@@ -119,13 +126,15 @@ type nativeTurnSession struct {
 	done             chan struct{}
 
 	abortSent      atomic.Bool
+	steerClosing   atomic.Bool
 	mu             sync.Mutex
 	closed         bool
 	idsReadyClosed bool
+	abortDone      chan struct{}
 	expiresAt      time.Time
-	snapshot  conversationSnapshot
-	onClose   func()
-	diag      nativeTurnDiag
+	snapshot       conversationSnapshot
+	onClose        func()
+	diag           nativeTurnDiag
 }
 
 // nativeTurnDiag is a compact record of how a native Robin turn ended, logged
@@ -142,6 +151,8 @@ type nativeTurnDiag struct {
 	textLen         int
 	internalCalls   int
 	clientCalls     int
+	bidiAcks        int
+	bidiReconnects  int
 }
 
 func (s *nativeTurnSession) setDiag(d nativeTurnDiag) {
@@ -171,6 +182,49 @@ func newNativeTurnSession(parent context.Context) *nativeTurnSession {
 
 func (s *nativeTurnSession) markAbortSent() bool {
 	return s.abortSent.CompareAndSwap(false, true)
+}
+
+func (s *nativeTurnSession) markSteerClosing() {
+	s.steerClosing.Store(true)
+}
+
+func (s *nativeTurnSession) setAbortDone(ch chan struct{}) {
+	s.mu.Lock()
+	s.abortDone = ch
+	s.mu.Unlock()
+}
+
+func (s *nativeTurnSession) getAbortDone() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.abortDone
+}
+
+// waitTeardown waits for runNativeTurn to finish tearing down its bidi stream
+// (s.done) and, if a best-effort AbortGeneration goroutine was launched on
+// cancel, for that RPC to complete before another turn starts on the same CID.
+func (s *nativeTurnSession) waitTeardown(ctx context.Context, timeout time.Duration) {
+	if s == nil {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	if s.done != nil {
+		select {
+		case <-s.done:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+	if abortDone := s.getAbortDone(); abortDone != nil {
+		select {
+		case <-abortDone:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (s *nativeTurnSession) isAlive() bool {
@@ -858,8 +912,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		bidiAcks            int
 		bidiInternalCalls   int
 		bidiInternalNames   = make(map[string]struct{})
-		bidiClientCalls     int
-		bidiReconnects      int
+		bidiClientCalls       int
+		bidiReconnects        int
+		staleSessionCompletes int
 		bidiLastStatus      string
 		bidiLastErr         error
 		bidiRetryTimer      *time.Timer
@@ -1032,6 +1087,26 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 						sess.setSnapshot(conversationSnapshot{CID: final.ConversationID, RID: final.RequestID, RCID: final.ResponseID})
 					}
 				}
+			case item := <-bidiCh:
+				if item.conn != nil {
+					bidi = item.conn
+					continue
+				}
+				if item.err != nil {
+					bidiLastStatus = item.status
+					bidiLastErr = item.err
+					if sess.ctx.Err() != nil {
+						return sess.ctx.Err()
+					}
+					return item.err
+				}
+				if item.ev != nil && item.ev.SessionComplete {
+					bidiSessionComplete = true
+					if bidi != nil {
+						bidi.closeWrite()
+					}
+					return errors.New("native tool stream closed by upstream while parked")
+				}
 			case results := <-sess.results:
 				responses, err := fillNativeBatchResponses(frames, calls, results)
 				if err != nil {
@@ -1044,6 +1119,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 					if err := bidi.sendResults(response); err != nil {
 						return err
 					}
+				}
+				if sess.steerClosing.Load() {
+					bidi.closeWrite()
 				}
 				sess.markResultsDelivered()
 				return nil
@@ -1203,6 +1281,8 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 			textLen:         len(final.Text),
 			internalCalls:   bidiInternalCalls,
 			clientCalls:     bidiClientCalls,
+			bidiAcks:        bidiAcks,
+			bidiReconnects:  bidiReconnects,
 		})
 	}
 	defer func() {
@@ -1218,7 +1298,10 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		if ctx.Err() != nil && !final.TreeCompleted && !bidiSessionComplete {
 			snap := sess.snapshotState()
 			if snap.CID != "" && snap.RID != "" && sess.markAbortSent() {
+				abortDone := make(chan struct{})
+				sess.setAbortDone(abortDone)
 				go func(cid, rid string) {
+					defer close(abortDone)
 					abortCtx, abortCancel := context.WithTimeout(context.Background(), cancelAbortTimeout)
 					defer abortCancel()
 					if err := c.AbortGeneration(abortCtx, cid, rid); err != nil {
@@ -1232,8 +1315,8 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 		// Turns parked on client tool calls are still running; their HTTP
 		// responses are logged by consumeNativeTurn.
 		if len(batchCalls) == 0 {
-			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native robin turn end endReason=%s durationMs=%d grpcStatus=%q grpcMessage=%q streamErr=%q treeCompleted=%v sessionComplete=%v completeness=%d textLen=%d trailingCard=%v clientCalls=%d\n",
-				d.endReason, time.Since(d.startedAt).Milliseconds(), d.grpcStatus, sanitizeErrorText(d.grpcMessage), sanitizeErrorText(d.streamErr), d.treeCompleted, d.sessionComplete, d.completeness, d.textLen, trailingActionCardStart(final.Text) >= 0 || isActionCard(final.Text), d.clientCalls)
+			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native robin turn end endReason=%s durationMs=%d grpcStatus=%q grpcMessage=%q streamErr=%q treeCompleted=%v sessionComplete=%v completeness=%d textLen=%d trailingCard=%v clientCalls=%d bidiAcks=%d bidiReconnects=%d\n",
+				d.endReason, time.Since(d.startedAt).Milliseconds(), d.grpcStatus, sanitizeErrorText(d.grpcMessage), sanitizeErrorText(d.streamErr), d.treeCompleted, d.sessionComplete, d.completeness, d.textLen, trailingActionCardStart(final.Text) >= 0 || isActionCard(final.Text), d.clientCalls, d.bidiAcks, d.bidiReconnects)
 		}
 	}()
 
@@ -1467,6 +1550,9 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 				bidiAcks++
 			}
 			if len(ev.FunctionCalls) > 0 {
+				if sess.steerClosing.Load() {
+					return
+				}
 				stopContOutputTimer()
 				bidiSawCalls = true
 				stopWatchdog()
@@ -1500,12 +1586,16 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 						return
 					}
 				}
-				// If a continuation turn's first ExecuteRemoteTools stream immediately
-				// catches a leftover SessionComplete from the prior turn (before any
-				// calls or TreeCompleted), reconnect once to attach to the new turn.
-				if isContinuation && !bidiSawCalls && !final.TreeCompleted && bidiReconnects == 0 && final.ConversationID != "" {
+				// On continuation turns (especially right after an aborted turn, steer,
+				// or prefix chunk), ExecuteRemoteTools can catch leftover SessionComplete
+				// frames from the prior turn before Robin binds the new turn's remote-tool
+				// session. Back off and reconnect instead of permanently closing bidi
+				// while ProcessQuery is still active.
+				if isContinuation && !bidiSawCalls && !final.TreeCompleted && staleSessionCompletes < bidiMaxStaleSessionCompletes && final.ConversationID != "" {
+					delay := bidiStaleSessionRetryBase << staleSessionCompletes
+					staleSessionCompletes++
 					bidiSessionComplete = false
-					if scheduleBidiReconnect(0) {
+					if scheduleBidiReconnect(delay) {
 						resetWatchdog(midTimeout)
 						continue
 					}
@@ -2186,7 +2276,10 @@ func (w *worker) interruptParkedTurnForSteer(
 		}
 	}
 
-	// Step 2: deliver the final tool results to the still-open bidi stream.
+	// Step 2: half-close bidi after delivering the final tool results so
+	// HTTP/2 flushes the tool_result DATA frame + END_STREAM in order instead
+	// of racing an out-of-order RST_STREAM(CANCEL) against the write buffer.
+	turn.markSteerClosing()
 	if !turn.submitResults(results) {
 		closeAndWait()
 		return conversationSnapshot{}, abortDur, abortErr, errors.New("Parked native tool stream closed.")
@@ -2196,9 +2289,35 @@ func (w *worker) interruptParkedTurnForSteer(
 		return conversationSnapshot{}, abortDur, abortErr, err
 	}
 
-	// Step 3: immediately close the parked turn (no artificial delay) and
-	// capture the latest (CID, RID, optional RCID) anchor.
-	final := drainFinal()
+	// Step 3: if Robin already accepted AbortGeneration, give the aborted turn
+	// a brief grace window to finish committing tool_results and close cleanly
+	// on its own (draining events so runNativeTurn never blocks) before hard-closing.
+	var final *streamFinal
+	if abortErr == nil && nativeSteerGraceTimeout > 0 {
+		grace := time.NewTimer(nativeSteerGraceTimeout)
+		for {
+			select {
+			case <-turn.done:
+				goto afterGrace
+			case ev, ok := <-turn.events:
+				if !ok {
+					goto afterGrace
+				}
+				if ev.Kind == "done" {
+					final = ev.Final
+				}
+			case <-grace.C:
+				goto afterGrace
+			case <-ctx.Done():
+				goto afterGrace
+			}
+		}
+	afterGrace:
+		grace.Stop()
+	}
+	if drained := drainFinal(); drained != nil {
+		final = drained
+	}
 	snap := mergeSnap(snap0, final)
 	closeAndWait()
 	if postFinal := drainFinal(); postFinal != nil {
@@ -2450,6 +2569,12 @@ func (w *worker) handleNativeChat(
 			return
 		}
 		if !outcome.retryable || st.contentFlushed || st.toolCallsFlushed || r.Context().Err() != nil || attempt+1 >= maxChatRetries {
+			break
+		}
+		// Ensure the canceled attempt's ExecuteRemoteTools teardown and best-effort
+		// AbortGeneration finish before starting attempt+1 on the same CID.
+		turn.waitTeardown(r.Context(), cancelAbortTimeout+500*time.Millisecond)
+		if r.Context().Err() != nil {
 			break
 		}
 		if !continuing && isSessionStaleError(lastErr) {

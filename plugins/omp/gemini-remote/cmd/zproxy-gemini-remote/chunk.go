@@ -117,6 +117,7 @@ func runNativePrefixChunk(ctx context.Context, client robinClient, params proto.
 						"zproxy-gemini-remote: prefix-chunk early-abort ok cid=%s rid=%s rcid=%q firstFrameMs=%d abortMs=%d\n",
 						snap.CID, snap.RID, snap.RCID, firstFrameDur.Milliseconds(), abortDur.Milliseconds())
 					turn.markClosed()
+					turn.waitTeardown(ctx, 2*time.Second)
 					return &streamFinal{
 						ConversationID: snap.CID,
 						RequestID:      snap.RID,
