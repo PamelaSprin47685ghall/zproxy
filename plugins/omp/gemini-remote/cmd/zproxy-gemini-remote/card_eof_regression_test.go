@@ -227,3 +227,79 @@ func TestNativeEOFWithSessionCompleteFinishesStop(t *testing.T) {
 		t.Fatalf("session-complete EOF did not finish cleanly: %s", body)
 	}
 }
+
+func TestNetworkAccessPermissionActionCardNotMisclassifiedAsFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+	}{
+		{
+			name: "zh",
+			text: "我需要运行一个需要网络访问权限的命令。这可能包括访问互联网以下载或共享数据。Gemini 可能会犯错或共享个人数据。[了解更多](https://support.google.com/gemini/answer/13594961)\n\nhttp://googleusercontent.com/action_card_content/1959152063792017231",
+		},
+		{
+			name: "en",
+			text: "I need to run a command that requires network access. This could include accessing the internet to download or share data. Gemini may make mistakes or share personal data. [Learn more](https://support.google.com/gemini/answer/13594961)\n\nhttp://googleusercontent.com/action_card_content/1959152063792017231",
+		},
+	}
+
+	if !looksLikeFailureReply("Something went wrong. Visit https://support.google.com/gemini/answer/13594961 for help.") {
+		t.Fatalf("plain support.google.com/gemini failure reply must still match looksLikeFailureReply")
+	}
+
+	for _, tc := range cases {
+		t.Run("native/"+tc.name, func(t *testing.T) {
+			if len(tc.text) > openingHoldBytes {
+				t.Fatalf("case %s unexpectedly exceeds opening hold: %d", tc.name, len(tc.text))
+			}
+			if looksLikeFailureReply(tc.text) {
+				t.Fatalf("permission action card misclassified as canned failure reply: %q", tc.text)
+			}
+			var attempts atomic.Int32
+			fake := &fakeNativeRobinClient{fakeRobinClient: newFakeRobinClient()}
+			fake.onNative = func(ctx context.Context, p proto.ChatQueryParams, tools []nativeToolSpec, turn *nativeTurnSession) {
+				attempts.Add(1)
+				turn.emit(nativeEvent{Kind: "text", Delta: tc.text})
+				turn.emit(nativeEvent{Kind: "done", Final: &streamFinal{ConversationID: "c", RequestID: "r", ResponseID: "rc", Text: tc.text, TreeCompleted: true, Terminal: true}})
+			}
+			w := newWorker(func(accountCredentials) (robinClient, error) { return fake, nil })
+			defer w.closeAll()
+			rec := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
+				"account": testCred(), "model": "gemini-4-neon", "native_tools": true, "prompt": "run ssh",
+				"tools": []map[string]any{{"type": "function", "function": map[string]string{"name": "bash"}}},
+			})
+			body := rec.Body.String()
+			if rec.Code != 200 || attempts.Load() != 1 {
+				t.Fatalf("expected single native attempt with HTTP 200, got code=%d attempts=%d body=%s", rec.Code, attempts.Load(), body)
+			}
+			if !strings.Contains(body, "action_card") || strings.Contains(body, "googleusercontent") || !strings.Contains(body, "[DONE]") {
+				t.Fatalf("native permission card not signalled or leaked: %s", body)
+			}
+		})
+
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			fake := newFakeRobinClient()
+			fake.streamHandler = func(_ context.Context, _ proto.ChatQueryParams, emit func(streamEvent) error) (*streamFinal, error) {
+				attempts.Add(1)
+				if err := emit(streamEvent{TextDelta: tc.text}); err != nil {
+					return nil, err
+				}
+				return &streamFinal{ConversationID: "c", RequestID: "r", ResponseID: "rc", Terminal: true, TreeCompleted: true}, nil
+			}
+			w := newWorker(func(accountCredentials) (robinClient, error) { return fake, nil })
+			defer w.closeAll()
+			rec := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
+				"account": testCred(), "model": "gemini-4-neon",
+				"messages": []map[string]any{{"role": "user", "content": "run ssh"}},
+			})
+			body := rec.Body.String()
+			if rec.Code != 200 || attempts.Load() != 1 {
+				t.Fatalf("expected single stream attempt with HTTP 200, got code=%d attempts=%d body=%s", rec.Code, attempts.Load(), body)
+			}
+			if !strings.Contains(body, "action_card") || strings.Contains(body, "googleusercontent") || !strings.Contains(body, "[DONE]") {
+				t.Fatalf("stream permission card not signalled or leaked: %s", body)
+			}
+		})
+	}
+}

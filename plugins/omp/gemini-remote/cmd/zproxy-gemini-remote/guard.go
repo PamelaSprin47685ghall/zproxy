@@ -61,6 +61,9 @@ func looksLikeFailureReply(text string) bool {
 	if errorCardPattern.MatchString(trimmed) {
 		return true
 	}
+	if isActionCard(trimmed) || trailingActionCardStart(trimmed) >= 0 {
+		return false
+	}
 	if trimmed == "" || len(trimmed) > 600 {
 		return false
 	}
