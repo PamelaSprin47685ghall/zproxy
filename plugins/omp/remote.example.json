@@ -25,7 +25,7 @@
     "headerTimeoutMs": 600000,
     "idleTimeoutMs": 600000
   },
-  "headerTimeoutMs": 120000,
-  "idleTimeoutMs": 120000,
+  "headerTimeoutMs": 300000,
+  "idleTimeoutMs": 300000,
   "maxRequestBytes": 16777216
 }

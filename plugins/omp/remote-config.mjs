@@ -122,8 +122,8 @@ export function validateConfig(value, base = process.cwd()) {
   }
   for (const [key, fallback, min, max] of [
     ["refreshMs", 300000, 1000, 3600000],
-    ["headerTimeoutMs", 120000, 100, 1800000],
-    ["idleTimeoutMs", 120000, 100, 1800000],
+    ["headerTimeoutMs", 300000, 100, 1800000],
+    ["idleTimeoutMs", 300000, 100, 1800000],
     ["maxRequestBytes", 16777216, 1024, 67108864],
   ]) {
     config[key] ??= fallback;

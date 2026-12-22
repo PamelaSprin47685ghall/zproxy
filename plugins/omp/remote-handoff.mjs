@@ -226,7 +226,7 @@ export function createRawHandoff({ descriptorFor, serializeRecipe, chooseFetch =
   isOAuth = () => false, wrapRaw = response => response,
   wireInfo = () => undefined,
   observeTurn = () => ({}),
-  priceUsage = () => {}, headerTimeoutMs = 120000, idleTimeoutMs = 120000 }) {
+  priceUsage = () => {}, headerTimeoutMs = 300000, idleTimeoutMs = 300000 }) {
   return async turn => {
     try { if (!descriptorFor(turn.model, turn.options)) return undefined; }
     catch { return undefined; }
