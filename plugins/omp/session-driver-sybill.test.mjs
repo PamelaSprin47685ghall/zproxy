@@ -191,6 +191,8 @@ describe("mac-native sybill refusal full-history chunked rebuild retry", () => {
     expect(seen[1].allow_sybill_retry).toBeUndefined();
     expect(Array.isArray(seen[1].prefix_chunks) && seen[1].prefix_chunks.length > 0).toBe(true);
     expect(body).toContain("Here is the real answer.");
+    expect(body).not.toContain("3p_tool_sybill_policy");
+    expect(body).not.toContain("Sorry, blocked");
     expect(body.match(/"finish_reason"/g)?.length).toBe(1);
   });
 
@@ -255,7 +257,7 @@ describe("mac-native sybill refusal full-history chunked rebuild retry", () => {
     const res = await dispatchWorkerTurn(makeArgs(sessionDriver, worker, [{ role: "user", content: "hi" }]));
     const body = await res.reply.text();
     expect(call).toBe(2);
-    expect(body).toContain("Still blocked by 3p_tool_sybill_policy.");
+    expect(body.match(/Still blocked by 3p_tool_sybill_policy\./g)?.length).toBe(1);
     expect(body.match(/"finish_reason"/g)?.length).toBe(1);
   });
 
@@ -277,5 +279,63 @@ describe("mac-native sybill refusal full-history chunked rebuild retry", () => {
     const res = await dispatchWorkerTurn(makeArgs(sessionDriver, worker, [{ role: "user", content: "hi" }], { native: false }));
     await res.reply.text();
     expect(call).toBe(1);
+  });
+
+  test("multi-chunk in-stream sybill refusal withholds all prose, emits clean tool_calls on rebuild, and preserves trie match", async () => {
+    const sessionDriver = createChannelSessionDriver();
+    const seen = [];
+    let call = 0;
+    const worker = {
+      async chat(payload) {
+        call += 1;
+        seen.push(payload);
+        if (call === 1) {
+          return makeSseResponse([
+            'data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Checking..."}}]}\n\n',
+            'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"First chunk of long prose before mention. "}}]}\n\n',
+            'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Later hit 3p_tool_sybill_policy and POLICY_DECISION_DENY."}}]}\n\n',
+            'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            'data: {"id":"c1","zproxy_session":{"cid":"c_poison","rid":"r_1","rcid":"rc_1"}}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return makeSseResponse([
+          'data: {"id":"c2","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"bash","arguments":"{\\"cmd\\":\\"ls\\"}"}}]}}]}\n\n',
+          'data: {"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+          'data: {"id":"c2","zproxy_session":{"cid":"c_fresh","rid":"r_2","rcid":"rc_2","parked_turn_id":"pt_2"}}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    };
+
+    const msgs = [
+      { role: "user", content: "P".repeat(260) },
+      { role: "assistant", content: "Q".repeat(260) },
+      { role: "user", content: "run ls" },
+    ];
+    const res = await dispatchWorkerTurn(makeArgs(sessionDriver, worker, msgs));
+    const body = await res.reply.text();
+
+    expect(call).toBe(2);
+    expect(body).toContain("Checking...");
+    expect(body).toContain('"finish_reason":"tool_calls"');
+    expect(body).not.toContain("3p_tool_sybill_policy");
+    expect(body).not.toContain("First chunk of long prose");
+
+    const nextMsgs = [
+      ...msgs,
+      { role: "assistant", content: "", tool_calls: [{ id: "tc1", type: "function", function: { name: "bash", arguments: '{"cmd":"ls"}' } }] },
+      { role: "tool", tool_call_id: "tc1", name: "bash", content: "file.txt" },
+    ];
+    const plan = sessionDriver.planTurn({
+      sessionScope: "default",
+      accountHandle: "acc1",
+      modelId: "gemini-4-neon",
+      messages: nextMsgs,
+      native: true,
+      tools: [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }],
+    });
+    expect(plan.action).toBe("parked_resume");
+    expect(plan.parked?.turnId).toBe("pt_2");
   });
 });

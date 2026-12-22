@@ -144,3 +144,78 @@ func TestNativeSybillRefusalNotTriggeredWhenToolCallsPresent(t *testing.T) {
 		t.Fatalf("expected normal tool_calls completion, got: %s", body)
 	}
 }
+
+func TestNativeSybillRefusalOnParkedResumeWithLongProse(t *testing.T) {
+	longRefusal := "当前会话的工具通道 client:run_command 触发了上游网关 3p_tool_sybill_policy 策略拦截。" + strings.Repeat("详细状态说明与基线记录。", 80)
+	if len(longRefusal) <= openingHoldBytes {
+		t.Fatalf("expected longRefusal > openingHoldBytes (%d), got %d", openingHoldBytes, len(longRefusal))
+	}
+
+	fake := &fakeNativeRobinClient{fakeRobinClient: newFakeRobinClient()}
+	fake.onNative = func(ctx context.Context, p proto.ChatQueryParams, tools []nativeToolSpec, turn *nativeTurnSession) {
+		turn.mu.Lock()
+		turn.diag.clientCalls = 1
+		turn.mu.Unlock()
+		turn.emit(nativeEvent{
+			Kind:      "tool_calls",
+			ToolCalls: []nativeToolCall{{ID: "call_1", Name: "bash", ArgsJSON: "{\"command\":\"ls\"}"}},
+		})
+		if _, ok := <-turn.results; !ok {
+			return
+		}
+		turn.emit(nativeEvent{Kind: "thought", Delta: "分析策略限制\n"})
+		turn.emit(nativeEvent{Kind: "text", Delta: longRefusal[:200]})
+		turn.emit(nativeEvent{Kind: "text", Delta: longRefusal[200:]})
+		turn.emit(nativeEvent{Kind: "done", Final: &streamFinal{
+			ConversationID: "c_parked_poison", RequestID: "r_2", ResponseID: "rc_2",
+			Text: longRefusal, TreeCompleted: true, Terminal: true,
+		}})
+	}
+
+	w := newWorker(func(accountCredentials) (robinClient, error) { return fake, nil })
+	defer w.closeAll()
+
+	res1 := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
+		"account": testCred(), "model": "gemini-4-neon", "native_tools": true,
+		"allow_sybill_retry": true, "prompt": "run command",
+		"tools": []map[string]any{{"type": "function", "function": map[string]string{"name": "bash"}}},
+	})
+	if res1.Code != http.StatusOK {
+		t.Fatalf("step 1 expected 200, got %d body=%s", res1.Code, res1.Body.String())
+	}
+	parkedID := ""
+	for _, line := range strings.Split(res1.Body.String(), "\n") {
+		if strings.Contains(line, "\"parked_turn_id\":") {
+			idx := strings.Index(line, "\"parked_turn_id\":\"")
+			if idx >= 0 {
+				rest := line[idx+len("\"parked_turn_id\":\""):]
+				if end := strings.IndexByte(rest, '"'); end >= 0 {
+					parkedID = rest[:end]
+				}
+			}
+		}
+	}
+	if parkedID == "" {
+		t.Fatalf("step 1 missing parked_turn_id in body: %s", res1.Body.String())
+	}
+
+	res2 := doWorkerJSON(t, w, "POST", "/chat", map[string]any{
+		"account": testCred(), "model": "gemini-4-neon", "native_tools": true,
+		"allow_sybill_retry": true, "parked_turn_id": parkedID,
+		"tool_results": []map[string]any{{"call_id": "call_1", "content": "ok"}},
+		"tools":        []map[string]any{{"type": "function", "function": map[string]string{"name": "bash"}}},
+	})
+	if res2.Code != http.StatusOK {
+		t.Fatalf("step 2 expected 200 SSE after thought, got %d body=%s", res2.Code, res2.Body.String())
+	}
+	body2 := res2.Body.String()
+	if !strings.Contains(body2, "\"zproxy_sybill_refusal\":true") {
+		t.Fatalf("expected zproxy_sybill_refusal signal on parked resume, got: %s", body2)
+	}
+	if strings.Contains(body2, "3p_tool_sybill_policy") {
+		t.Fatalf("long sybill refusal prose must not leak downstream, got: %s", body2)
+	}
+	if strings.Contains(body2, "\"finish_reason\":\"stop\"") {
+		t.Fatalf("must not emit finish_reason stop on sybill refusal signal, got: %s", body2)
+	}
+}

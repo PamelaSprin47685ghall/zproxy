@@ -906,7 +906,7 @@ export function interceptSessionAndCards({
       let visible = false;
       let turnSnapshot = null;
       const toolCallsByIndex = new Map();
-      const heldTerminalBlocks = [];
+      const heldBlocks = [];
       let committed = false;
 
       const commitSession = async () => {
@@ -967,13 +967,14 @@ export function interceptSessionAndCards({
                 sybillSignalled || (toolCallsByIndex.size === 0 && isSybillRefusalText(turnText))
               );
               if (shouldSybillRebuild) {
+                heldBlocks.length = 0;
                 sybillRebuildNeeded = true;
                 sybillRebuildReason = sybillSignalled
                   ? "sybill_refusal_signal_to_fresh"
                   : "sybill_refusal_stream_to_fresh";
                 continue;
               }
-              for (const held of heldTerminalBlocks) {
+              for (const held of heldBlocks.splice(0, heldBlocks.length)) {
                 const encoded = encodeDataFrame(held.block, held.value, held.delta);
                 if (encoded) yield encoded;
               }
@@ -1002,6 +1003,10 @@ export function interceptSessionAndCards({
             // A card may follow already-streamed prose (trailing action card);
             // only a repeated card or a card after the finish chunk is invalid.
             if (stopped || card) throw new Error("Invalid Gemini action card sequence.");
+            for (const held of heldBlocks.splice(0, heldBlocks.length)) {
+              const encoded = encodeDataFrame(held.block, held.value, held.delta);
+              if (encoded) yield encoded;
+            }
             card = true;
             continue;
           }
@@ -1026,15 +1031,22 @@ export function interceptSessionAndCards({
               toolCallsByIndex.set(index, prev);
             }
           }
-          const isTerminalStopFrame = choice?.finish_reason === "stop" && toolCallsByIndex.size === 0;
-          const isPostStopFrame = stopped && !choice?.finish_reason && toolCallsByIndex.size === 0;
+          const hasReasoning = typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0;
+          const hasContent = typeof delta?.content === "string" && delta.content.length > 0;
+          const hasToolCalls = Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0;
           if (choice?.finish_reason) stopped = true;
 
-          if (canSybillRetry && (isTerminalStopFrame || isPostStopFrame)) {
-            heldTerminalBlocks.push({ block, value, delta });
+          if (canSybillRetry && toolCallsByIndex.size === 0 && !(hasReasoning && !hasContent && !hasToolCalls)) {
+            heldBlocks.push({ block, value, delta });
             continue;
           }
 
+          if (heldBlocks.length > 0) {
+            for (const held of heldBlocks.splice(0, heldBlocks.length)) {
+              const encoded = encodeDataFrame(held.block, held.value, held.delta);
+              if (encoded) yield encoded;
+            }
+          }
           const encoded = encodeDataFrame(block, value, delta);
           if (encoded) yield encoded;
         }

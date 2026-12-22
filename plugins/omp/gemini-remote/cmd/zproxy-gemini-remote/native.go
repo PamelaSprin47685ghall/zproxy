@@ -1996,6 +1996,9 @@ func (w *worker) consumeNativeTurn(
 				if isSuppressedActionCard(buffered) {
 					continue
 				}
+				if req.AllowSybillRetry && !st.toolCallsFlushed && isSybillRefusalText(buffered) {
+					continue
+				}
 				if len(trimmed) < openingHoldBytes {
 					continue
 				}
@@ -2079,7 +2082,7 @@ func (w *worker) consumeNativeTurn(
 					}
 					textAccum.WriteString(cancelledCard)
 				}
-				if req.AllowSybillRetry && !st.toolCallsFlushed && !st.contentFlushed && !flushedOpening && turn.diagSnapshot().clientCalls == 0 {
+				if req.AllowSybillRetry && !st.toolCallsFlushed && !st.contentFlushed && !flushedOpening {
 					candidate := openingBuf.String()
 					if strings.TrimSpace(candidate) == "" {
 						candidate = final.Text
