@@ -501,20 +501,28 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	releaseSlot, err := account.acquireSlot(r.Context())
-	if err != nil {
-		status, errType, code := classifyUpstreamError(err)
-		writeErrorJSON(rw, status, errType, code, err.Error())
-		return
+	// Gateway-wide Gemini Mac concurrency cap (default 15) shared by mac-xml,
+	// mac-native and every account. A parked native resume keeps the slot its
+	// parked turn already holds, so it neither queues nor double-counts.
+	w.gateway.configure(req.Account.Concurrency)
+	slot := &requestSlot{}
+	if !w.parkedResumeKeepsSlot(req, account, resolvedModel) {
+		hold, err := w.gateway.acquire(r.Context())
+		if err != nil {
+			status, errType, code := classifyUpstreamError(err)
+			writeErrorJSON(rw, status, errType, code, err.Error())
+			return
+		}
+		slot.hold = hold
 	}
-	defer releaseSlot()
+	defer slot.releaseIfOwned()
 
 	ttl := clampSessionTTL(req.SessionTTLMs)
 	supportsThinking := len(resolvedModel.ThinkingLevels) > 0
 	thinkingLevel, skipThinking := parseThinkingLevel(req.ReasoningEffort, supportsThinking)
 
 	if req.NativeTools && (strings.TrimSpace(req.ParkedTurnID) != "" || (len(tools) > 0 && !nativeToolChoiceIsNone(req.ToolChoice))) {
-		w.handleNativeChat(rw, r, req, account, resolvedModel, thinkingLevel, skipThinking, ttl, tools, files)
+		w.handleNativeChat(rw, r, req, account, resolvedModel, thinkingLevel, skipThinking, ttl, tools, files, slot)
 		return
 	}
 

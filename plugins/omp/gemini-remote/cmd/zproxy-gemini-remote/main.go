@@ -149,6 +149,7 @@ type worker struct {
 	stop              func()
 	parkedMu          sync.Mutex
 	parked            map[*nativeTurnSession]struct{}
+	gateway           *gatewayGate
 }
 
 func (w *worker) trackNativeTurn(turn *nativeTurnSession) {
@@ -185,6 +186,7 @@ func newWorker(factory clientFactory) *worker {
 		cleanupCancel:     cancel,
 		cleanupDone:       make(chan struct{}),
 		parked:            make(map[*nativeTurnSession]struct{}),
+		gateway:           newGatewayGate(defaultGatewayConcurrency),
 	}
 	go w.runTemporaryCleanup(ctx)
 	return w

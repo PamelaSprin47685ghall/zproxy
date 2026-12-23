@@ -134,6 +134,7 @@ type nativeTurnSession struct {
 	expiresAt      time.Time
 	snapshot       conversationSnapshot
 	onClose        func()
+	hold           *slotHold
 	diag           nativeTurnDiag
 }
 
@@ -249,6 +250,11 @@ func (s *nativeTurnSession) markClosed() {
 	if onClose != nil {
 		onClose()
 	}
+	s.mu.Lock()
+	hold := s.hold
+	s.hold = nil
+	s.mu.Unlock()
+	hold.release()
 }
 
 // A fast upstream can finish before the handler installs its cleanup hook.
@@ -2357,6 +2363,7 @@ func (w *worker) handleNativeChat(
 	ttl time.Duration,
 	tools []nativeToolSpec,
 	files []fileAttachment,
+	slot *requestSlot,
 ) {
 	sse := newSSEWriter(rw, randomID("chatcmpl-"), model.ID)
 	keepaliveStop := startSSEKeepalive(sse)
@@ -2402,6 +2409,12 @@ func (w *worker) handleNativeChat(
 			writeErrorJSON(rw, http.StatusConflict, "conflict_error", "parked_gone", "Parked native tool turn is no longer available.")
 			return
 		}
+		if strings.TrimSpace(req.Prompt) != "" {
+			// Steer: carry the parked turn's slot into the continuation turn.
+			if h := entry.batch.turn.detachHold(); h != nil {
+				slot.hold = h
+			}
+		}
 		cached := entry.contextTokens
 		prompt := cached
 		for _, result := range req.ToolResults {
@@ -2420,6 +2433,17 @@ func (w *worker) handleNativeChat(
 				writeErrorJSON(rw, http.StatusConflict, "conflict_error", "session_stale", "Parked native turn lacked conversation anchor for steer continuation.")
 				return
 			}
+			if slot.hold == nil {
+				// The parked turn ended before its slot could be carried over;
+				// the steer continuation starts new upstream work and queues normally.
+				hold, aerr := w.gateway.acquire(r.Context())
+				if aerr != nil {
+					status, errType, code := classifyUpstreamError(aerr)
+					writeErrorJSON(rw, status, errType, code, aerr.Error())
+					return
+				}
+				slot.hold = hold
+			}
 			fmt.Fprintf(os.Stderr, "zproxy-gemini-remote: native steer continuation cid=%s rid=%s rcid=%s abortMs=%d abortErr=%v tools=%d steerBytes=%d\n",
 				snap.CID, snap.RID, snap.RCID, abortDur.Milliseconds(), abortErr, len(req.ToolResults), len(steerPrompt))
 			req.Prompt = steerPrompt
@@ -2437,6 +2461,10 @@ func (w *worker) handleNativeChat(
 				return
 			}
 			outcome := w.consumeNativeTurn(rw, r, sse, entry.batch.turn, req, account, model, "", ttl, st, prompt, cached)
+			if outcome.parked && slot.hold != nil {
+				entry.batch.turn.attachHold(slot.hold)
+				slot.hold = nil
+			}
 			if outcome.err != nil && !sse.isStarted() {
 				if errors.Is(outcome.err, errRetrySybillRefusal) {
 					writeErrorJSON(rw, http.StatusConflict, "conflict_error", "sybill_refusal", outcome.err.Error())
@@ -2569,6 +2597,12 @@ func (w *worker) handleNativeChat(
 		releaseCID = func() {}
 
 		outcome := w.consumeNativeTurn(rw, r, sse, turn, req, account, model, "", ttl, st, promptTokensEst, cachedTokensEst)
+		if outcome.parked && slot.hold != nil {
+			// The upstream turn stays live while parked on client tools; keep
+			// its gateway slot until the turn itself closes or expires.
+			turn.attachHold(slot.hold)
+			slot.hold = nil
+		}
 		if outcome.parked || outcome.done {
 			return
 		}
