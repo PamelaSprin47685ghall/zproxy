@@ -359,7 +359,11 @@ test("Forge route retries through a private socket and preserves upstream errors
     expect(result.status).toBe(200);
     const completed = await result.json();
     expect(completed.choices[0].message.tool_calls[0].function.name).toBe("lookup");
-    expect(completed.usage).toEqual(usage(2));
+    // Both attempts were generated upstream: output-side usage accumulates, prompt-side stays the final attempt's.
+    expect(completed.usage).toEqual({
+      ...usage(2), completion_tokens: 14, total_tokens: 12 + 14,
+      completion_tokens_details: { reasoning_tokens: 8 }, cost: { input: 0.02, output: 0.04, total: 0.06 },
+    });
     expect(attempts).toBe(2);
     fault = { status: 502, body: '{"error":{"message":"fixture failure"}}' };
     const rejected = await send();

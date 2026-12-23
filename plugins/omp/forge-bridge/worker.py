@@ -98,15 +98,57 @@ def normalize_usage(raw):
     )
 
 
-def restore_usage(output, usage, stream):
-    raw = getattr(usage, "raw", None)
+def _count(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def combine_attempt_usage(raws):
+    """Merge per-attempt upstream usage for one Forge request.
+
+    Every validator retry is a separately generated (and billed) completion, so
+    output-side counters (completion/reasoning tokens, cost) accumulate across
+    attempts. Prompt-side counters stay those of the final attempt: they describe
+    the context the returned reply was generated from, which clients use for
+    context-window accounting.
+    """
+    raws = [raw for raw in raws if isinstance(raw, dict)]
+    if not raws:
+        return None
+    if len(raws) == 1:
+        return raws[0]
+    merged = deepcopy(raws[-1])
+    completion = sum(_count(raw.get("completion_tokens")) for raw in raws)
+    merged["completion_tokens"] = completion
+    merged["total_tokens"] = _count(merged.get("prompt_tokens")) + completion
+    detail_sets = [raw.get("completion_tokens_details") for raw in raws]
+    detail_sets = [d for d in detail_sets if isinstance(d, dict)]
+    if detail_sets:
+        details = merged.get("completion_tokens_details")
+        details = dict(details) if isinstance(details, dict) else {}
+        for key in {k for d in detail_sets for k, v in d.items() if type(v) is int}:
+            details[key] = sum(_count(d.get(key)) for d in detail_sets)
+        merged["completion_tokens_details"] = details
+    costs = [raw.get("cost") for raw in raws if isinstance(raw.get("cost"), dict)]
+    if costs:
+        cost = dict(merged.get("cost")) if isinstance(merged.get("cost"), dict) else {}
+        for key in {k for c in costs for k, v in c.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}:
+            cost[key] = sum(c.get(key, 0) for c in costs if isinstance(c.get(key, 0), (int, float)))
+        merged["cost"] = cost
+    return merged
+
+
+def restore_usage(output, raw, stream):
     if stream:
+        carried = False
         for event in output:
             if "usage" in event:
                 if raw is None:
                     event.pop("usage")
                 else:
                     event["usage"] = raw
+                    carried = True
+        if raw is not None and not carried and output:
+            output[-1]["usage"] = raw
     elif raw is None:
         output.pop("usage", None)
     else:
@@ -178,6 +220,7 @@ class Client:
         self.attempts = 0
         self.pending = None
         self.reasoning = None
+        self.usage_raws = []
 
     def render_request(
         self,
@@ -214,6 +257,7 @@ class Client:
         await self.peer.send({"type": "infer", "id": self.identifier, "attempt": self.attempts, "body": request.payload})
         data = await self.pending
         normalize_usage(data.get("usage"))
+        self.usage_raws.append(data.get("usage"))
         message = data["choices"][0]["message"]
         self.reasoning = message.get("reasoning_content") or message.get("reasoning") or message.get("reasoning_text")
         return openai_reply(message, capture_reasoning=True)
@@ -351,7 +395,7 @@ async def execute_request(peer, identifier, body, options):
                     text = args.get("message", "") if isinstance(args, dict) else ""
                     reasoning = extract_reasoning(reply, client.reasoning) if replay != "none" else None
                     output = emit_text(text, model, stream, result.usage, reasoning)
-        output = restore_usage(output, usage, stream)
+        output = restore_usage(output, combine_attempt_usage(client.usage_raws), stream)
         await peer.send({
             "type": "result",
             "id": identifier,

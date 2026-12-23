@@ -106,6 +106,50 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
                         if name == "lookup" and not stream:
                             self.assertEqual(result["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup")
 
+    async def test_retry_usage_accumulates_output_and_reasoning(self):
+        # muse-ember-1.1: attempt 1 thinks (reasoning_tokens) but fails validation;
+        # the retried attempt reports no reasoning. Usage must cover both attempts.
+        first = {"prompt_tokens": 100, "completion_tokens": 300, "total_tokens": 400,
+                 "completion_tokens_details": {"reasoning_tokens": 250}, "cost": {"output": 0.3, "total": 0.4}}
+        last = {"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140,
+                "prompt_tokens_details": {"cached_tokens": 90}, "cost": {"output": 0.02, "total": 0.05}}
+
+        class Peer:
+            def __init__(self):
+                self.clients, self.tasks, self.sent = {}, {}, []
+            async def send(self, data):
+                self.sent.append(data)
+                if data['type'] == 'infer':
+                    if data['attempt'] == 1:
+                        reply = {'choices': [{'message': {'content': 'bare', 'reasoning_content': 'thinking'}}], 'usage': first}
+                    else:
+                        reply = {'choices': [{'message': {'tool_calls': [{'function': {'name': 'lookup', 'arguments': '{}'}}]}}]}
+                        if self.final_usage:
+                            reply['usage'] = last
+                    self.clients['id'].pending.set_result(reply)
+
+        for final_usage in (True, False):
+            for stream in (False, True):
+                with self.subTest(final_usage=final_usage, stream=stream):
+                    peer = Peer()
+                    peer.final_usage = final_usage
+                    body = {'model': 'muse-code/muse-ember-1.1', 'stream': stream, 'messages': [{'role': 'user', 'content': 'hi'}],
+                            'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object', 'properties': {}}}}]}
+                    await worker.execute(peer, 'id', body, {})
+                    self.assertEqual([x['type'] for x in peer.sent], ['infer', 'infer', 'result'])
+                    response = peer.sent[-1]['response']
+                    usage = response[-1]['usage'] if stream else response['usage']
+                    if not final_usage:
+                        self.assertEqual(usage, first)
+                        continue
+                    self.assertEqual(usage['prompt_tokens'], 120)
+                    self.assertEqual(usage['prompt_tokens_details'], {'cached_tokens': 90})
+                    self.assertEqual(usage['completion_tokens'], 320)
+                    self.assertEqual(usage['total_tokens'], 440)
+                    self.assertEqual(usage['completion_tokens_details'], {'reasoning_tokens': 250})
+                    self.assertAlmostEqual(usage['cost']['output'], 0.32)
+                    self.assertAlmostEqual(usage['cost']['total'], 0.45)
+
     async def test_missing_usage_is_not_replaced_with_zeroes(self):
         class Peer:
             def __init__(self):
@@ -171,7 +215,7 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
         await worker.execute(peer, 'id', {'messages': [{'role': 'user', 'content': 'hi'}]}, {})
         self.assertEqual(peer.sent[-1]['response']['usage'], usage)
 
-    async def test_retries_report_the_successful_attempt_usage(self):
+    async def test_retries_accumulate_output_usage_over_attempts(self):
         class Peer:
             def __init__(self):
                 self.clients, self.tasks, self.sent = {}, {}, []
@@ -191,9 +235,9 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
         await worker.execute(peer, 'id', body, {})
         result = peer.sent[-1]
         self.assertEqual(result['meta']['attempts'], 2)
-        self.assertEqual(result['response']['usage'], {'prompt_tokens': 2, 'completion_tokens': 2, 'total_tokens': 4})
+        self.assertEqual(result['response']['usage'], {'prompt_tokens': 2, 'completion_tokens': 4, 'total_tokens': 6})
 
-    async def test_exhaustion_reports_the_last_attempt_usage(self):
+    async def test_exhaustion_accumulates_output_usage_over_attempts(self):
         class Peer:
             def __init__(self):
                 self.clients, self.tasks, self.sent = {}, {}, []
@@ -213,7 +257,7 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
         result = peer.sent[-1]
         self.assertTrue(result['meta']['exhausted'])
         self.assertEqual(result['meta']['attempts'], 4)
-        self.assertEqual(result['response']['usage'], {'prompt_tokens': 4, 'completion_tokens': 1, 'total_tokens': 5})
+        self.assertEqual(result['response']['usage'], {'prompt_tokens': 4, 'completion_tokens': 4, 'total_tokens': 8})
 
     async def test_exception_diagnostic_is_sanitized(self):
         import contextlib
