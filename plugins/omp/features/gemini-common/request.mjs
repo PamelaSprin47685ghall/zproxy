@@ -176,6 +176,111 @@ export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allToo
   return canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, provider, dialect)[0] ?? "";
 }
 
+function sliceBeforeFabricatedResponse(text, dialect) {
+  const tokens = dialect === "hermes"
+    ? ["<tool_response>", "<|im_start|>tool"]
+    : ["<tool_response>", "<function_results>"];
+  let end = text.length;
+  for (const token of tokens) {
+    const idx = text.indexOf(token);
+    if (idx !== -1 && idx < end) end = idx;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+/**
+ * Detect whether an in-band dialect assistant reply ended with an incomplete/truncated
+ * tool call envelope (e.g. unclosed <tool_call> in Hermes or unclosed <invoke> in XML).
+ * Uses OMP's official parseInbandToolMessage for exact parity with wrapInbandToolStream,
+ * plus a fallback check for envelopes truncated before the tool name finished.
+ */
+export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools = [] } = {}) {
+  if (typeof rawText !== "string" || rawText.length === 0) return null;
+  const isHermes = dialect === "hermes";
+  if (isHermes) {
+    if (!rawText.includes("<tool_call")) return null;
+  } else if (!rawText.includes("<invoke") && !rawText.includes("<antml:invoke")) {
+    return null;
+  }
+
+  const seed = {
+    role: "assistant",
+    content: [{ type: "text", text: rawText }],
+    api: "openai-completions",
+    provider: isHermes ? "mac-hermes" : "mac-xml",
+    model: "inband-check",
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: 0,
+  };
+  try {
+    const parsed = parseInbandToolMessage(seed, dialect, Array.isArray(tools) ? tools : []);
+    const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+    for (const block of blocks) {
+      if (
+        block?.type === "toolCall" &&
+        typeof block.arguments?.__parseError === "string" &&
+        block.arguments.__parseError.includes("Incomplete in-band tool call")
+      ) {
+        return {
+          toolName: typeof block.name === "string" ? block.name : "",
+          parseError: block.arguments.__parseError,
+          rawTail: typeof block.arguments.__rawJson === "string" ? block.arguments.__rawJson : "",
+        };
+      }
+    }
+  } catch {
+    // Fall through to unclosed-tag check below.
+  }
+
+  const slice = sliceBeforeFabricatedResponse(rawText, dialect);
+  if (isHermes) {
+    const lastOpen = slice.lastIndexOf("<tool_call>");
+    const lastClose = slice.lastIndexOf("</tool_call>");
+    if (lastOpen !== -1 && lastOpen > lastClose) {
+      return {
+        toolName: "",
+        parseError: "Incomplete in-band tool call",
+        rawTail: slice.slice(lastOpen),
+      };
+    }
+    return null;
+  }
+
+  const lastInvoke = Math.max(slice.lastIndexOf("<invoke"), slice.lastIndexOf("<antml:invoke"));
+  const lastClose = Math.max(slice.lastIndexOf("</invoke>"), slice.lastIndexOf("</antml:invoke>"));
+  if (lastInvoke !== -1 && lastInvoke > lastClose) {
+    const tail = slice.slice(lastInvoke);
+    if (!/^<(?:antml:)?invoke\b[^>]*\/>/.test(tail)) {
+      return {
+        toolName: "",
+        parseError: "Incomplete in-band tool call",
+        rawTail: tail,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Format an upstream repair prompt so the model sees its own incomplete tool call
+ * error in-thread and emits a complete, valid tool call on the next turn.
+ */
+export function formatInbandIncompleteFeedback(issue, dialect = "xml") {
+  const closeTag = dialect === "hermes" ? "</tool_call>" : "</invoke>";
+  const header = issue?.toolName
+    ? `Validation failed for tool "${issue.toolName}": Tool call arguments are not valid JSON.`
+    : "Validation failed: Tool call was incomplete.";
+  return [
+    header,
+    `Parse Error: ${issue?.parseError || "Incomplete in-band tool call"}`,
+    `Your previous tool call was truncated before the closing ${closeTag} tag. Output the complete, valid tool call now.`,
+  ].join("\n");
+}
+
 /**
  * Parse a standard OpenAI chat-completions request and encode tools/history via OMP's XML dialect
  * while keeping per-turn `turnDirective` outside the stable prefix hash.

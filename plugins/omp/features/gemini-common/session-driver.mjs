@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { createPrefixTrieCache } from "../../lib/prefix-trie.mjs";
 import { planPugWorkerPrompt } from "../../lib/pug-replay.mjs";
 import { createSseScanner, parseSseFrame, rebuildResponse } from "../../lib/sse.mjs";
+import { findIncompleteInbandToolCall, formatInbandIncompleteFeedback } from "./request.mjs";
 
 const utf8 = new TextEncoder();
 // Upstream Gemini action cards (http://googleusercontent.com/action_card_content/<id>)
@@ -21,6 +22,51 @@ export function isSybillRefusalText(text) {
   return typeof text === "string" && (text.includes("POLICY_DECISION_DENY") || text.includes("3p_tool_sybill_policy"));
 }
 const MAX_ACTION_CARD_APPROVALS = ACTION_CARD_APPROVAL_OPTIONS.length;
+const MAX_INBAND_INCOMPLETE_RETRIES = 2;
+const HERMES_OPENERS = ["<tool_call>"];
+const XML_OPENERS = ["<invoke", "<antml:invoke", "<function_calls", "<tool_calls"];
+
+function hasInbandOpener(text, dialect) {
+  const openers = dialect === "hermes" ? HERMES_OPENERS : XML_OPENERS;
+  for (const tag of openers) {
+    if (text.includes(tag)) return true;
+  }
+  return false;
+}
+
+function endsWithInbandOpenerPrefix(text, dialect) {
+  const lastLt = text.lastIndexOf("<");
+  if (lastLt === -1) return false;
+  const tail = text.slice(lastLt);
+  const openers = dialect === "hermes" ? HERMES_OPENERS : XML_OPENERS;
+  for (const tag of openers) {
+    if (tail.length < tag.length && tag.startsWith(tail)) return true;
+  }
+  return false;
+}
+
+function accumulateUsage(prev, next) {
+  if (!next || typeof next !== "object") return prev;
+  if (!prev || typeof prev !== "object") {
+    return {
+      ...next,
+      ...(next.completion_tokens_details ? { completion_tokens_details: { ...next.completion_tokens_details } } : {}),
+    };
+  }
+  const merged = {
+    ...next,
+    completion_tokens: (next.completion_tokens ?? 0) + (prev.completion_tokens ?? 0),
+  };
+  merged.total_tokens = (merged.prompt_tokens ?? 0) + merged.completion_tokens;
+  const prevReasoning = prev.completion_tokens_details?.reasoning_tokens;
+  if (prevReasoning) {
+    merged.completion_tokens_details = {
+      ...(next.completion_tokens_details ?? {}),
+      reasoning_tokens: (next.completion_tokens_details?.reasoning_tokens ?? 0) + prevReasoning,
+    };
+  }
+  return merged;
+}
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -801,6 +847,40 @@ export async function dispatchWorkerTurn({
             return await sendChat(built.payload);
           }
         : null,
+      inbandDialect: !native && prepared.useXmlDecode ? (prepared.dialect === "hermes" ? "hermes" : "xml") : null,
+      inbandTools: !native && prepared.useXmlDecode ? (prepared.activeTools ?? []) : null,
+      onInbandIncompleteFollowUp: !native && prepared.useXmlDecode
+        ? async ({ snapshot, feedbackPrompt, issue, attempt }) => {
+            if (!snapshot?.cid || !snapshot?.rid) {
+              throw new Error("Incomplete in-band tool call retry requires a complete session anchor.");
+            }
+            process.stderr.write(
+              "[gemini-session] retry reason=incomplete_inband_tool_call" +
+              " dialect=" + (prepared.dialect === "hermes" ? "hermes" : "xml") +
+              " attempt=" + attempt + "/" + MAX_INBAND_INCOMPLETE_RETRIES +
+              " tool=" + (issue?.toolName || "unknown") +
+              " cid=" + snapshot.cid + "\n",
+            );
+            const followPayload = {
+              ...built.payload,
+              prompt: feedbackPrompt,
+              prefix_chunks: undefined,
+              images: undefined,
+              parked_turn_id: undefined,
+              tool_results: undefined,
+              session_anchor: {
+                cid: snapshot.cid,
+                rid: snapshot.rid,
+                rcid: snapshot.rcid,
+                ...(snapshot.token ? { token: snapshot.token } : {}),
+                ...(snapshot.model_mode ? { model_mode: snapshot.model_mode } : {}),
+                context_tokens: snapshot.context_tokens ?? 0,
+                branch: false,
+              },
+            };
+            return await currentWorker.chat(followPayload, { signal: controller.signal });
+          }
+        : null,
       onCardFollowUp: async ({ snapshot, approvalText }) => {
         if (!snapshot?.cid || !snapshot?.rid) {
           throw new Error("Gemini action card confirmation requires a complete session anchor.");
@@ -869,6 +949,10 @@ export function interceptSessionAndCards({
   response,
   signal,
   modelAlias = "",
+  inbandDialect = null,
+  inbandTools = null,
+  onInbandIncompleteFollowUp = null,
+  maxInbandIncompleteRetries = MAX_INBAND_INCOMPLETE_RETRIES,
   onCardFollowUp,
   onSybillRebuild = null,
   onSessionSnapshot,
@@ -894,8 +978,9 @@ export function interceptSessionAndCards({
     let reply = response;
     let publicId;
     let previousUsage;
-    let turnText = "";
+    let emittedText = "";
     let cardApprovals = 0;
+    let inbandRetries = 0;
     let sybillRetried = false;
     let emittedDownstream = false;
     let isContinuation = false;
@@ -908,6 +993,11 @@ export function interceptSessionAndCards({
       let sybillSignalled = false;
       let sybillRebuildNeeded = false;
       let sybillRebuildReason = "";
+      let inbandRetryNeeded = false;
+      let inbandRetryIssue = null;
+      let inbandTagStarted = false;
+      let attemptText = "";
+      let attemptUsage;
       let stopped = false;
       let done = false;
       let visible = false;
@@ -927,37 +1017,51 @@ export function interceptSessionAndCards({
               type: "function",
               function: { name: tc.name, arguments: tc.arguments },
             }));
-          await onSessionSnapshot(turnSnapshot ?? latestSnapshot, { text: turnText, toolCalls });
+          await onSessionSnapshot(turnSnapshot ?? latestSnapshot, { text: emittedText, toolCalls });
         }
       };
 
       const encodeDataFrame = (block, value, delta) => {
+        if (typeof delta?.content === "string" && delta.content.length > 0) {
+          emittedText += delta.content;
+        }
         if (!isContinuation) {
           emittedDownstream = true;
-          if (modelAlias && value && typeof value === "object" && typeof value.model === "string" && value.model !== modelAlias) {
-            return utf8.encode("data: " + JSON.stringify({ ...value, model: modelAlias }) + "\n\n");
+          if (value && typeof value === "object") {
+            let patched = value;
+            if (modelAlias && typeof patched.model === "string" && patched.model !== modelAlias) {
+              patched = { ...patched, model: modelAlias };
+            }
+            if (patched.usage && previousUsage) {
+              patched = { ...patched, usage: accumulateUsage(previousUsage, patched.usage) };
+              previousUsage = undefined;
+            }
+            if (patched !== value) {
+              return utf8.encode("data: " + JSON.stringify(patched) + "\n\n");
+            }
           }
           return utf8.encode(block + "\n\n");
         }
         if (!value || value.error) throw new Error("Gemini continuation failed.");
-        if (delta?.role && !visible && !delta.reasoning_content && !(Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)) {
+        if (delta?.role && !delta.content && !delta.reasoning_content && !(Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)) {
           return null;
         }
         if (value.id && publicId) value.id = publicId;
         if (modelAlias && typeof value.model === "string") value.model = modelAlias;
         if (value.usage && previousUsage) {
-          const usage = value.usage;
-          usage.completion_tokens += previousUsage.completion_tokens;
-          usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
-          const reasoning = previousUsage.completion_tokens_details?.reasoning_tokens;
-          if (reasoning) {
-            const details = usage.completion_tokens_details ??= {};
-            details.reasoning_tokens = (details.reasoning_tokens ?? 0) + reasoning;
-          }
+          value.usage = accumulateUsage(previousUsage, value.usage);
+          previousUsage = undefined;
         }
         emittedDownstream = true;
         return utf8.encode("data: " + JSON.stringify(value) + "\n\n");
       };
+
+      async function* flushHeld() {
+        for (const held of heldBlocks.splice(0, heldBlocks.length)) {
+          const encoded = encodeDataFrame(held.block, held.value, held.delta);
+          if (encoded) yield encoded;
+        }
+      }
 
       async function* process(blocks) {
         for (const block of blocks) {
@@ -971,7 +1075,7 @@ export function interceptSessionAndCards({
             done = true;
             if (!card) {
               const shouldSybillRebuild = canSybillRetry && (
-                sybillSignalled || (toolCallsByIndex.size === 0 && isSybillRefusalText(turnText))
+                sybillSignalled || (toolCallsByIndex.size === 0 && isSybillRefusalText(emittedText + attemptText))
               );
               if (shouldSybillRebuild) {
                 heldBlocks.length = 0;
@@ -981,10 +1085,32 @@ export function interceptSessionAndCards({
                   : "sybill_refusal_stream_to_fresh";
                 continue;
               }
-              for (const held of heldBlocks.splice(0, heldBlocks.length)) {
-                const encoded = encodeDataFrame(held.block, held.value, held.delta);
-                if (encoded) yield encoded;
+              if (inbandDialect) {
+                const incomplete = findIncompleteInbandToolCall(attemptText, {
+                  dialect: inbandDialect,
+                  tools: inbandTools,
+                });
+                if (incomplete) {
+                  heldBlocks.length = 0;
+                  const snap = turnSnapshot ?? latestSnapshot;
+                  if (
+                    inbandRetries < maxInbandIncompleteRetries &&
+                    typeof onInbandIncompleteFollowUp === "function" &&
+                    snap?.cid &&
+                    snap?.rid
+                  ) {
+                    inbandRetryNeeded = true;
+                    inbandRetryIssue = incomplete;
+                    continue;
+                  }
+                  notifyIncomplete("inband_incomplete_exhausted");
+                  throw new Error(
+                    "Parse Error: " + incomplete.parseError +
+                    " (upstream truncated after " + inbandRetries + " retries).",
+                  );
+                }
               }
+              yield* flushHeld();
               await commitSession();
               completed = true;
               yield utf8.encode(block + "\n\n");
@@ -1005,27 +1131,25 @@ export function interceptSessionAndCards({
           const choice = value?.choices?.[0];
           const delta = choice?.delta;
           if (value?.id) publicId ??= value.id;
+          if (value?.usage) attemptUsage = value.usage;
 
           if (delta?.action_card === "approve" || delta?.action_card === "cancel") {
             // A card may follow already-streamed prose (trailing action card);
             // only a repeated card or a card after the finish chunk is invalid.
             if (stopped || card) throw new Error("Invalid Gemini action card sequence.");
-            for (const held of heldBlocks.splice(0, heldBlocks.length)) {
-              const encoded = encodeDataFrame(held.block, held.value, held.delta);
-              if (encoded) yield encoded;
-            }
+            yield* flushHeld();
             card = true;
             continue;
           }
           if (card) {
             if (choice?.finish_reason === "stop") stopped = true;
-            else if (value?.usage) previousUsage = value.usage;
+            else if (value?.usage) previousUsage = accumulateUsage(previousUsage, value.usage);
             else throw new Error("Unexpected Gemini action card event.");
             continue;
           }
           if (typeof delta?.content === "string" && delta.content.length > 0) {
             visible = true;
-            turnText += delta.content;
+            attemptText += delta.content;
           }
           if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
             visible = true;
@@ -1048,11 +1172,19 @@ export function interceptSessionAndCards({
             continue;
           }
 
-          if (heldBlocks.length > 0) {
-            for (const held of heldBlocks.splice(0, heldBlocks.length)) {
-              const encoded = encodeDataFrame(held.block, held.value, held.delta);
-              if (encoded) yield encoded;
+          if (inbandDialect) {
+            if (!inbandTagStarted && hasContent && hasInbandOpener(attemptText, inbandDialect)) {
+              inbandTagStarted = true;
             }
+            const holdForInband = inbandTagStarted || (hasContent && endsWithInbandOpenerPrefix(attemptText, inbandDialect));
+            if (holdForInband && !(hasReasoning && !hasContent && !hasToolCalls && !inbandTagStarted)) {
+              heldBlocks.push({ block, value, delta });
+              continue;
+            }
+          }
+
+          if (heldBlocks.length > 0) {
+            yield* flushHeld();
           }
           const encoded = encodeDataFrame(block, value, delta);
           if (encoded) yield encoded;
@@ -1065,8 +1197,8 @@ export function interceptSessionAndCards({
       if (sybillRebuildNeeded) {
         sybillRetried = true;
         isContinuation = emittedDownstream;
-        const refusedTextLen = turnText.length;
-        turnText = "";
+        const refusedTextLen = (emittedText + attemptText).length;
+        emittedText = "";
         previousUsage = undefined;
         signal?.throwIfAborted();
         reply = await onSybillRebuild({
@@ -1077,6 +1209,24 @@ export function interceptSessionAndCards({
         if (!reply?.ok || !reply.body) {
           await reply?.body?.cancel?.();
           throw new Error("Gemini sybill rebuild failed (" + (reply?.status ?? "no response") + ").");
+        }
+        continue;
+      }
+
+      if (inbandRetryNeeded) {
+        inbandRetries += 1;
+        isContinuation = emittedDownstream;
+        if (attemptUsage) previousUsage = accumulateUsage(previousUsage, attemptUsage);
+        signal?.throwIfAborted();
+        reply = await onInbandIncompleteFollowUp({
+          snapshot: turnSnapshot ?? latestSnapshot,
+          feedbackPrompt: formatInbandIncompleteFeedback(inbandRetryIssue, inbandDialect),
+          issue: inbandRetryIssue,
+          attempt: inbandRetries,
+        });
+        if (!reply?.ok || !reply.body) {
+          await reply?.body?.cancel?.();
+          throw new Error("Incomplete in-band tool call retry failed (" + (reply?.status ?? "no response") + ").");
         }
         continue;
       }
