@@ -15,6 +15,7 @@ export const AGY_XML_PROVIDER = "agy-xml";
 export const AGY_NATIVE_PROVIDER = "agy-native";
 export const MAC_XML_PROVIDER = "mac-xml";
 export const MAC_NATIVE_PROVIDER = "mac-native";
+export const MAC_HERMES_PROVIDER = "mac-hermes";
 export const WEB_XML_PROVIDER = "web-xml";
 
 export const GEMINI_VARIANTS = Object.freeze({
@@ -45,6 +46,14 @@ export const GEMINI_VARIANTS = Object.freeze({
     toolMode: "native",
     authProvider: GEMINI_AUTH_PROVIDERS.MAC,
     textDialect: false,
+  }),
+  // mac-hermes mirrors mac-xml but speaks OMP's official Hermes in-band dialect.
+  [MAC_HERMES_PROVIDER]: Object.freeze({
+    provider: MAC_HERMES_PROVIDER,
+    channel: "mac",
+    toolMode: "hermes",
+    authProvider: GEMINI_AUTH_PROVIDERS.MAC,
+    textDialect: true,
   }),
   [WEB_XML_PROVIDER]: Object.freeze({
     provider: WEB_XML_PROVIDER,

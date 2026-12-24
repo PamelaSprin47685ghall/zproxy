@@ -16,6 +16,7 @@ import {
   GEMINI_VARIANTS,
   GEMINI_VARIANT_PROVIDERS,
   MAC_NATIVE_PROVIDER,
+  MAC_HERMES_PROVIDER,
   MAC_VARIANT_PROVIDERS,
   MAC_XML_PROVIDER,
   TEXT_DIALECT_VARIANT_PROVIDERS,
@@ -42,18 +43,19 @@ const HEADERS = {
 };
 
 describe("Single source of truth: lib/gemini-variants.mjs", () => {
-  test("exposes exactly 5 channel-mode variants and never defines web-native", () => {
+  test("exposes exactly 6 channel-mode variants and never defines web-native", () => {
     expect(GEMINI_VARIANT_PROVIDERS).toEqual([
       AGY_XML_PROVIDER,
       AGY_NATIVE_PROVIDER,
       MAC_XML_PROVIDER,
       MAC_NATIVE_PROVIDER,
+      MAC_HERMES_PROVIDER,
       WEB_XML_PROVIDER,
     ]);
     expect(AGY_VARIANT_PROVIDERS).toEqual(["agy-xml", "agy-native"]);
-    expect(MAC_VARIANT_PROVIDERS).toEqual(["mac-xml", "mac-native"]);
+    expect(MAC_VARIANT_PROVIDERS).toEqual(["mac-xml", "mac-native", "mac-hermes"]);
     expect(WEB_VARIANT_PROVIDERS).toEqual(["web-xml"]);
-    expect(TEXT_DIALECT_VARIANT_PROVIDERS).toEqual(["mac-xml", "web-xml"]);
+    expect(TEXT_DIALECT_VARIANT_PROVIDERS).toEqual(["mac-xml", "mac-hermes", "web-xml"]);
 
     expect(getGeminiVariant("web-native")).toBeNull();
     expect(parseGeminiVariantRef("web-native/gemini-4-neon")).toBeNull();

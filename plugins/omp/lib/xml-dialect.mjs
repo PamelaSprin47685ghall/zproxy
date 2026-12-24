@@ -182,11 +182,15 @@ function messageBytes(message) {
   return total;
 }
 
+function dialectCallTag(dialect) {
+  return dialect === "hermes" ? "<tool_call>" : "<invoke>";
+}
+
 /**
  * Resolve `tools` + `toolChoice` into `{ allTools, activeTools, turnDirective }`.
  * Per-turn constraints stay out of the stable system prefix so prompt caches remain invariant.
  */
-export function resolveXmlToolChoice(tools, toolChoice) {
+export function resolveXmlToolChoice(tools, toolChoice, dialect = "xml") {
   const allTools = Array.isArray(tools) ? tools : [];
   const activeTools = toolChoice === "none" ? [] : allTools;
   const chosenName =
@@ -203,9 +207,9 @@ export function resolveXmlToolChoice(tools, toolChoice) {
   let turnDirective = "";
   if (activeTools.length > 0) {
     if (toolChoice === "required") {
-      turnDirective = "You MUST call at least one available tool in this turn using the <invoke> syntax above.";
+      turnDirective = `You MUST call at least one available tool in this turn using the ${dialectCallTag(dialect)} syntax above.`;
     } else if (typeof chosenName === "string" && chosenName) {
-      turnDirective = `You MUST call the "${chosenName}" tool in this turn using the <invoke> syntax above.`;
+      turnDirective = `You MUST call the "${chosenName}" tool in this turn using the ${dialectCallTag(dialect)} syntax above.`;
     }
   }
 
@@ -220,13 +224,14 @@ export function buildXmlDialectContext(
   context,
   toolChoice,
   { renderInbandToolPrompt, encodeInbandToolHistory },
+  dialect = "xml",
 ) {
-  const { allTools, activeTools, turnDirective } = resolveXmlToolChoice(context?.tools, toolChoice);
+  const { allTools, activeTools, turnDirective } = resolveXmlToolChoice(context?.tools, toolChoice, dialect);
   const systemPrompt = [...(context?.systemPrompt ?? [])];
   if (activeTools.length > 0) {
-    systemPrompt.push(renderInbandToolPrompt(activeTools, "xml"));
+    systemPrompt.push(renderInbandToolPrompt(activeTools, dialect));
   }
-  const messages = encodeInbandToolHistory(context?.messages ?? [], "xml", allTools);
+  const messages = encodeInbandToolHistory(context?.messages ?? [], dialect, allTools);
   return {
     systemPrompt,
     messages,
@@ -245,7 +250,7 @@ export function canonicalizeXmlAssistantMessage(
   rawAssistantMessage,
   activeTools,
   allTools,
-  { parseInbandToolMessage, encodeInbandToolHistory, requireToolCall = false },
+  { parseInbandToolMessage, encodeInbandToolHistory, requireToolCall = false, dialect = "xml" },
 ) {
   if (
     !rawAssistantMessage ||
@@ -258,7 +263,7 @@ export function canonicalizeXmlAssistantMessage(
   const decodeTools = Array.isArray(activeTools) ? activeTools : [];
   const encodeTools = Array.isArray(allTools) ? allTools : decodeTools;
   try {
-    const parsed = parseInbandToolMessage(rawAssistantMessage, "xml", decodeTools);
+    const parsed = parseInbandToolMessage(rawAssistantMessage, dialect, decodeTools);
     const toolCalls = Array.isArray(parsed?.content)
       ? parsed.content.filter((block) => block?.type === "toolCall")
       : [];
@@ -276,7 +281,7 @@ export function canonicalizeXmlAssistantMessage(
         ...toolCalls,
       ],
     };
-    const encoded = encodeInbandToolHistory([normalized], "xml", encodeTools);
+    const encoded = encodeInbandToolHistory([normalized], dialect, encodeTools);
     return encoded?.[0] ?? null;
   } catch {
     return null;
@@ -291,7 +296,7 @@ export function canonicalizeXmlAssistantVariants(
   rawAssistantMessage,
   activeTools,
   allTools,
-  { parseInbandToolMessage, encodeInbandToolHistory, requireToolCall = true } = {},
+  { parseInbandToolMessage, encodeInbandToolHistory, requireToolCall = true, dialect = "xml" } = {},
 ) {
   if (
     !rawAssistantMessage ||
@@ -304,7 +309,7 @@ export function canonicalizeXmlAssistantVariants(
   const decodeTools = Array.isArray(activeTools) ? activeTools : [];
   const encodeTools = Array.isArray(allTools) ? allTools : decodeTools;
   try {
-    const parsed = parseInbandToolMessage(rawAssistantMessage, "xml", decodeTools);
+    const parsed = parseInbandToolMessage(rawAssistantMessage, dialect, decodeTools);
     const toolCalls = Array.isArray(parsed?.content)
       ? parsed.content.filter((block) => block?.type === "toolCall")
       : [];
@@ -320,12 +325,13 @@ export function canonicalizeXmlAssistantVariants(
       variants.push(encoded);
     };
 
-    push(encodeInbandToolHistory([parsed], "xml", encodeTools)?.[0]);
+    push(encodeInbandToolHistory([parsed], dialect, encodeTools)?.[0]);
     push(
       canonicalizeXmlAssistantMessage(rawAssistantMessage, decodeTools, encodeTools, {
         parseInbandToolMessage,
         encodeInbandToolHistory,
         requireToolCall,
+        dialect,
       }),
     );
     return variants;

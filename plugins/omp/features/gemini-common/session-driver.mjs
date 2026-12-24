@@ -487,13 +487,18 @@ export async function readRetryableSessionConflict(response) {
 /**
  * Build the XML tool-control suffix shared by Remote and Web XML modes.
  */
-export function buildXmlToolControlSuffix(continuing, turnDirective, { includeHeader = false } = {}) {
+export function buildXmlToolControlSuffix(continuing, turnDirective, { includeHeader = false, dialect = "xml" } = {}) {
+  const hermes = dialect === "hermes";
   const parts = [];
   if (includeHeader) parts.push("[Client Tool Execution Reminder]");
   if (continuing) {
-    parts.push("You are continuing an active session with XML client tools enabled. ");
+    parts.push(hermes
+      ? "You are continuing an active session with Hermes client tools enabled. "
+      : "You are continuing an active session with XML client tools enabled. ");
   }
-  parts.push("When a tool is needed, emit the exact XML <invoke> tag directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited.");
+  parts.push(hermes
+    ? "When a tool is needed, emit the exact <tool_call> block directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited."
+    : "When a tool is needed, emit the exact XML <invoke> tag directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited.");
   const trimmed = typeof turnDirective === "string" ? turnDirective.trim() : "";
   if (trimmed) parts.push(trimmed);
   return parts.join("\n");
@@ -540,6 +545,7 @@ export function buildWorkerChatPayload({
         }
       : {}),
     ...(!native && prepared.useXmlDecode ? { client_tools: true } : {}),
+    ...(!native && prepared.useXmlDecode && prepared.dialect === "hermes" ? { tool_dialect: "hermes" } : {}),
   };
 
   const plan = forceAnchorPlan
@@ -580,6 +586,7 @@ export function buildWorkerChatPayload({
   const controlSuffix = !native && prepared.useXmlDecode
     ? [prepared.xmlToolPrompt, buildXmlToolControlSuffix(continuing, prepared.turnDirective, {
         includeHeader: xmlSuffixHeader,
+        dialect: prepared.dialect,
       })].filter(Boolean).join("\n\n")
     : prepared.turnDirective;
 

@@ -1,7 +1,7 @@
 // Gemini Remote request translation, stable session prefix hashing, and stream guarding.
 
 import { createHash } from "node:crypto";
-import { MAC_XML_PROVIDER } from "../../lib/gemini-variants.mjs";
+import { MAC_HERMES_PROVIDER, MAC_XML_PROVIDER } from "../../lib/gemini-variants.mjs";
 import { validateInlineImageUrl } from "../../lib/media.mjs";
 import {
   createSseScanner,
@@ -404,13 +404,15 @@ function prepareNativeGeminiRemoteRequest(body, model, options = {}) {
  * Compute all canonical XML-encoded assistant text variants that next-turn history
  * encoding may produce (both OMP native `join("\n")` and OpenAI-wire `join("")`).
  */
-export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools) {
-  return sharedCanonicalReplies(rawText, modelId, activeTools, allTools, MAC_XML_PROVIDER);
+export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, dialect = "xml") {
+  const provider = dialect === "hermes" ? MAC_HERMES_PROVIDER : MAC_XML_PROVIDER;
+  return sharedCanonicalReplies(rawText, modelId, activeTools, allTools, provider, dialect);
 }
 
 /** Compute the primary canonical XML-encoded assistant text. */
-export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools) {
-  return sharedCanonicalReply(rawText, modelId, activeTools, allTools, MAC_XML_PROVIDER);
+export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools, dialect = "xml") {
+  const provider = dialect === "hermes" ? MAC_HERMES_PROVIDER : MAC_XML_PROVIDER;
+  return sharedCanonicalReply(rawText, modelId, activeTools, allTools, provider, dialect);
 }
 
 /**
@@ -422,6 +424,9 @@ export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allToo
 export function prepareGeminiRemoteRequest(body, model, { toolMode = "xml", restoreToolId, toolIds, scope } = {}) {
   if (toolMode === "native") {
     return prepareNativeGeminiRemoteRequest(body, model, { restoreToolId, toolIds, scope });
+  }
+  if (toolMode === "hermes") {
+    return prepareXmlWorkerRequest(body, model, { label: "Gemini Remote", dialect: "hermes" });
   }
   if (toolMode !== "xml") throw new Error("Invalid Gemini Remote toolMode.");
   return prepareXmlWorkerRequest(body, model, { provider: model?.provider || MAC_XML_PROVIDER, label: "Gemini Remote" });

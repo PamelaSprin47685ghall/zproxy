@@ -688,7 +688,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 		var openingBuf strings.Builder
 		flushedOpening := false
 		blankFilter := newBlankRunFilter()
-		var loopGuard invokeLoopGuard
+		loopGuard := newInvokeLoopGuard(req.ToolDialect)
 		var cardTail actionCardTailFilter
 
 		writeVisibleContent := func(text string) error {
@@ -877,7 +877,7 @@ func (w *worker) handleChat(rw http.ResponseWriter, r *http.Request) {
 
 		// Retryable pre-content rejections (even if reasoning_content streamed early).
 		if isPreContentRetryable(serr) {
-			if dir := xmlToolCorrectionDirective(serr.Error()); !req.NativeTools && dir != "" {
+			if dir := toolCorrectionDirective(serr.Error(), req.ToolDialect == "hermes"); !req.NativeTools && dir != "" {
 				correctionDirective = dir
 			}
 			continue

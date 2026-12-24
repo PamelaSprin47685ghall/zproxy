@@ -535,7 +535,7 @@ func toAdvertisedModels(status *proto.UserStatusResult) []advertisedModel {
 
 func normalizeRequestedModelID(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	for _, prefix := range []string{"mac-xml/", "mac-native/", "gemini-remote/", "gemini-native/", "models/", "google/"} {
+	for _, prefix := range []string{"mac-xml/", "mac-hermes/", "mac-native/", "gemini-remote/", "gemini-native/", "models/", "google/"} {
 		s = strings.TrimPrefix(s, prefix)
 	}
 	s = strings.TrimSuffix(s, "[1m]")

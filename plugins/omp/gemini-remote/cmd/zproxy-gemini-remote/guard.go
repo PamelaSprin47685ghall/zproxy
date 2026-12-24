@@ -158,16 +158,30 @@ func detectToolClaimIssue(text string, final bool) (string, bool) {
 }
 
 func xmlToolCorrectionDirective(issue string) string {
+	return toolCorrectionDirective(issue, false)
+}
+
+func toolCorrectionDirective(issue string, hermes bool) string {
+	call := `<invoke name="..."><parameter name="...">...</parameter></invoke>`
+	block := "<invoke>"
+	kind := "XML "
+	if hermes {
+		call = `<tool_call>
+{"name":"...","arguments":{...}}
+</tool_call>`
+		block = "<tool_call>"
+		kind = ""
+	}
 	low := strings.ToLower(issue)
 	switch {
 	case strings.Contains(low, "promised a tool action"):
-		return `Your previous draft announced an action without emitting any XML tool call. Immediately emit the required tool call(s) using <invoke name="..."><parameter name="...">...</parameter></invoke> now—do not narrate without invoking.`
+		return `Your previous draft announced an action without emitting any ` + kind + `tool call. Immediately emit the required tool call(s) using ` + call + ` now—do not narrate without invoking.`
 	case strings.Contains(low, "quota") || strings.Contains(low, "unavailable"):
-		return `Your previous draft mistakenly claimed tool call limits/quotas were reached or that local tools are unavailable. All tools declared in <tools> execute on the user's client with NO built-in quota or call-count limit. Immediately emit valid XML tool call(s) using <invoke name="..."><parameter name="...">...</parameter></invoke> to continue.`
+		return `Your previous draft mistakenly claimed tool call limits/quotas were reached or that local tools are unavailable. All tools declared in <tools> execute on the user's client with NO built-in quota or call-count limit. Immediately emit valid ` + kind + `tool call(s) using ` + call + ` to continue.`
 	case strings.Contains(low, "whitespace") || strings.Contains(low, "empty"):
-		return `Respond directly with visible content or valid XML <invoke> tool call(s) without leading blank lines.`
+		return `Respond directly with visible content or valid ` + kind + call + ` tool call(s) without leading blank lines.`
 	case strings.Contains(low, "duplicate") || strings.Contains(low, "repetition"):
-		return `Emit each distinct tool call at most once for this step and then stop; never repeat identical <invoke> blocks.`
+		return `Emit each distinct tool call at most once for this step and then stop; never repeat identical ` + block + ` blocks.`
 	default:
 		return ""
 	}
@@ -245,9 +259,32 @@ func (f *blankRunFilter) filter(delta string) (string, error) {
 type invokeLoopGuard struct {
 	buf         string
 	inInvoke    bool
+	open        string
+	close       string
 	oversized   bool
 	lastSig     string
 	repeatCount int
+}
+
+func newInvokeLoopGuard(dialect string) invokeLoopGuard {
+	if dialect == "hermes" {
+		return invokeLoopGuard{open: "<tool_call>", close: "</tool_call>"}
+	}
+	return invokeLoopGuard{open: "<invoke", close: "</invoke>"}
+}
+
+func (g *invokeLoopGuard) openTag() string {
+	if g.open == "" {
+		return "<invoke"
+	}
+	return g.open
+}
+
+func (g *invokeLoopGuard) closeTag() string {
+	if g.close == "" {
+		return "</invoke>"
+	}
+	return g.close
 }
 
 func (g *invokeLoopGuard) feed(delta string) bool {
@@ -257,17 +294,23 @@ func (g *invokeLoopGuard) feed(delta string) bool {
 	g.buf += delta
 	for {
 		if !g.inInvoke {
-			idx := strings.Index(g.buf, "<invoke")
+			idx := strings.Index(g.buf, g.openTag())
 			if idx < 0 {
-				if strings.TrimSpace(g.buf) != "" {
+				// Keep at most the tail that could prefix the opening tag. A partial
+				// opening tag split across deltas is not intervening content, so it
+				// must not reset the duplicate run.
+				keep := 0
+				for n := min(len(g.buf), len(g.openTag())-1); n > 0; n-- {
+					if strings.HasPrefix(g.openTag(), g.buf[len(g.buf)-n:]) {
+						keep = n
+						break
+					}
+				}
+				if strings.TrimSpace(g.buf[:len(g.buf)-keep]) != "" {
 					g.lastSig = ""
 					g.repeatCount = 0
 				}
-				// Keep at most the tail that could prefix "<invoke".
-				if len(g.buf) > 7 {
-					tail := g.buf[len(g.buf)-7:]
-					g.buf = tail
-				}
+				g.buf = g.buf[len(g.buf)-keep:]
 				return false
 			}
 			if strings.TrimSpace(g.buf[:idx]) != "" {
@@ -279,7 +322,7 @@ func (g *invokeLoopGuard) feed(delta string) bool {
 			g.oversized = false
 		}
 
-		closeIdx := strings.Index(g.buf, "</invoke>")
+		closeIdx := strings.Index(g.buf, g.closeTag())
 		if closeIdx < 0 {
 			if len(g.buf) > maxInvokeSignatureBytes {
 				g.oversized = true
@@ -289,7 +332,7 @@ func (g *invokeLoopGuard) feed(delta string) bool {
 			return false
 		}
 
-		end := closeIdx + len("</invoke>")
+		end := closeIdx + len(g.closeTag())
 		block := g.buf[:end]
 		g.buf = g.buf[end:]
 		g.inInvoke = false

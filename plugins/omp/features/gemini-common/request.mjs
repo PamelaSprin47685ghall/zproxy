@@ -131,7 +131,7 @@ function computeResumeCandidates(messages) {
  * Compute all canonical XML-encoded assistant text variants that next-turn history
  * encoding may produce (both OMP native `join("\n")` and OpenAI-wire `join("")`).
  */
-export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, provider) {
+export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, provider, dialect = "xml") {
   const seed = {
     role: "assistant",
     content: [{ type: "text", text: rawText }],
@@ -149,11 +149,13 @@ export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allT
     parseInbandToolMessage,
     encodeInbandToolHistory,
     requireToolCall: false,
+    dialect,
   });
   const variants = canonicalizeXmlAssistantVariants(seed, activeTools, allTools, {
     parseInbandToolMessage,
     encodeInbandToolHistory,
     requireToolCall: false,
+    dialect,
   });
   const out = [];
   const seen = new Set();
@@ -170,15 +172,15 @@ export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allT
 }
 
 /** Compute the primary canonical XML-encoded assistant text. */
-export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools, provider) {
-  return canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, provider)[0] ?? "";
+export function canonicalXmlAssistantReply(rawText, modelId, activeTools, allTools, provider, dialect = "xml") {
+  return canonicalXmlAssistantReplies(rawText, modelId, activeTools, allTools, provider, dialect)[0] ?? "";
 }
 
 /**
  * Parse a standard OpenAI chat-completions request and encode tools/history via OMP's XML dialect
  * while keeping per-turn `turnDirective` outside the stable prefix hash.
  */
-export function prepareXmlWorkerRequest(body, model, { label = "Gemini worker" } = {}) {
+export function prepareXmlWorkerRequest(body, model, { label = "Gemini worker", dialect = "xml" } = {}) {
   if (!isRecord(body) || (body.stream !== undefined && typeof body.stream !== "boolean")) {
     throw new Error("Invalid completion stream option.");
   }
@@ -210,7 +212,7 @@ export function prepareXmlWorkerRequest(body, model, { label = "Gemini worker" }
   } = buildXmlDialectContext(parsed.context, parsed.options.toolChoice, {
     renderInbandToolPrompt,
     encodeInbandToolHistory,
-  });
+  }, dialect);
   // The dialect renderer appends one complete tool prompt. Keep it out of
   // replay history: the final turn needs both the schemas and the XML syntax.
   const xmlToolPrompt = useXmlDecode ? systemParts.pop() : "";
@@ -248,6 +250,7 @@ export function prepareXmlWorkerRequest(body, model, { label = "Gemini worker" }
     activeTools,
     allTools,
     xmlToolPrompt,
+    dialect,
     turnDirective,
     resumeCandidates,
     resumeKey: resumeCandidates[0]?.key ?? "",

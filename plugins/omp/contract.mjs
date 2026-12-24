@@ -27,7 +27,7 @@ const BOOLEAN_COMPAT = Object.freeze([
 const RECIPE_KEYS = new Set(["api", "provider", "id", "reasoning", "input", "compat"]);
 const COMPAT_KEYS = new Set([...BOOLEAN_COMPAT, "streamMarkupHealingPattern", "toolNamePrefix", "inbandToolDialect"]);
 const MARKUP = new Set(["thinking", "kimi", "dsml", "qwen"]);
-const INBAND_DIALECTS = new Set(["xml"]);
+const INBAND_DIALECTS = new Set(["xml", "hermes"]);
 const utf8 = new TextEncoder();
 
 function record(value, name) {

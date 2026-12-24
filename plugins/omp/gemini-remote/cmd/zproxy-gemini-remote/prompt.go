@@ -42,18 +42,21 @@ type chatRequest struct {
 	Anchor *sessionAnchor `json:"session_anchor,omitempty"`
 
 	// Native AgentTask + MCP tool bridge controls.
-	NativeTools  bool               `json:"native_tools,omitempty"`
-	Tools        json.RawMessage    `json:"tools,omitempty"`
-	ToolChoice   json.RawMessage    `json:"tool_choice,omitempty"`
-	ParkedTurnID string             `json:"parked_turn_id,omitempty"`
-	ToolResults  []nativeToolResult `json:"tool_results,omitempty"`
-	AllowSybillRetry bool           `json:"allow_sybill_retry,omitempty"`
+	NativeTools      bool               `json:"native_tools,omitempty"`
+	Tools            json.RawMessage    `json:"tools,omitempty"`
+	ToolChoice       json.RawMessage    `json:"tool_choice,omitempty"`
+	ParkedTurnID     string             `json:"parked_turn_id,omitempty"`
+	ToolResults      []nativeToolResult `json:"tool_results,omitempty"`
+	AllowSybillRetry bool               `json:"allow_sybill_retry,omitempty"`
 
 	// Protocol-level options.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	IncludeUsage    bool   `json:"include_usage,omitempty"`
 	ClientTools     bool   `json:"client_tools,omitempty"`
-	SessionTTLMs    int64  `json:"session_ttl_ms,omitempty"`
+	// ToolDialect selects the in-band client tool syntax for client_tools turns:
+	// empty/"xml" (mac-xml) or "hermes" (mac-hermes).
+	ToolDialect  string `json:"tool_dialect,omitempty"`
+	SessionTTLMs int64  `json:"session_ttl_ms,omitempty"`
 }
 
 func isNonEmptyJSON(raw json.RawMessage) bool {

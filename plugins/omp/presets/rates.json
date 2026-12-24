@@ -597,6 +597,34 @@
       "output": 6.0,
       "source": "https://docs.x.ai/developers/models/grok-4.7",
       "basis": "xAI API <200K 输入参考价；不含 ≥200K 长上下文加价"
+    },
+    "mac-hermes/gemini-4-neon": {
+      "input": 3.0,
+      "cached": 0.15,
+      "output": 15.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-hermes/gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-hermes/gemini-helium": {
+      "input": 1.5,
+      "cached": 0.075,
+      "output": 7.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 标准参考价（消费者客户端 XML 模式非实际账单）"
+    },
+    "mac-hermes/gemini-4-carbon": {
+      "input": 4.0,
+      "cached": 0.2,
+      "output": 20.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "basis": "Google Gemini API 2026-12-01 起参考价（消费者客户端 XML 模式非实际账单）"
     }
   }
 }
