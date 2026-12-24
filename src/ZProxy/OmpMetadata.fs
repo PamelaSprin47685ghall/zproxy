@@ -59,7 +59,7 @@ module OmpMetadata =
             if List.contains property.Name flags then boolean property.Value |> ignore
             elif property.Name = "toolNamePrefix" then text 64 property.Value |> ignore
             elif property.Name = "inbandToolDialect" then
-                if property.Value.ValueKind <> JsonValueKind.Null && text 16 property.Value <> "xml" then fail ()
+                if property.Value.ValueKind <> JsonValueKind.Null && text 16 property.Value <> "xml" && text 16 property.Value <> "hermes" then fail ()
             elif property.Value.ValueKind <> JsonValueKind.Null then
                 if not (List.contains (text 16 property.Value) [ "thinking"; "kimi"; "dsml"; "qwen" ]) then fail ()
 

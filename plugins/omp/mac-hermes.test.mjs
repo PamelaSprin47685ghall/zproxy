@@ -1,6 +1,7 @@
 // mac-hermes: Gemini Mac channel variant that speaks OMP's official Hermes in-band
-// tool dialect, modeled on mac-xml. The server decodes Hermes output itself and
-// returns plain OpenAI tool_calls, so deployed clients need no change.
+// tool dialect, modeled on mac-xml. Exactly like mac-xml, the server returns the
+// raw upstream stream framed with an omp-response decode recipe, and the client's
+// local codec decodes Hermes <tool_call> blocks into OpenAI tool_calls.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile as writeFileAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,6 +22,8 @@ import {
   getGeminiVariant,
 } from "./lib/gemini-variants.mjs";
 import { createRemoteGateway } from "./remote.mjs";
+import { parseRecipe } from "./contract.mjs";
+import { decodeUpstream } from "./local-codec.mjs";
 import { buildWorkerChatPayload, createChannelSessionDriver } from "./features/gemini-common/session-driver.mjs";
 
 const ACCESS = "ya29.secret-hermes-access-0123456789abcdef";
@@ -111,6 +114,27 @@ describe("mac-hermes dialect", () => {
     await gateway?.close();
     if (folder) await rm(folder, { recursive: true, force: true });
   });
+
+  // Mirrors the client: read the framed decode metadata, then run the official local codec.
+  async function decodeFramedResponse(response, request) {
+    expect(response.headers.get("x-zproxy-decode")).toBe("1");
+    expect(response.headers.get("x-zproxy-passthrough")).toBeNull();
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const size = new DataView(bytes.buffer).getUint32(0);
+    const metadata = JSON.parse(new TextDecoder().decode(bytes.subarray(4, size + 4)));
+    return {
+      metadata,
+      decoded: await decodeUpstream({
+        path: "/v1/chat/completions",
+        request,
+        metadata,
+        recipe: metadata.recipe,
+        status: response.status,
+        headers: [...response.headers],
+        body: new Response(bytes.subarray(size + 4)).body,
+      }),
+    };
+  }
 
   const invoke = (body) => gateway.handle(new Request("http://private/v1/chat/completions", { method: "POST", headers: HEADERS, body: JSON.stringify(body) }));
 
@@ -212,14 +236,16 @@ describe("mac-hermes dialect", () => {
     expect(replies.some((r) => r.includes("<tool_call>") && r.includes('"name":"read"'))).toBe(true);
   });
 
-  test("streaming mac-hermes returns plain OpenAI tool_calls without a client decode recipe", async () => {
+  test("streaming mac-hermes emits the Hermes client decode recipe and the client decodes tool_calls", async () => {
     reply = { deltas: HERMES_SINGLE };
     chatCalls.length = 0;
-    const resp = await invoke({ model: "mac-hermes/gemini-4-neon", stream: true, tools: TOOLS, messages: [{ role: "user", content: "read target" }] });
+    const req = { model: "mac-hermes/gemini-4-neon", stream: true, tools: TOOLS, messages: [{ role: "user", content: "read target" }] };
+    const resp = await invoke(req);
     expect(resp.status).toBe(200);
-    expect(resp.headers.get("x-zproxy-decode")).toBeNull();
-    expect(resp.headers.get("x-zproxy-passthrough")).toBe("1");
-    const parsed = parseSse(await resp.text());
+    const { metadata, decoded } = await decodeFramedResponse(resp, req);
+    expect(metadata).toMatchObject({ decoder: "omp-response", version: 2, isStreaming: true });
+    expect(parseRecipe(metadata.recipe).compat.inbandToolDialect).toBe("hermes");
+    const parsed = parseSse(await decoded.text());
     expect(parsed.calls).toHaveLength(1);
     expect(parsed.calls[0].name).toBe("read");
     expect(JSON.parse(parsed.calls[0].arguments)).toEqual({ path: "中文-测试.txt", limit: 42 });
@@ -233,22 +259,27 @@ describe("mac-hermes dialect", () => {
     expect(call.prompt).toContain("<tool_call>");
   });
 
-  test("parallel Hermes tool calls decode into two OpenAI tool_calls", async () => {
+  test("parallel Hermes tool calls decode into two OpenAI tool_calls on the client", async () => {
     reply = { deltas: HERMES_PARALLEL };
-    const resp = await invoke({ model: "mac-hermes/gemini-4-neon", stream: true, tools: TOOLS, messages: [{ role: "user", content: "read and grep" }] });
-    const parsed = parseSse(await resp.text());
+    const req = { model: "mac-hermes/gemini-4-neon", stream: true, tools: TOOLS, messages: [{ role: "user", content: "read and grep" }] };
+    const { metadata, decoded } = await decodeFramedResponse(await invoke(req), req);
+    expect(parseRecipe(metadata.recipe).compat.inbandToolDialect).toBe("hermes");
+    const parsed = parseSse(await decoded.text());
     expect(parsed.calls.map((c) => c.name)).toEqual(["read", "grep"]);
     expect(JSON.parse(parsed.calls[0].arguments)).toEqual({ path: "a.txt" });
     expect(JSON.parse(parsed.calls[1].arguments)).toEqual({ pattern: "x & y" });
     expect(parsed.finish).toBe("tool_calls");
   });
 
-  test("non-streaming mac-hermes returns a JSON completion with tool_calls", async () => {
+  test("non-streaming mac-hermes emits the Hermes recipe and the client returns JSON tool_calls", async () => {
     reply = { deltas: HERMES_SINGLE };
-    const resp = await invoke({ model: "mac-hermes/gemini-4-neon", stream: false, tools: TOOLS, messages: [{ role: "user", content: "read target" }] });
+    const req = { model: "mac-hermes/gemini-4-neon", stream: false, tools: TOOLS, messages: [{ role: "user", content: "read target" }] };
+    const resp = await invoke(req);
     expect(resp.status).toBe(200);
-    expect(resp.headers.get("x-zproxy-decode")).toBeNull();
-    const json = await resp.json();
+    const { metadata, decoded } = await decodeFramedResponse(resp, req);
+    expect(metadata).toMatchObject({ decoder: "omp-response", version: 2, isStreaming: false });
+    expect(parseRecipe(metadata.recipe).compat.inbandToolDialect).toBe("hermes");
+    const json = await decoded.json();
     expect(json.choices[0].finish_reason).toBe("tool_calls");
     expect(json.choices[0].message.tool_calls).toHaveLength(1);
     expect(json.choices[0].message.tool_calls[0].function.name).toBe("read");
@@ -266,7 +297,10 @@ describe("mac-hermes dialect", () => {
         { role: "tool", tool_call_id: "call_1", content: "roundtrip-file-body" },
       ],
     });
-    const parsed = parseSse(await resp.text());
+    const { decoded } = await decodeFramedResponse(resp, {
+      model: "mac-hermes/gemini-4-neon", stream: true, tools: TOOLS, messages: [{ role: "user", content: "read target" }],
+    });
+    const parsed = parseSse(await decoded.text());
     expect(parsed.content).toContain("Done.");
     expect(parsed.finish).toBe("stop");
     const prompt = chatCalls.map((c) => c.prompt).join("\n");

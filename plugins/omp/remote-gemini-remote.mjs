@@ -8,7 +8,6 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { resolveVariantCredentials } from "./features/gemini-common/credentials.mjs";
 import { createChannelSessionDriver, dispatchWorkerTurn } from "./features/gemini-common/session-driver.mjs";
 import { descriptorFor, serializeRecipe } from "./contract.mjs";
-import { decodeUpstream } from "./local-codec.mjs";
 import { createGeminiRemoteCatalog } from "./features/gemini-remote/catalog.mjs";
 import { accountPayload, normalizeGeminiRemoteConfig, ROBIN_BASE_URL } from "./features/gemini-remote/config.mjs";
 import {
@@ -120,11 +119,7 @@ export function createRemoteGeminiRemote({
     }
     catch (error) { return failureResponse(400, error.message); }
 
-    // mac-hermes speaks OMP's Hermes dialect, which deployed clients cannot decode
-    // (their recipe whitelist only admits "xml"). The server therefore runs the same
-    // official decoder locally and returns plain OpenAI output as passthrough.
-    const serverDecode = variant.toolMode === "hermes";
-    const useLocalDecode = !serverDecode && (prepared.useXmlDecode || body.stream !== true);
+    const useLocalDecode = prepared.useXmlDecode || body.stream !== true;
     let decodeRecipe;
     if (useLocalDecode) {
       try {
@@ -132,7 +127,7 @@ export function createRemoteGeminiRemote({
           ...model,
           compat: {
             streamMarkupHealingPattern: null,
-            ...(prepared.useXmlDecode ? { inbandToolDialect: "xml" } : {}),
+            ...(prepared.useXmlDecode ? { inbandToolDialect: prepared.dialect === "hermes" ? "hermes" : "xml" } : {}),
           },
         }));
       } catch {
@@ -246,35 +241,6 @@ export function createRemoteGeminiRemote({
               throw new Error("The Gemini Remote worker did not return an event stream.");
             }
             if (row) void catalog.syncRefreshedTokens(row, handleId);
-            if (serverDecode) {
-              const recipe = serializeRecipe(descriptorFor({
-                ...model,
-                compat: {
-                  streamMarkupHealingPattern: null,
-                  ...(prepared.useXmlDecode ? { inbandToolDialect: "hermes" } : {}),
-                },
-              }));
-              const decoded = await decodeUpstream({
-                path: "/v1/chat/completions",
-                request: body,
-                recipe,
-                body: reply.body,
-                status: reply.status,
-                headers: [...reply.headers.entries()],
-                signal: controller.signal,
-              });
-              const headers = pickSafeHeaders(decoded.headers, { [PRIVATE_HEADERS.PASSTHROUGH]: "1" });
-              if (!decoded.body) {
-                finish();
-                return new Response(null, { status: decoded.status, headers });
-              }
-              // decodeUpstream binds its parser to controller.signal; finish() aborts that
-              // signal, so it must run only after the decoded body has been fully delivered.
-              return new Response(decoded.body.pipeThrough(new TransformStream({
-                flush() { setTimeout(finish, 0); },
-                cancel() { setTimeout(finish, 0); },
-              })), { status: decoded.status, headers });
-            }
             return reply;
           }
           if (row) void catalog.syncRefreshedTokens(row, handleId);

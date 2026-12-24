@@ -25,6 +25,8 @@ module OmpMetadataTests =
         Assert.Equal(recipe, result.Recipe)
         let xmlRecipe = recipe.Replace("\"compat\":{}", "\"compat\":{\"inbandToolDialect\":\"xml\"}")
         Assert.Equal(xmlRecipe, (OmpMetadata.read (metadata xmlRecipe)).Recipe)
+        let hermesRecipe = recipe.Replace("\"compat\":{}", "\"compat\":{\"inbandToolDialect\":\"hermes\"}")
+        Assert.Equal(hermesRecipe, (OmpMetadata.read (metadata hermesRecipe)).Recipe)
         for field in [ "apiKey"; "baseUrl"; "headers"; "authorization"; "credentials"; "account"; "routing" ] do
             let unsafeRecipe = recipe.Substring(0, recipe.Length - 1) + ",\"" + field + "\":\"secret\"}"
             Assert.Throws<InvalidDataException>(fun () -> OmpMetadata.read (metadata unsafeRecipe) |> ignore) |> ignore
