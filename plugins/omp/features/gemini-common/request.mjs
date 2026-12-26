@@ -15,7 +15,7 @@ import {
 } from "../../lib/sse.mjs";
 import { buildXmlDialectContext, canonicalizeXmlAssistantMessage, canonicalizeXmlAssistantVariants } from "../../lib/xml-dialect.mjs";
 import { createTextDialectGuard } from "../../text-dialect.mjs";
-import { isMacDialectProvider, stripToolCallFences, unmangleAssistantMessage } from "../../lib/mac-mangle.mjs";
+import { isMacDialectProvider, stripToolCallFences, truncateAfterToolCalls, unmangleAssistantMessage } from "../../lib/mac-mangle.mjs";
 
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const MAX_RESUME_CANDIDATES = 256;
@@ -177,8 +177,12 @@ export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allT
       const repairedSeed = { ...seed, content: [{ type: "text", text: stripped }] };
       const parsed = parseInbandToolMessage(repairedSeed, dialect, Array.isArray(activeTools) ? activeTools : []);
       const repaired = unmangleAssistantMessage(parsed, { toolArguments: true });
+      // The client ends a turn at its tool calls: text after the first tool
+      // call is dropped before the reply reaches the caller, so the next
+      // turn's history carries that truncated form too.
+      const truncated = truncateAfterToolCalls(repaired);
       const encodeTools = Array.isArray(allTools) ? allTools : (Array.isArray(activeTools) ? activeTools : []);
-      for (const candidate of [repaired, parsed]) {
+      for (const candidate of [repaired, parsed, truncated]) {
         const encoded = encodeInbandToolHistory([candidate], dialect, encodeTools)?.[0];
         const text = encoded ? toWorkerAssistantContent(encoded.content ?? []) : "";
         if (text && !seen.has(text)) {

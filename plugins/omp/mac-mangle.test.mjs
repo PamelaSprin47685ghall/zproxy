@@ -154,10 +154,10 @@ function wireFor(text, chunkSize = 7) {
 }
 const tools = [{ type: "function", function: { name: "bash", description: "run", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } }];
 
-async function decode(text, { provider = "mac-hermes", dialect = "hermes", stream = false, withTools = true } = {}) {
+async function decode(text, { provider = "mac-hermes", dialect = "hermes", stream = false, withTools = true, chunkSize = 7 } = {}) {
   const recipe = serializeRecipe({ api: "openai-completions", provider, id: "gemini-auto", reasoning: false, input: ["text"], compat: { streamMarkupHealingPattern: null, ...(dialect ? { inbandToolDialect: dialect } : {}) } });
   const request = { model: "alias", stream, messages: [{ role: "user", content: "hi" }], ...(withTools ? { tools } : {}) };
-  const response = await decodeUpstream({ path: "/v1/chat/completions", request, recipe, body: new Response(wireFor(text)).body, headers: [["content-type", "text/event-stream"]] });
+  const response = await decodeUpstream({ path: "/v1/chat/completions", request, recipe, body: new Response(wireFor(text, chunkSize)).body, headers: [["content-type", "text/event-stream"]] });
   const body = await response.text();
   if (!stream) return JSON.parse(body);
   let content = "";
@@ -176,7 +176,19 @@ async function decode(text, { provider = "mac-hermes", dialect = "hermes", strea
       if (tc.function?.arguments) calls[i].arguments += tc.function.arguments;
     }
   }
-  return { content, calls: Object.values(calls) };
+  let finish;
+  const order = [];
+  for (const line of body.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    const d = line.slice(5).trim();
+    if (!d || d === "[DONE]") continue;
+    const j = JSON.parse(d);
+    const c = j.choices?.[0];
+    if (c?.delta?.content) order.push("T");
+    if (c?.delta?.tool_calls?.some((tc) => tc.function?.name)) order.push("C");
+    if (c?.finish_reason) finish = c.finish_reason;
+  }
+  return { content, calls: Object.values(calls), finish, order };
 }
 
 describe("decodeUpstream Gemini Mac repair", () => {
@@ -227,5 +239,89 @@ describe("prefix cache aliases", () => {
     const joined = aliases.join("\n=====\n");
     expect(joined).toContain("std::vector<std::string> v; curl https://example.com");
     expect(aliases.some((a) => !a.includes(B4) && a.includes("<tool_call>"))).toBe(true);
+  });
+});
+
+describe("backtick-quoted tool tags and post-tool truncation", () => {
+  const q = (s) => BT.repeat(2) + s + BT.repeat(2);
+  const bash = JSON.stringify({ name: "bash", arguments: { command: "ls" } });
+  const edit = JSON.stringify({ name: "edit", arguments: { path: "a" } });
+  // Reconstructed from the 7940HS session (2026-12-26 16:56 and 16:58 CST).
+  // The client delivered "\n````" for one call and "\n````\n````\n\n````" for two.
+  const incidentOne = "\n" + q("<tool_call>") + "\n" + bash + "\n" + q("</tool_call>");
+  const incidentTwo = "\n" + q("<tool_call>") + "\n" + bash + "\n" + q("</tool_call>")
+    + "\n" + q("<tool_call>") + "\n" + edit + "\n" + q("</tool_call>") + "\n\n" + B4;
+  const call = (n, a) => "<tool_call>\n" + JSON.stringify({ name: n, arguments: a }) + "\n</tool_call>";
+
+  test("unwraps backtick-quoted tool tags even without a fence", () => {
+    expect(stripToolCallFences(incidentOne)).toBe("\n<tool_call>\n" + bash + "\n</tool_call>");
+  });
+
+  for (const chunkSize of [1, 2, 5, 1000]) {
+    test("incident one quoted call is recovered (chunk " + chunkSize + ")", async () => {
+      const ns = await decode(incidentOne, { chunkSize });
+      expect(ns.choices[0].finish_reason).toBe("tool_calls");
+      expect(ns.choices[0].message.tool_calls.map((t) => t.function.name)).toEqual(["bash"]);
+      expect(ns.choices[0].message.content ?? "").not.toContain(BT);
+      const st = await decode(incidentOne, { stream: true, chunkSize });
+      expect(st.calls.map((c) => c.name)).toEqual(["bash"]);
+      expect(st.content).not.toContain(BT);
+      expect(st.finish).toBe("tool_calls");
+    });
+
+    test("incident two quoted calls are recovered and trailing fence dropped (chunk " + chunkSize + ")", async () => {
+      const ns = await decode(incidentTwo, { chunkSize });
+      expect(ns.choices[0].finish_reason).toBe("tool_calls");
+      expect(ns.choices[0].message.tool_calls.map((t) => t.function.name)).toEqual(["bash", "edit"]);
+      expect(ns.choices[0].message.content ?? "").not.toContain(BT);
+      const st = await decode(incidentTwo, { stream: true, chunkSize });
+      expect(st.calls.map((c) => c.name)).toEqual(["bash", "edit"]);
+      expect(st.content).not.toContain(BT);
+      expect(st.finish).toBe("tool_calls");
+    });
+  }
+
+  test("trailing prose and fences after a tool call are truncated", async () => {
+    const text = "Before\n" + B4 + "\n" + call("bash", { command: "ls" }) + "\n" + B4 + "\nDone.";
+    const ns = await decode(text, {});
+    expect(ns.choices[0].finish_reason).toBe("tool_calls");
+    expect(ns.choices[0].message.content).toBe("Before\n");
+    expect(ns.choices[0].message.tool_calls).toHaveLength(1);
+    const st = await decode(text, { stream: true, chunkSize: 1 });
+    expect(st.content).toBe("Before\n");
+    expect(st.calls.map((c) => c.name)).toEqual(["bash"]);
+    expect(st.finish).toBe("tool_calls");
+    expect(st.order.at(-1)).toBe("C");
+  });
+
+  test("parallel tool calls separated by fences stay intact", async () => {
+    const text = B4 + "\n" + call("bash", { command: "ls" }) + "\n" + B4 + "\n" + B4 + "\n" + call("edit", { path: "a" }) + "\n" + B4;
+    const ns = await decode(text, {});
+    expect(ns.choices[0].message.tool_calls.map((t) => t.function.name)).toEqual(["bash", "edit"]);
+    expect(ns.choices[0].finish_reason).toBe("tool_calls");
+    const st = await decode(text, { stream: true, chunkSize: 2 });
+    expect(st.calls.map((c) => c.name)).toEqual(["bash", "edit"]);
+    expect(st.finish).toBe("tool_calls");
+  });
+
+  test("prose without tool calls is unchanged", async () => {
+    const text = "All good.\n" + B3 + "\ncode\n" + B3 + "\n";
+    const ns = await decode(text, {});
+    expect(ns.choices[0].message.content).toBe(text);
+    expect(ns.choices[0].finish_reason).toBe("stop");
+  });
+
+  test("quoted invoke tags on separate lines are recovered for mac-xml", async () => {
+    const text = "\n" + q('<invoke name="bash">') + "\n" + q('<parameter name="command">') + "ls" + q("</parameter>") + "\n" + q("</invoke>");
+    const ns = await decode(text, { provider: "mac-xml", dialect: "xml" });
+    expect(ns.choices[0].message.tool_calls.map((t) => t.function.name)).toEqual(["bash"]);
+    expect(JSON.parse(ns.choices[0].message.tool_calls[0].function.arguments).command).toBe("ls");
+    expect(ns.choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  test("recovered quoted reply is a canonical alias of the raw reply", () => {
+    const toolsList = [{ name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } }, { name: "edit", parameters: { type: "object", properties: { path: { type: "string" } } } }];
+    const aliases = canonicalXmlAssistantReplies(incidentTwo, "gemini-auto", toolsList, toolsList, "hermes");
+    expect(aliases.some((a) => a.includes("<tool_call>") && !a.includes(BT))).toBe(true);
   });
 });

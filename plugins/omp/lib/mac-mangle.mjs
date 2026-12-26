@@ -36,6 +36,32 @@ function countMatches(text, re) {
   return n;
 }
 
+
+// Gemini Mac sometimes quotes the tool tags themselves with inline backticks
+// (``<tool_call>`` ... ``</tool_call>``) instead of fencing the block. The
+// hermes scanner then reads those backticks as part of the JSON body, fails to
+// parse it and silently drops the call, leaving the quote backticks behind
+// (they join into ```` lines). Unwrap a line that is only a backtick-quoted
+// tool tag so the call parses normally.
+const QUOTED_TOOL_TAG = /(`{1,6})[ \t]*(<\/?(?:tool_call|invoke|parameter)\b[^>\n]*>)[ \t]*(`{1,6})/g;
+const QUOTED_TOOL_TAG_OPEN = /(`{1,6})[ \t]*(<(?:tool_call|invoke|parameter)\b[^>\n]*>)/g;
+const QUOTED_TOOL_TAG_CLOSE = /(<(?:\/tool_call|\/invoke|\/parameter)\s*>)[ \t]*(`{1,6})/g;
+
+export function unwrapQuotedToolTagLine(line) {
+  if (typeof line !== "string" || !line.includes(BT)) return line;
+  if (!/<(?:\/?(?:tool_call|invoke|parameter))\b/.test(line)) return line;
+  let out = line;
+  for (let i = 0; i < 4; i++) {
+    const next = out
+      .replace(QUOTED_TOOL_TAG, "$2")
+      .replace(QUOTED_TOOL_TAG_OPEN, "$2")
+      .replace(QUOTED_TOOL_TAG_CLOSE, "$1");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 /**
  * Line-based streaming stripper. Removes 4-backtick (or slipped 3-backtick)
  * fence lines that wrap <tool_call> / <invoke> blocks. Fence lines inside a
@@ -72,7 +98,8 @@ export function createToolFenceStripper() {
     held = [];
   };
 
-  const processLine = (line, eol, out) => {
+  const processLine = (rawLine, eol, out) => {
+    const line = unwrapQuotedToolTagLine(rawLine);
     const fence = fenceInfo(line);
     if (held.length > 0) {
       if (line.trim() === "") {
@@ -144,7 +171,7 @@ export function createToolFenceStripper() {
 }
 
 export function stripToolCallFences(text) {
-  if (typeof text !== "string" || !text.includes(BT.repeat(3))) return text;
+  if (typeof text !== "string" || !text.includes(BT)) return text;
   const s = createToolFenceStripper();
   return s.push(text) + s.flush();
 }
@@ -417,4 +444,79 @@ export function canonicalToolDelta(toolCall) {
   const args = toolCall?.arguments;
   if (args && typeof args === "object" && typeof args.__raw === "string" && Object.keys(args).every((k) => k === "__raw")) return args.__raw;
   try { return JSON.stringify(args ?? {}); } catch { return "{}"; }
+}
+
+/**
+ * Hard safeguard: once a response contains a tool call, nothing may follow the
+ * tool calls. Text blocks that come after the first tool call (trailing fences,
+ * stray backticks, commentary) are dropped, while text before the first tool
+ * call and later tool calls are kept. A message with tool calls finishes as
+ * "toolUse" (wire finish_reason "tool_calls") unless it was cut by length or
+ * ended in error/abort.
+ */
+export function truncateAfterToolCalls(message) {
+  if (!message || !Array.isArray(message.content)) return message;
+  const first = message.content.findIndex((b) => b?.type === "toolCall");
+  if (first === -1) return message;
+  let changed = false;
+  const content = message.content.map((block, i) => {
+    // Blank rather than remove: content indexes of later tool calls must stay
+    // stable, otherwise the terminal guard re-emits them as duplicates.
+    if (i > first && block?.type === "text" && block.text !== "") { changed = true; return { ...block, text: "" }; }
+    return block;
+  });
+  let next = changed ? { ...message, content } : message;
+  const reason = next.stopReason;
+  if (reason !== "toolUse" && reason !== "length" && reason !== "error" && reason !== "aborted") {
+    next = { ...next, stopReason: "toolUse" };
+  }
+  return next;
+}
+
+export async function* truncateAfterToolCallEvents(events) {
+  let sawTool = false;
+  const openBeforeTool = new Set();
+  const suppressed = new Set();
+  for await (const event of events) {
+    if (!event || typeof event !== "object") { yield event; continue; }
+    if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
+      sawTool = true;
+      yield event;
+      continue;
+    }
+    if (event.type === "text_start") {
+      const key = event.contentIndex ?? 0;
+      if (sawTool) { suppressed.add(key); continue; }
+      openBeforeTool.add(key);
+      yield event;
+      continue;
+    }
+    if (event.type === "text_delta" || event.type === "text_end") {
+      const key = event.contentIndex ?? 0;
+      if (suppressed.has(key) || (sawTool && !openBeforeTool.has(key))) {
+        if (event.type === "text_end") suppressed.delete(key);
+        continue;
+      }
+      if (event.type === "text_end") openBeforeTool.delete(key);
+      yield event;
+      continue;
+    }
+    if (event.type === "done" || event.type === "error") {
+      let next = event;
+      if (event.message) {
+        const m = truncateAfterToolCalls(event.message);
+        if (m !== event.message) next = { ...next, message: m };
+        if (m?.stopReason === "toolUse" && next.reason && next.reason !== "toolUse" && next.reason !== "length") {
+          next = { ...next, reason: "toolUse" };
+        }
+      }
+      if (event.error && typeof event.error === "object") {
+        const m = truncateAfterToolCalls(event.error);
+        if (m !== event.error) next = { ...next, error: m };
+      }
+      yield next;
+      continue;
+    }
+    yield event;
+  }
 }

@@ -631,8 +631,16 @@ export function buildWorkerChatPayload({
   const continuing = plan.action === "continue" || plan.action === "fork";
   const promptMessages = continuing ? plan.tailMessages : messages;
 
+  // The tool catalog (~11K tokens) is sent once, on the turn that opens the
+  // upstream conversation. A continue/fork turn is appended to that same
+  // conversation, whose prefix already carries the catalog: planTurn only
+  // continues an anchor whose catalogHash equals this request's, so a changed
+  // catalog falls back to fresh and re-sends it. Re-appending the catalog on
+  // every continue both wasted upstream context and inflated the reported
+  // prompt/cached tokens by the catalog size each turn.
+  const catalogAlreadyUpstream = continuing && Boolean(plan.anchor);
   const controlSuffix = !native && prepared.useXmlDecode
-    ? [prepared.xmlToolPrompt, buildXmlToolControlSuffix(continuing, prepared.turnDirective, {
+    ? [catalogAlreadyUpstream ? "" : prepared.xmlToolPrompt, buildXmlToolControlSuffix(continuing, prepared.turnDirective, {
         includeHeader: xmlSuffixHeader,
         dialect: prepared.dialect,
       })].filter(Boolean).join("\n\n")

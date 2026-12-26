@@ -1,6 +1,6 @@
 // Run the official OMP response adapters against one supplied response.
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
-import { isMacDialectProvider, stripToolFenceEvents, unmangleIrEvents } from "./lib/mac-mangle.mjs";
+import { isMacDialectProvider, stripToolFenceEvents, truncateAfterToolCallEvents, unmangleIrEvents } from "./lib/mac-mangle.mjs";
 import { pickSafeHeaders } from "./lib/headers.mjs";
 import { sanitizeThinkingIrEvents } from "./lib/thinking-sanitize.mjs";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
@@ -239,9 +239,14 @@ export async function decodeUpstream({
           true,
         ))
       : rawEvents;
-    const repairedEvents = macRepair
+    const unmangledEvents = macRepair
       ? unmangleIrEvents(decodedEvents, { toolArguments: Boolean(inbandDialect) })
       : decodedEvents;
+    // Once a tool call was emitted, end the turn with the tool calls: drop any
+    // text that follows them and finish with tool_calls.
+    const repairedEvents = macRepair && inbandDialect
+      ? truncateAfterToolCallEvents(unmangledEvents)
+      : unmangledEvents;
     const providerEvents = trace ? traceIr(repairedEvents, trace.state.file, "provider") : repairedEvents;
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
     const sanitizedEvents = sanitizeThinkingIrEvents(guardedEvents);
