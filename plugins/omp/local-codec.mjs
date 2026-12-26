@@ -1,6 +1,7 @@
 // Run the official OMP response adapters against one supplied response.
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { isMacDialectProvider, stripToolFenceEvents, truncateAfterToolCallEvents, unmangleIrEvents } from "./lib/mac-mangle.mjs";
+import { TOOL_SCHEMA_EVICTED_OVERFLOW_MESSAGE } from "./features/gemini-common/session-driver.mjs";
 import { pickSafeHeaders } from "./lib/headers.mjs";
 import { sanitizeThinkingIrEvents } from "./lib/thinking-sanitize.mjs";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
@@ -128,6 +129,36 @@ export function finishBody(source, finish) {
   });
 }
 
+// A context-overflow error (for example the evicted tool-schema signal turned
+// into context_length_exceeded) must reach the caller as HTTP 400
+// invalid_request_error with code context_length_exceeded.
+const OVERFLOW_ERROR_TEXT = /context_length_exceeded|maximum context length is \d+ tokens|reduce the length of the messages/i;
+function isOverflowErrorText(text) {
+  return typeof text === "string" && OVERFLOW_ERROR_TEXT.test(text);
+}
+function overflowErrorResponse(message) {
+  return jsonResponse({
+    error: {
+      message,
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+    },
+  }, 400);
+}
+
+async function* normalizeOverflowErrorEvents(events) {
+  for await (const event of events) {
+    if (event?.type === "error" && event.error && typeof event.error === "object") {
+      const msg = event.error.errorMessage;
+      if (isOverflowErrorText(msg) && !msg.includes("context_length_exceeded") && !/maximum context length is \d+ tokens/i.test(msg)) {
+        yield { ...event, error: { ...event.error, errorMessage: TOOL_SCHEMA_EVICTED_OVERFLOW_MESSAGE } };
+        continue;
+      }
+    }
+    yield event;
+  }
+}
+
 export async function decodeUpstream({
   path,
   request,
@@ -253,7 +284,8 @@ export async function decodeUpstream({
     const wrappedEvents = recipe.compat.officialEndpoint === true || inbandDialect
       ? sanitizedEvents
       : wrapLeakedThinkingStream(sanitizedEvents, { context: parsed.context });
-    const events = trace ? traceIr(wrappedEvents, trace.state.file, "output") : wrappedEvents;
+    const overflowEvents = normalizeOverflowErrorEvents(wrappedEvents);
+    const events = trace ? traceIr(overflowEvents, trace.state.file, "output") : overflowEvents;
     if (!parsed.stream) {
       let message;
       for await (const event of events) {
@@ -263,6 +295,13 @@ export async function decodeUpstream({
       if (!message) throw new Error("The OMP parser did not produce a final result.");
       restoreIds(message, mapping);
       if (message.stopReason === "error" || message.stopReason === "aborted") {
+        if (message.stopReason === "error" && isOverflowErrorText(message.errorMessage)) {
+          const response = overflowErrorResponse(message.errorMessage);
+          trace?.state.file?.write("downstream_chunk", { chunk: await response.clone().text() });
+          trace?.flush();
+          finish();
+          return response;
+        }
         const response = errorResponse(message.errorMessage ?? "The upstream response could not be decoded.");
         trace?.state.file?.write("downstream_chunk", { chunk: await response.clone().text() });
         trace?.flush();

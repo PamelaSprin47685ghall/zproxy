@@ -621,7 +621,9 @@ export function buildWorkerChatPayload({
       plan,
       payload: {
         ...base,
-        prompt: plan.parked.steerPrompt ?? "",
+        prompt: !native && prepared.useXmlDecode
+          ? [plan.parked.steerPrompt ?? "", TOOL_SCHEMA_EVICTED_INSTRUCTION].filter(Boolean).join("\n\n")
+          : plan.parked.steerPrompt ?? "",
         parked_turn_id: plan.parked.turnId,
         tool_results: plan.parked.toolResults,
       },
@@ -645,12 +647,17 @@ export function buildWorkerChatPayload({
         dialect: prepared.dialect,
       })].filter(Boolean).join("\n\n")
     : prepared.turnDirective;
+  // The catalog is not re-sent on continue/fork, and the remote side may drop
+  // old context, so tell the model how to report a missing tool schema.
+  const controlSuffixWithEvictionHint = catalogAlreadyUpstream && !native && prepared.useXmlDecode
+    ? [controlSuffix, TOOL_SCHEMA_EVICTED_INSTRUCTION].filter(Boolean).join("\n")
+    : controlSuffix;
 
   const promptPlan = planPugWorkerPrompt(promptMessages, {
     safeLimit,
     chunkBudget,
-    controlSuffix,
-    pinControl: Boolean(controlSuffix),
+    controlSuffix: controlSuffixWithEvictionHint,
+    pinControl: Boolean(controlSuffixWithEvictionHint),
     sanitizeSystem,
     sanitizeUser,
   });
@@ -717,6 +724,8 @@ export async function dispatchWorkerTurn({
     });
 
   let built = makePayload(settings.continueSession, null, { allowSybillRetry: native });
+  let committedCid = "";
+  const latestCommittedCid = () => committedCid;
   let sybillRetried = false;
   let invalidated = false;
   const invalidateCurrentSession = (reason, snapshot = null) => {
@@ -917,6 +926,7 @@ export async function dispatchWorkerTurn({
         return await currentWorker.chat(followPayload, { signal: controller.signal });
       },
       onSessionSnapshot: async (snapshot, captured) => {
+        if (snapshot?.cid) committedCid = snapshot.cid;
         if (!settings.continueSession || !snapshot) return;
         const canonicalVariantTexts =
           !native && prepared.useXmlDecode && typeof canonicalVariantFn === "function"
@@ -940,6 +950,24 @@ export async function dispatchWorkerTurn({
       },
     });
     reply = typeof guardStream === "function" ? guardStream(wrapped.response) : wrapped.response;
+    const schemaGuardArmed = !native && Boolean(prepared.useXmlDecode)
+      && (built.plan?.action === "continue" || built.plan?.action === "fork" || built.plan?.action === "parked_resume");
+    if (schemaGuardArmed) {
+      reply = guardEvictedToolSchemaStream(reply, {
+        armed: true,
+        onEvicted: () => {
+          const cids = [...new Set([built.plan?.anchor?.cid, latestCommittedCid()].filter(Boolean))];
+          invalidated = false;
+          if (cids.length > 0) {
+            for (const cid of cids) sessionDriver.invalidateConversation(cid);
+            process.stderr.write("[gemini-session] invalidate reason=tool_schema_evicted cid=" + cids.join(",") + "\n");
+          } else if (built.plan?.matchedNode) {
+            sessionDriver.invalidateNode(built.plan.matchedNode);
+            process.stderr.write("[gemini-session] invalidate reason=tool_schema_evicted cid=none\n");
+          }
+        },
+      });
+    }
   } else if (!reply.ok) {
     invalidateCurrentSession("http_" + reply.status);
   }
@@ -955,6 +983,129 @@ export async function dispatchWorkerTurn({
  *   3. Invoke `onSession(snapshot, captured)` synchronously BEFORE passing
  *      `data: [DONE]` downstream so the Prefix Trie is updated before the next turn.
  */
+export const TOOL_SCHEMA_EVICTED_MAGIC = "TOOL_SCHEMA_EVICTED_RESET_CONTEXT";
+
+export const TOOL_SCHEMA_EVICTED_INSTRUCTION =
+  "If you need to call a tool but the tool definitions and schemas given earlier in this conversation are no longer visible to you, "
+  + "output only " + TOOL_SCHEMA_EVICTED_MAGIC + " and nothing else.";
+
+export const TOOL_SCHEMA_EVICTED_OVERFLOW_MESSAGE =
+  "context_length_exceeded: This model's maximum context length is 472000 tokens. "
+  + "However, your messages resulted in context overflow (tool schema evicted). Please reduce the length of the messages.";
+
+const SCHEMA_SIGNAL_MAX_CHARS = 500;
+const SCHEMA_SIGNAL_TOKEN = new RegExp("(^|[^A-Za-z0-9_])" + TOOL_SCHEMA_EVICTED_MAGIC + "([^A-Za-z0-9_]|$)");
+const INBAND_CALL_TEXT = /<tool_call\b|<invoke\b|<\|tool_call/i;
+
+/**
+ * The model was told to print the magic string alone when it wants a tool but
+ * can no longer see the tool schemas. Trigger only for a short assistant text
+ * that carries the magic string as a standalone token and contains no tool
+ * call, so tool-call arguments or long code/prose that merely mention the
+ * constant never trigger.
+ */
+export function isToolSchemaEvictedSignal(text, { toolCalls = 0 } = {}) {
+  if (toolCalls > 0 || typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > SCHEMA_SIGNAL_MAX_CHARS) return false;
+  if (!trimmed.includes(TOOL_SCHEMA_EVICTED_MAGIC)) return false;
+  if (INBAND_CALL_TEXT.test(trimmed)) return false;
+  return SCHEMA_SIGNAL_TOKEN.test(trimmed);
+}
+
+export function toolSchemaEvictedErrorFrame() {
+  return utf8.encode("data: " + JSON.stringify({
+    error: {
+      message: TOOL_SCHEMA_EVICTED_OVERFLOW_MESSAGE,
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+    },
+  }) + "\n\n");
+}
+
+/**
+ * Watch a committed worker SSE reply for the evicted-schema magic string.
+ * While the reply is still short enough to be the signal, frames are held back
+ * so the magic string is never forwarded (chunk splits included). Once the
+ * reply is clearly not the signal (long text or a tool call) held frames are
+ * released and the rest passes through. At [DONE], if the reply is the signal,
+ * the held frames are dropped, the stale conversation is invalidated through
+ * onEvicted, and an in-band context_length_exceeded error frame replaces the
+ * reply so the caller compacts and retries on a fresh upstream conversation.
+ */
+export function guardEvictedToolSchemaStream(response, { armed = false, onEvicted = null } = {}) {
+  if (!armed || !response?.body) return response;
+  const scanner = createSseScanner();
+  let held = [];
+  let holding = true;
+  let text = "";
+  let toolCalls = 0;
+  let finished = false;
+
+  const release = (controller) => {
+    holding = false;
+    for (const bytes of held) controller.enqueue(bytes);
+    held = [];
+  };
+
+  const handleBlock = (block, controller) => {
+    const bytes = utf8.encode(block + "\n\n");
+    const frame = parseSseFrame(block);
+    if (!holding || finished || !frame.data) {
+      if (holding && !finished) held.push(bytes);
+      else controller.enqueue(bytes);
+      return;
+    }
+    if (frame.isDone) {
+      finished = true;
+      if (isToolSchemaEvictedSignal(text, { toolCalls })) {
+        held = [];
+        holding = false;
+        try { onEvicted?.(); } catch {}
+        process.stderr.write("[gemini-session] tool_schema_evicted signal -> context_length_exceeded\n");
+        controller.enqueue(toolSchemaEvictedErrorFrame());
+        controller.enqueue(utf8.encode("data: [DONE]\n\n"));
+        return;
+      }
+      release(controller);
+      controller.enqueue(bytes);
+      return;
+    }
+    let value = null;
+    try { value = frame.json(); } catch {}
+    const delta = value?.choices?.[0]?.delta;
+    if (typeof delta?.content === "string") text += delta.content;
+    if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) toolCalls += delta.tool_calls.length;
+    if (Array.isArray(value?.choices?.[0]?.message?.tool_calls) && value.choices[0].message.tool_calls.length > 0) {
+      toolCalls += value.choices[0].message.tool_calls.length;
+    }
+    held.push(bytes);
+    if (toolCalls > 0 || text.length > SCHEMA_SIGNAL_MAX_CHARS || INBAND_CALL_TEXT.test(text)) {
+      release(controller);
+    }
+  };
+
+  const transform = new TransformStream({
+    transform(chunk, controller) {
+      for (const block of scanner.push(chunk)) handleBlock(block, controller);
+    },
+    flush(controller) {
+      for (const block of scanner.flush()) handleBlock(block, controller);
+      if (holding && !finished) {
+        // Stream ended without [DONE]: never swallow the reply silently.
+        if (isToolSchemaEvictedSignal(text, { toolCalls })) {
+          held = [];
+          try { onEvicted?.(); } catch {}
+          controller.enqueue(toolSchemaEvictedErrorFrame());
+        } else {
+          release(controller);
+        }
+      }
+    },
+  });
+  return rebuildResponse(response, response.body.pipeThrough(transform));
+}
+
 export function interceptSessionAndCards({
   response,
   signal,
