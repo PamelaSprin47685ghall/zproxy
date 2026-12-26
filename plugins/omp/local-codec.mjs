@@ -1,5 +1,6 @@
 // Run the official OMP response adapters against one supplied response.
 import { wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
+import { isMacDialectProvider, stripToolFenceEvents, unmangleIrEvents } from "./lib/mac-mangle.mjs";
 import { pickSafeHeaders } from "./lib/headers.mjs";
 import { sanitizeThinkingIrEvents } from "./lib/thinking-sanitize.mjs";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
@@ -224,16 +225,24 @@ export async function decodeUpstream({
     const inbandDialect = recipe.compat.inbandToolDialect && parsed.context.tools?.length
       ? recipe.compat.inbandToolDialect
       : null;
+    // Gemini Mac rewrites URLs / "<X>" / dotted identifiers outside fenced
+    // code blocks. Tool calls arrive wrapped in 4-backtick fences: strip those
+    // wrapper fences before in-band parsing, then best-effort unmangle.
+    const macRepair = isMacDialectProvider(recipe.provider);
+    const sourceEvents = macRepair && inbandDialect ? stripToolFenceEvents(rawEvents) : rawEvents;
     const decodedEvents = inbandDialect
       ? dropNonJsonInbandToolDeltas(wrapInbandToolStream(
-          rawEvents,
+          sourceEvents,
           parsed.context.tools,
           inbandDialect,
           () => controller.abort(new Error("Stopped after fabricated tool response.")),
           true,
         ))
       : rawEvents;
-    const providerEvents = trace ? traceIr(decodedEvents, trace.state.file, "provider") : decodedEvents;
+    const repairedEvents = macRepair
+      ? unmangleIrEvents(decodedEvents, { toolArguments: Boolean(inbandDialect) })
+      : decodedEvents;
+    const providerEvents = trace ? traceIr(repairedEvents, trace.state.file, "provider") : repairedEvents;
     const guardedEvents = guardIrEvents(providerEvents, trace, onUsage);
     const sanitizedEvents = sanitizeThinkingIrEvents(guardedEvents);
     const wrappedEvents = recipe.compat.officialEndpoint === true || inbandDialect

@@ -15,6 +15,7 @@ import {
 } from "../../lib/sse.mjs";
 import { buildXmlDialectContext, canonicalizeXmlAssistantMessage, canonicalizeXmlAssistantVariants } from "../../lib/xml-dialect.mjs";
 import { createTextDialectGuard } from "../../text-dialect.mjs";
+import { isMacDialectProvider, stripToolCallFences, unmangleAssistantMessage } from "../../lib/mac-mangle.mjs";
 
 const MAX_CAPTURED_REPLY_CHARS = 2 * 1024 * 1024;
 const MAX_RESUME_CANDIDATES = 256;
@@ -165,6 +166,35 @@ export function canonicalXmlAssistantReplies(rawText, modelId, activeTools, allT
     if (!seen.has(text)) {
       seen.add(text);
       out.push(text);
+    }
+  }
+  if (isMacDialectProvider(provider) && typeof rawText === "string") {
+    // The client strips 4-backtick wrapper fences and unmangles Gemini Mac
+    // rewrites before the reply reaches the caller, so the next turn's history
+    // carries the repaired form. Register it as an alias of the raw reply.
+    try {
+      const stripped = stripToolCallFences(rawText);
+      const repairedSeed = { ...seed, content: [{ type: "text", text: stripped }] };
+      const parsed = parseInbandToolMessage(repairedSeed, dialect, Array.isArray(activeTools) ? activeTools : []);
+      const repaired = unmangleAssistantMessage(parsed, { toolArguments: true });
+      const encodeTools = Array.isArray(allTools) ? allTools : (Array.isArray(activeTools) ? activeTools : []);
+      for (const candidate of [repaired, parsed]) {
+        const encoded = encodeInbandToolHistory([candidate], dialect, encodeTools)?.[0];
+        const text = encoded ? toWorkerAssistantContent(encoded.content ?? []) : "";
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          out.push(text);
+        }
+      }
+      const strippedProse = unmangleAssistantMessage({ content: [{ type: "text", text: stripped }] }).content[0].text;
+      for (const text of [stripped, strippedProse]) {
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          out.push(text);
+        }
+      }
+    } catch {
+      // Alias registration is best effort; the raw reply is still indexed.
     }
   }
   if (out.length === 0) out.push(rawText);

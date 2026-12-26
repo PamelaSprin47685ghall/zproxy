@@ -6,6 +6,7 @@
 // fallback, and action-card approval continuation live here in JS.
 
 import { createHash } from "node:crypto";
+import { MAC_TOOL_FENCE_INSTRUCTION } from "../../lib/mac-mangle.mjs";
 import { createPrefixTrieCache } from "../../lib/prefix-trie.mjs";
 import { planPugWorkerPrompt } from "../../lib/pug-replay.mjs";
 import { createSseScanner, parseSseFrame, rebuildResponse } from "../../lib/sse.mjs";
@@ -545,6 +546,7 @@ export function buildXmlToolControlSuffix(continuing, turnDirective, { includeHe
   parts.push(hermes
     ? "When a tool is needed, emit the exact <tool_call> block directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited."
     : "When a tool is needed, emit the exact XML <invoke> tag directly instead of describing or promising the call. Do not claim tools are unavailable or quota-limited.");
+  if (includeHeader) parts.push(MAC_TOOL_FENCE_INSTRUCTION);
   const trimmed = typeof turnDirective === "string" ? turnDirective.trim() : "";
   if (trimmed) parts.push(trimmed);
   return parts.join("\n");
