@@ -41,10 +41,10 @@ module Server =
 
         let serve (tcp: TcpClient) = task {
             use owned = tcp
-            use wire = new HttpWire.Connection(tcp.GetStream())
+            use wire = new VideoWire.Connection(tcp.GetStream())
             try
                 tcp.NoDelay <- true
-                let! user, keys, preamble, agreed = task {
+                let! user, keys, preamble, suite, agreed = task {
                     use deadline = CancellationTokenSource.CreateLinkedTokenSource(token)
                     deadline.CancelAfter(options.HandshakeTimeout)
                     return! Handshake.accept wire users.Resolve options.Limits replay deadline.Token
@@ -55,7 +55,7 @@ module Server =
                     use sessionLifetime = CancellationTokenSource.CreateLinkedTokenSource(token, user.Revoked)
                     sessionLifetime.Token.ThrowIfCancellationRequested()
                     let tunnel = new Tunnel.EncryptedZstdTunnel(wire.Body, keys, preamble, false,
-                                     agreed.DownloadWindowLog, agreed.UploadWindowLog, sessionLifetime.Token)
+                                     agreed.DownloadWindowLog, agreed.UploadWindowLog, sessionLifetime.Token, suite)
                     CryptographicOperations.ZeroMemory(keys.KeyC2S.AsSpan())
                     CryptographicOperations.ZeroMemory(keys.KeyS2C.AsSpan())
                     let send request requestToken = dispatch user.Identity request requestToken

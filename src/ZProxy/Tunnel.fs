@@ -13,11 +13,13 @@ module Tunnel =
 
     /// A single writer owns compression and encryption. A single caller owns receive.
     type EncryptedZstdTunnel(stream: Stream, keys: Crypto.SessionKeys, preamble: byte[], isClient: bool,
-                             sendWindowLog: int, receiveWindowLog: int, ct: CancellationToken) =
+                             sendWindowLog: int, receiveWindowLog: int, ct: CancellationToken,
+                             ?suite: Crypto.CipherSuite) =
+        let cipherSuite = defaultArg suite Crypto.DefaultSuite
         let sendDirection = if isClient then Crypto.DirC2S else Crypto.DirS2C
         let receiveDirection = if isClient then Crypto.DirS2C else Crypto.DirC2S
-        let encrypt = new ChaCha20Poly1305(if isClient then keys.KeyC2S else keys.KeyS2C)
-        let decrypt = new ChaCha20Poly1305(if isClient then keys.KeyS2C else keys.KeyC2S)
+        let encrypt = Crypto.createAead cipherSuite (if isClient then keys.KeyC2S else keys.KeyS2C)
+        let decrypt = Crypto.createAead cipherSuite (if isClient then keys.KeyS2C else keys.KeyC2S)
         let compressor = new Zstd.StreamingCompressor(3, windowLog = sendWindowLog)
         let decompressor = new Zstd.StreamingDecompressor(maxWindowLog = receiveWindowLog)
         let lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct)
@@ -56,7 +58,7 @@ module Tunnel =
             | Some reason ->
                 let mutable failure = reason
                 try
-                    try decrypt.Dispose()
+                    try decrypt.Wipe()
                     finally
                         try (decompressor :> IDisposable).Dispose()
                         finally lifetime.Dispose()
@@ -145,7 +147,7 @@ module Tunnel =
                     with error ->
                         stop (Some error)
                 finally
-                    encrypt.Dispose()
+                    encrypt.Wipe()
                     (compressor :> IDisposable).Dispose()
                     lock stateGate (fun () -> writerDone <- true)
                     release()

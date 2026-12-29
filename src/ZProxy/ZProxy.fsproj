@@ -1,8 +1,8 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Version>5.2.8</Version>
+    <Version>5.3.0</Version>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -14,6 +14,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="Vendor/X25519.fs" />
+    <Compile Include="Vendor/ChaCha20.fs" />
+    <Compile Include="Vendor/Aead.fs" />
+    <Compile Include="Vendor/HttpVideo.fs" />
     <Compile Include="Crypto.fs" />
     <Compile Include="Users.fs" />
     <Compile Include="Statistics.fs" />
@@ -27,6 +31,7 @@
     <Compile Include="Zstd.fs" />
     <Compile Include="Frame.fs" />
     <Compile Include="HttpWire.fs" />
+    <Compile Include="VideoWire.fs" />
     <Compile Include="OmpWorker.fs" />
     <Compile Include="Handshake.fs" />
     <Compile Include="Tunnel.fs" />
@@ -44,6 +49,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\ZProxy.Kernels\ZProxy.Kernels.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 

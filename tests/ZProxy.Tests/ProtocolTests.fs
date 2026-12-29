@@ -151,7 +151,8 @@ module ProtocolTests =
         let preamble, _ = Crypto.createPreamble()
         let keys = Crypto.deriveSessionKeys (Array.create 32 7uy) preamble
         Assert.NotEqual<byte>(keys.KeyC2S, keys.KeyS2C)
-        use cipher = new ChaCha20Poly1305(keys.KeyC2S)
+        let cipher = Crypto.createAead Crypto.DefaultSuite keys.KeyC2S
+        try
         let payload = "authenticated record"B
         let sealedBytes = Crypto.sealChunk cipher Crypto.DirC2S 0UL preamble (ReadOnlySpan<byte>(payload))
         let header = sealedBytes[0 .. 2]
@@ -170,6 +171,7 @@ module ProtocolTests =
         body[body.Length - 1] <- body[body.Length - 1] ^^^ 1uy
         Assert.True((decode Crypto.DirC2S 0UL preamble header body).IsError)
         Assert.Throws<ArgumentException>(fun () -> Crypto.sealChunk cipher Crypto.DirC2S 0UL preamble ReadOnlySpan<byte>.Empty |> ignore) |> ignore
+        finally cipher.Wipe()
 
     [<Fact>]
     let ``Streaming Zstd keeps history between turns`` () =

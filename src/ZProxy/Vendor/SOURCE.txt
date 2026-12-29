@@ -1,0 +1,7 @@
+Vendored verbatim from github.com/PamelaSprin47685ghall/tcp-ocean commit 3966615:
+- src/Tbt.Carrier/HttpVideo.fs  -> src/ZProxy/Vendor/HttpVideo.fs
+- src/Tbt.Crypto/X25519.fs      -> src/ZProxy/Vendor/X25519.fs
+- src/Tbt.Crypto/ChaCha20.fs    -> src/ZProxy/Vendor/ChaCha20.fs
+- src/Tbt.Crypto/Aead.fs        -> src/ZProxy/Vendor/Aead.fs
+- src/Tbt.Kernels/ChaCha.cs     -> src/ZProxy.Kernels/ChaCha.cs
+- src/Tbt.Kernels/Poly1305.cs   -> src/ZProxy.Kernels/Poly1305.cs

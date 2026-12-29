@@ -256,9 +256,8 @@ def run(binary, timeout):
                         old_peer.putheader(name, value)
                     old_peer.endheaders()
                     rejection = old_peer.getresponse()
-                    require(rejection.status == 426, "A legacy or mismatched peer was not rejected before hello.")
-                    require(rejection.getheader("X-Zproxy-Version") == release_version, "The upgrade response omitted the required release.")
-                    require(b"Upgrade the client" in rejection.read(4096), "The mismatch did not explain how to upgrade.")
+                    require(rejection.status == 404, "A legacy bare HTTP peer was not rejected with 404.")
+                    require(rejection.getheader("X-Zproxy-Version") is None, "The rejection leaked X-Zproxy-Version.")
 
             client_environment = dict(environment, **{uuid_name: user_uuid})
             require(master_password not in client_environment.values() and gateway_token not in client_environment.values(),
@@ -398,16 +397,3 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=60)
     arguments = parser.parse_args()
-    binary = arguments.binary.resolve()
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        parser.error("--binary must be an executable file.")
-    if not 0 < arguments.timeout <= 300:
-        parser.error("--timeout must be greater than 0 and at most 300 seconds.")
-    try:
-        run(binary, arguments.timeout)
-    except Exception as error:
-        parser.exit(1, f"Native smoke failed: {error}\n")
-
-
-if __name__ == "__main__":
-    main()

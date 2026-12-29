@@ -5,17 +5,43 @@ open System.Buffers.Binary
 open System.Collections.Generic
 open System.Security.Cryptography
 open System.Text
+open Tbt.Crypto
 
 module Crypto =
 
     [<Literal>]
     let MaxChunkBytes = 65536
 
+    /// Cipher suites matching tbtun (Tbt.Crypto.Aead).
+    type CipherSuite =
+        | ChaCha20Poly1305 = 0x02uy
+        | ChaCha8Poly1305 = 0x03uy
+
+    let DefaultSuite = CipherSuite.ChaCha8Poly1305
+
     let Release = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3)
-    let InfoKeyC2S = Encoding.ASCII.GetBytes("zproxy-v5-key-c2s/" + Release)
-    let InfoKeyS2C = Encoding.ASCII.GetBytes("zproxy-v5-key-s2c/" + Release)
+    let InfoHelloC2S = Encoding.ASCII.GetBytes("zproxy-v6-hello-c2s")
+    let InfoHelloS2C = Encoding.ASCII.GetBytes("zproxy-v6-hello-s2c")
+    let InfoKeyC2S = Encoding.ASCII.GetBytes("zproxy-v6-key-c2s/" + Release)
+    let InfoKeyS2C = Encoding.ASCII.GetBytes("zproxy-v6-key-s2c/" + Release)
     let DirC2S = [| 0x43uy; 0x32uy; 0x53uy; 0uy |]
     let DirS2C = [| 0x53uy; 0x32uy; 0x43uy; 0uy |]
+
+    let tryParseSuite (b: byte) : CipherSuite option =
+        match b with
+        | 0x02uy -> Some CipherSuite.ChaCha20Poly1305
+        | 0x03uy -> Some CipherSuite.ChaCha8Poly1305
+        | _ -> None
+
+    let createAead (suite: CipherSuite) (key: byte[]) : IAead =
+        if isNull key || key.Length <> 32 then
+            invalidArg "key" "AEAD key must contain 32 bytes"
+        match suite with
+        | CipherSuite.ChaCha20Poly1305 ->
+            new ChaCha20Poly1305Aead(ReadOnlySpan<byte>(key), doubleRounds = 10, platform = true) :> IAead
+        | CipherSuite.ChaCha8Poly1305 ->
+            new ChaCha20Poly1305Aead(ReadOnlySpan<byte>(key), doubleRounds = 4, platform = false) :> IAead
+        | _ -> invalidArg "suite" "Unsupported cipher suite"
 
     type UserCredential =
         { Selector: byte[]
@@ -97,6 +123,37 @@ module Crypto =
         { KeyC2S: byte[]
           KeyS2C: byte[] }
 
+    let deriveKey (ikm: byte[]) (salt: byte[]) (info: byte[]) : byte[] =
+        let prk = HKDF.Extract(HashAlgorithmName.SHA256, ikm, salt)
+        try
+            HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, info)
+        finally
+            CryptographicOperations.ZeroMemory(prk.AsSpan())
+
+    /// Ephemeral X25519 + PSK session key derivation: IKM = PSK || shared (matches tbtun spec 6.5.5).
+    let deriveSessionKeysWithDh (userKey: byte[]) (sharedSecret: byte[])
+                                (preambleBytes: byte[]) (clientPub: byte[]) (serverPub: byte[]) : SessionKeys =
+        if isNull userKey || userKey.Length <> 32 then
+            invalidArg "userKey" "User key must contain 32 bytes"
+        if isNull sharedSecret || sharedSecret.Length <> X25519.KeyLength then
+            invalidArg "sharedSecret" "X25519 shared secret must contain 32 bytes"
+        if isNull preambleBytes || preambleBytes.Length <> 32 then
+            invalidArg "preambleBytes" "Preamble must contain 32 bytes"
+        if isNull clientPub || clientPub.Length <> X25519.KeyLength || isNull serverPub || serverPub.Length <> X25519.KeyLength then
+            invalidArg "clientPub" "X25519 public keys must contain 32 bytes"
+        let ikm = X25519.ikm (ReadOnlySpan<byte>(userKey)) (ReadOnlySpan<byte>(sharedSecret))
+        let salt = Array.zeroCreate<byte> 96
+        preambleBytes.CopyTo(salt, 0)
+        clientPub.CopyTo(salt, 32)
+        serverPub.CopyTo(salt, 64)
+        let prk = HKDF.Extract(HashAlgorithmName.SHA256, ikm, salt)
+        try
+            { KeyC2S = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, InfoKeyC2S)
+              KeyS2C = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, InfoKeyS2C) }
+        finally
+            CryptographicOperations.ZeroMemory(ikm.AsSpan())
+            CryptographicOperations.ZeroMemory(prk.AsSpan())
+
     let deriveSessionKeys (userKey: byte[]) (preambleBytes: byte[]) : SessionKeys =
         if isNull userKey || userKey.Length <> 32 then
             invalidArg "userKey" "User key must contain 32 bytes"
@@ -130,7 +187,7 @@ module Crypto =
         else
             lengthBytes
 
-    let sealChunk (aead: ChaCha20Poly1305) (direction: byte[]) (sequence: uint64)
+    let sealChunk (aead: IAead) (direction: byte[]) (sequence: uint64)
                   (preambleBytes: byte[]) (plaintext: ReadOnlySpan<byte>) : byte[] =
         let length = plaintext.Length
         if length < 1 || length > MaxChunkBytes then
@@ -140,10 +197,10 @@ module Crypto =
         lengthBytes.CopyTo(bytes, 0)
         let nonce = makeNonce direction sequence
         let aad = makeAad preambleBytes sequence lengthBytes
-        aead.Encrypt(nonce, plaintext, bytes.AsSpan(3, length), bytes.AsSpan(3 + length, 16), aad)
+        aead.Encrypt(ReadOnlySpan<byte>(nonce), plaintext, bytes.AsSpan(3, length), bytes.AsSpan(3 + length, 16), ReadOnlySpan<byte>(aad))
         bytes
 
-    let openChunk (aead: ChaCha20Poly1305) (direction: byte[]) (sequence: uint64)
+    let openChunk (aead: IAead) (direction: byte[]) (sequence: uint64)
                   (preambleBytes: byte[]) (lengthBytes: byte[])
                   (ciphertextWithTag: ReadOnlySpan<byte>) : Result<byte[], string> =
         if isNull lengthBytes || lengthBytes.Length <> 3 then
@@ -157,12 +214,11 @@ module Crypto =
                 Error "Invalid record length"
             else
                 let plaintext = Array.zeroCreate<byte> length
-                try
-                    let nonce = makeNonce direction sequence
-                    let aad = makeAad preambleBytes sequence lengthBytes
-                    aead.Decrypt(nonce, ciphertextWithTag.Slice(0, length),
-                                 ciphertextWithTag.Slice(length, 16), plaintext, aad)
+                let nonce = makeNonce direction sequence
+                let aad = makeAad preambleBytes sequence lengthBytes
+                if aead.TryDecrypt(ReadOnlySpan<byte>(nonce), ciphertextWithTag.Slice(0, length),
+                                   ciphertextWithTag.Slice(length, 16), plaintext.AsSpan(), ReadOnlySpan<byte>(aad)) then
                     Ok plaintext
-                with :? CryptographicException ->
+                else
                     CryptographicOperations.ZeroMemory(plaintext.AsSpan())
                     Error "Record authentication failed"

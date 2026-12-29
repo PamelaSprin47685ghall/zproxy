@@ -31,13 +31,13 @@ module Client =
             try
                 tcp.NoDelay <- true
                 do! tcp.ConnectAsync(options.Server.DnsSafeHost, options.Server.Port, deadline.Token)
-                let wire = new HttpWire.Connection(tcp.GetStream())
+                let wire = new VideoWire.Connection(tcp.GetStream())
                 try
-                    let! keys, preamble, agreed = Handshake.connect wire options.Server credential options.Limits deadline.Token
+                    let! keys, preamble, suite, agreed = Handshake.connect wire options.Server credential options.Limits deadline.Token
                     let tunnel =
                         try
                             new Tunnel.EncryptedZstdTunnel(wire.Body, keys, preamble, true,
-                                agreed.UploadWindowLog, agreed.DownloadWindowLog, lifetime.Token)
+                                agreed.UploadWindowLog, agreed.DownloadWindowLog, lifetime.Token, suite)
                         finally
                             CryptographicOperations.ZeroMemory(keys.KeyC2S.AsSpan())
                             CryptographicOperations.ZeroMemory(keys.KeyS2C.AsSpan())

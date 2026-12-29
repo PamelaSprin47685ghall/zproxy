@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <Compile Include="HttpWireTests.fs" />
+    <Compile Include="VideoWireTests.fs" />
     <Compile Include="UsersTests.fs" />
     <Compile Include="StatisticsTests.fs" />
     <Compile Include="ManagementTests.fs" />

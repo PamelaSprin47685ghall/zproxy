@@ -23,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sam/gemini-remote-linux/internal/proto"
 	"github.com/sam/gemini-remote-linux/internal/scotty"
@@ -1348,30 +1350,104 @@ func (c *realRobinClient) DeleteConversation(ctx context.Context, cid string) er
 	return err
 }
 
-func incrementalDelta(prev, cur string) string {
+// cumulativeSnapshotDelta compares two cumulative upstream snapshots.
+//
+// Robin streams ModelResponse display text as cumulative snapshots. Those
+// snapshots are not strictly prefix-monotonic: when a Markdown display-math
+// block ($$...$$) is recognised, Robin re-flows the whitespace in front of the
+// opening $$ (for example "：  $$f(-x)" becomes "：\n\n$$f(-x) = f(x)$$")
+// while appending the rest of the block. The non-whitespace runes of the
+// previous snapshot are still an exact prefix of the new snapshot.
+//
+// accepted reports whether cur continues prev (either as a plain extension or
+// as such a whitespace re-flow). When accepted, the caller must advance its
+// baseline to cur even if delta is empty, otherwise every later snapshot keeps
+// being compared against the stale pre-reflow text and is dropped.
+func cumulativeSnapshotDelta(prev, cur string) (delta string, accepted bool) {
 	if cur == "" || cur == prev {
-		return ""
+		return "", false
 	}
 	if prev == "" {
-		return cur
+		return cur, true
 	}
 	if strings.HasPrefix(cur, prev) {
-		return cur[len(prev):]
+		return cur[len(prev):], true
+	}
+	if d, ok := whitespaceReflowDelta(prev, cur); ok {
+		return d, true
 	}
 	// Monotonic rune overlap fallback when Robin slightly normalizes prefix text.
 	pRunes := []rune(prev)
 	cRunes := []rune(cur)
 	if len(cRunes) <= len(pRunes) {
-		return ""
+		return "", false
 	}
 	common := 0
 	for common < len(pRunes) && pRunes[common] == cRunes[common] {
 		common++
 	}
 	if common >= len(pRunes)-8 {
-		return string(cRunes[len(pRunes):])
+		return string(cRunes[len(pRunes):]), true
 	}
-	return ""
+	return "", false
+}
+
+// whitespaceReflowDelta aligns prev against cur while allowing whitespace runs
+// to differ (inserted, removed, or replaced by other whitespace, e.g. two
+// spaces re-flowed into a blank line before a $$ display-math block).
+// Non-whitespace runes must match exactly and in order. On success it returns
+// the part of cur that follows the content already covered by prev. It only
+// succeeds when at least one whitespace run actually differed, so plain prefix
+// extensions keep going through the exact HasPrefix path.
+func whitespaceReflowDelta(prev, cur string) (string, bool) {
+	p := 0
+	c := 0
+	reflowed := false
+	for p < len(prev) {
+		pr, pSize := utf8.DecodeRuneInString(prev[p:])
+		if unicode.IsSpace(pr) {
+			pEnd := p
+			for pEnd < len(prev) {
+				r, n := utf8.DecodeRuneInString(prev[pEnd:])
+				if !unicode.IsSpace(r) {
+					break
+				}
+				pEnd += n
+			}
+			cEnd := c
+			for cEnd < len(cur) {
+				r, n := utf8.DecodeRuneInString(cur[cEnd:])
+				if !unicode.IsSpace(r) {
+					break
+				}
+				cEnd += n
+			}
+			if prev[p:pEnd] != cur[c:cEnd] {
+				reflowed = true
+			}
+			p = pEnd
+			c = cEnd
+			continue
+		}
+		if c >= len(cur) {
+			return "", false
+		}
+		cr, cSize := utf8.DecodeRuneInString(cur[c:])
+		if pr != cr {
+			return "", false
+		}
+		p += pSize
+		c += cSize
+	}
+	if !reflowed {
+		return "", false
+	}
+	return cur[c:], true
+}
+
+func incrementalDelta(prev, cur string) string {
+	delta, _ := cumulativeSnapshotDelta(prev, cur)
+	return delta
 }
 
 // robinThoughtTracker extracts streaming reasoning deltas from Robin chunks
@@ -1514,7 +1590,7 @@ func (t *robinThoughtTracker) observeChunk(ch proto.ChatStreamChunk) (thoughtDel
 			t.thoughtsEchoed = true
 		}
 		if ch.Thoughts != "" && !echoedThoughts {
-			if delta := incrementalDelta(t.prevFullThoughts, ch.Thoughts); delta != "" {
+			if delta, accepted := cumulativeSnapshotDelta(t.prevFullThoughts, ch.Thoughts); accepted {
 				t.prevFullThoughts = ch.Thoughts
 				thoughtDelta = delta
 			}

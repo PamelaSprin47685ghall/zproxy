@@ -1484,11 +1484,11 @@ func (c *realRobinClient) runNativeTurn(ctx context.Context, sess *nativeTurnSes
 					}
 				}
 				if ch.Text != "" {
-					if delta := incrementalDelta(prevText, ch.Text); delta != "" {
+					if delta, accepted := cumulativeSnapshotDelta(prevText, ch.Text); accepted {
 						stopContOutputTimer()
 						prevText = ch.Text
 						final.Text = ch.Text
-						if !sess.emit(nativeEvent{Kind: "text", Delta: delta}) {
+						if delta != "" && !sess.emit(nativeEvent{Kind: "text", Delta: delta}) {
 							return
 						}
 					}

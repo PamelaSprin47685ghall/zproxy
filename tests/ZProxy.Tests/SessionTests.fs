@@ -74,7 +74,7 @@ module SessionTests =
             new DuplexStream(first, second, ?capture = clientCapture), new DuplexStream(second, first)
 
     type private SessionPair(client: Session.ProxySession, server: Session.ProxySession,
-                             clientWire: HttpWire.Connection, serverWire: HttpWire.Connection,
+                             clientWire: VideoWire.Connection, serverWire: VideoWire.Connection,
                              agreed: Options.Limits) =
         member _.Client = client
         member _.Server = server
@@ -98,25 +98,26 @@ module SessionTests =
 
     let private connect (handler: RemoteHandler) offered allowed (token: CancellationToken) = task {
         let first, second = DuplexStream.Pair()
-        let clientWire = new HttpWire.Connection(first)
-        let serverWire = new HttpWire.Connection(second)
+        let clientWire = new VideoWire.Connection(first)
+        let serverWire = new VideoWire.Connection(second)
         try
             let accepting = Handshake.accept serverWire resolve allowed (Crypto.ReplayFilter(60000L)) token
-            let! clientKeys, clientPreamble, clientLimits =
+            let! clientKeys, clientPreamble, clientSuite, clientLimits =
                 Handshake.connect clientWire (Uri("http://gateway.test/")) credential offered token
-            let! entry, serverKeys, serverPreamble, serverLimits = accepting
+            let! entry, serverKeys, serverPreamble, serverSuite, serverLimits = accepting
             Assert.Equal(user, entry.Identity)
             Assert.All<byte>(entry.Key, fun value -> Assert.Equal(0uy, value))
             Assert.Equal(clientLimits, serverLimits)
+            Assert.Equal(clientSuite, serverSuite)
             Assert.Equal<byte>(clientPreamble, serverPreamble)
             Assert.Equal<byte>(clientKeys.KeyC2S, serverKeys.KeyC2S)
             Assert.Equal<byte>(clientKeys.KeyS2C, serverKeys.KeyS2C)
             let clientTunnel =
                 new Tunnel.EncryptedZstdTunnel(clientWire.Body, clientKeys, clientPreamble, true,
-                                              clientLimits.UploadWindowLog, clientLimits.DownloadWindowLog, token)
+                                              clientLimits.UploadWindowLog, clientLimits.DownloadWindowLog, token, clientSuite)
             let serverTunnel =
                 new Tunnel.EncryptedZstdTunnel(serverWire.Body, serverKeys, serverPreamble, false,
-                                              serverLimits.DownloadWindowLog, serverLimits.UploadWindowLog, token)
+                                              serverLimits.DownloadWindowLog, serverLimits.UploadWindowLog, token, serverSuite)
             for keys in [ clientKeys; serverKeys ] do
                 CryptographicOperations.ZeroMemory(keys.KeyC2S.AsSpan())
                 CryptographicOperations.ZeroMemory(keys.KeyS2C.AsSpan())
@@ -165,13 +166,13 @@ module SessionTests =
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
         use capture = new MemoryStream()
         let first, second = DuplexStream.Pair(clientCapture = capture)
-        use clientWire = new HttpWire.Connection(first)
-        use serverWire = new HttpWire.Connection(second)
+        use clientWire = new VideoWire.Connection(first)
+        use serverWire = new VideoWire.Connection(second)
         let before = Array.copy credential.Key
         let accepting = Handshake.accept serverWire resolve Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
-        let! clientKeys, clientPreamble, _ =
+        let! clientKeys, clientPreamble, _, _ =
             Handshake.connect clientWire (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
-        let! entry, serverKeys, serverPreamble, _ = accepting
+        let! entry, serverKeys, serverPreamble, _, _ = accepting
         try
             Assert.Equal(user, entry.Identity)
             Assert.All<byte>(entry.Key, fun value -> Assert.Equal(0uy, value))
@@ -183,10 +184,13 @@ module SessionTests =
             let text = Encoding.ASCII.GetString(bytes)
             Assert.DoesNotContain(userUuid, text)
             Assert.DoesNotContain(userUuid.ToUpperInvariant(), text)
+            Assert.DoesNotContain(Handshake.VersionHeader, text)
+            Assert.DoesNotContain("/tunnel", text)
+            Assert.StartsWith("POST /live/news24.ts HTTP/1.1\r\n", text)
+            Assert.Contains("Content-Type: video/mp2t\r\n", text)
             Assert.Equal(-1, bytes.AsSpan().IndexOf(ReadOnlySpan<byte>(credential.Key)))
-            use captured = new HttpWire.Connection(new MemoryStream(bytes, false))
-            let! head = captured.ReadHeadAsync(timeout.Token)
-            Assert.Equal("POST /tunnel HTTP/1.1", head.StartLine)
+            use captured = new VideoWire.Connection(new MemoryStream(bytes, false))
+            do! captured.ReadRequestHeadAsync(timeout.Token)
             let selector = Array.zeroCreate<byte> 32
             do! captured.Body.ReadExactlyAsync(selector.AsMemory(), timeout.Token)
             Assert.Equal<byte>(credential.Selector, selector)
@@ -207,8 +211,8 @@ module SessionTests =
               credential, true ]
         for offered, revoked in cases do
             let first, second = DuplexStream.Pair()
-            use clientWire = new HttpWire.Connection(first)
-            use serverWire = new HttpWire.Connection(second)
+            use clientWire = new VideoWire.Connection(first)
+            use serverWire = new VideoWire.Connection(second)
             let copies = ResizeArray<byte[]>()
             let lookup (selector: byte[]) : Users.AuthEntry option =
                 let matched =
@@ -229,73 +233,33 @@ module SessionTests =
         Assert.True(credential.Key |> Array.exists (fun value -> value <> 0uy))
         Assert.True(secondCredential.Key |> Array.exists (fun value -> value <> 0uy))
         let first, second = DuplexStream.Pair()
-        use clientWire = new HttpWire.Connection(first)
-        use serverWire = new HttpWire.Connection(second)
+        use clientWire = new VideoWire.Connection(first)
+        use serverWire = new VideoWire.Connection(second)
         let accepting = Handshake.accept serverWire resolve Options.defaults replay timeout.Token
-        let! clientKeys, _, _ = Handshake.connect clientWire (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
-        let! _, serverKeys, _, _ = accepting
+        let! clientKeys, _, _, _ = Handshake.connect clientWire (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
+        let! _, serverKeys, _, _, _ = accepting
         clearKeys clientKeys
         clearKeys serverKeys
         CryptographicOperations.ZeroMemory(secondCredential.Key.AsSpan())
     }
 
     [<Fact>]
-    let ``Server rejects absent different invalid and repeated release before looking up credentials`` () = task {
-        let otherRelease = if Crypto.Release = "0.0.0" then "0.0.1" else "0.0.0"
-        let invalidRelease = "0.0.0-other"
-        for versions, reported in
-            [ [], "unknown"
-              [ otherRelease ], otherRelease
-              [ invalidRelease ], "unknown"
-              [ Crypto.Release; Crypto.Release ], "unknown" ] do
-            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
-            let first, second = DuplexStream.Pair()
-            use client = new HttpWire.Connection(first)
-            use server = new HttpWire.Connection(second)
-            let lookup _ = failwith "Version rejection must precede credential lookup."
-            let accepting = Handshake.accept server lookup Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
-            do! client.WriteHeadAsync(
-                { StartLine = "POST /tunnel HTTP/1.1"
-                  Headers = [ "Host", "gateway.test"; "Transfer-Encoding", "chunked"
-                              for version in versions do Handshake.VersionHeader, version ] }, timeout.Token)
-            let! head = client.ReadHeadAsync(timeout.Token)
-            Assert.Equal("HTTP/1.1 426 Upgrade Required", head.StartLine)
-            Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
-            use reader = new StreamReader(client.Body)
-            let! message = reader.ReadToEndAsync(timeout.Token)
-            Assert.Contains("Upgrade the client", message)
-            Assert.Contains(Crypto.Release, message)
-            Assert.Contains($"peer {reported}.", message)
-            Assert.DoesNotContain(invalidRelease, message)
-            let! _ = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> accepting :> Task)
-            ()
-    }
-
-    [<Fact>]
-    let ``Client checks the release on a successful HTTP response before reading hello`` () = task {
-        let otherRelease = if Crypto.Release = "0.0.0" then "0.0.1" else "0.0.0"
-        let invalidRelease = "0.0.0-other"
-        for versions, reported in
-            [ [], "unknown"
-              [ otherRelease ], otherRelease
-              [ invalidRelease ], "unknown"
-              [ Crypto.Release; Crypto.Release ], "unknown" ] do
-            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
-            let first, second = DuplexStream.Pair()
-            use client = new HttpWire.Connection(first)
-            use server = new HttpWire.Connection(second)
-            let connecting = Handshake.connect client (Uri("http://gateway.test/")) credential Options.defaults timeout.Token
-            let! head = server.ReadHeadAsync(timeout.Token)
-            Assert.Contains((Handshake.VersionHeader, Crypto.Release), head.Headers)
-            let hello = Array.zeroCreate<byte> 95
-            do! server.Body.ReadExactlyAsync(hello.AsMemory(), timeout.Token)
-            do! server.WriteHeadAsync(
-                { StartLine = "HTTP/1.1 200 OK"
-                  Headers = [ "Transfer-Encoding", "chunked"
-                              for version in versions do Handshake.VersionHeader, version ] }, timeout.Token)
-            let! error = Assert.ThrowsAsync<Handshake.VersionMismatch>(fun () -> connecting :> Task)
-            Assert.Contains($"peer {reported}.", error.Message)
-            Assert.DoesNotContain(invalidRelease, error.Message)
+    let ``Server rejects legacy bare POST /tunnel before looking up credentials`` () = task {
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5.0))
+        let first, second = DuplexStream.Pair()
+        use server = new VideoWire.Connection(second)
+        let lookup _ = failwith "Non-video rejection must precede credential lookup."
+        let accepting = Handshake.accept server lookup Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
+        let legacyReq =
+            Encoding.ASCII.GetBytes(
+                "POST /tunnel HTTP/1.1\r\nHost: gateway.test\r\nTransfer-Encoding: chunked\r\nX-Zproxy-Version: 5.2.8\r\n\r\n")
+        do! first.WriteAsync(legacyReq.AsMemory(), timeout.Token)
+        do! first.FlushAsync(timeout.Token)
+        let! _ = Assert.ThrowsAsync<InvalidDataException>(fun () -> accepting :> Task)
+        let buf = Array.zeroCreate<byte> 256
+        let! n = first.ReadAsync(buf.AsMemory(), timeout.Token)
+        let resp = Encoding.ASCII.GetString(buf, 0, n)
+        Assert.StartsWith("HTTP/1.1 404 Not Found\r\n", resp)
     }
 
     [<Fact>]
@@ -308,13 +272,12 @@ module SessionTests =
             selected.TrySetResult(()) |> ignore
             Some { Identity = user; Key = key; Revoked = revoked.Token }
         let first, second = DuplexStream.Pair()
-        use clientWire = new HttpWire.Connection(first)
-        use serverWire = new HttpWire.Connection(second)
+        use clientWire = new VideoWire.Connection(first)
+        use serverWire = new VideoWire.Connection(second)
         let accepting = Handshake.accept serverWire lookup Options.defaults (Crypto.ReplayFilter(60000L)) timeout.Token
-        do! clientWire.WriteHeadAsync(
-            { StartLine = "POST /tunnel HTTP/1.1"
-              Headers = [ "Host", "gateway.test"; "Transfer-Encoding", "chunked"; Handshake.VersionHeader, Crypto.Release ] }, timeout.Token)
+        do! clientWire.WriteRequestHeadAsync("gateway.test", timeout.Token)
         do! clientWire.Body.WriteAsync(credential.Selector.AsMemory(), timeout.Token)
+        do! clientWire.Body.FlushAsync(timeout.Token)
         do! selected.Task.WaitAsync(timeout.Token)
         revoked.Cancel()
         let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> accepting :> Task)

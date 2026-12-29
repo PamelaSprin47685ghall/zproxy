@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/ZProxy.Kernels/ZProxy.Kernels.csproj" />
     <Project Path="src/ZProxy/ZProxy.fsproj" />
   </Folder>
   <Folder Name="/tests/">
