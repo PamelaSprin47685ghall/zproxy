@@ -7,6 +7,8 @@
   },
   "upstreamVersionStamp": "a82c83e402b9b883a56535132e1f634b2c5bf1f1",
   "goVersion": "1.27.5",
+  "goRelease": "go1.27.5",
+  "goReleaseComment": "Exact release field of `go version`. Distribution rebuilds such as go1.27.5-X:nodwarf5 are rejected.",
   "ldflags": "-s -w -buildid=",
   "requiredSymbol": "cumulativeSnapshotDelta",
   "expectedSha256": {

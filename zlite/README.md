@@ -45,11 +45,16 @@ The Go worker `zproxy-gemini-remote` is built at build time by `scripts/build-wo
 - upstream protocol library: `gemini-desktop-linux` at the commit pinned in `zlite/worker-pin.json`
   (`78fc480f7d19ccd1f323b7bfffd4c76a758b812e`), fetched into `build/upstream/` (or pass an existing
   snapshot with `ZLITE_WORKER_UPSTREAM_DIR`);
-- toolchain: Go `1.27.5` (set `ZLITE_GO` if `go` on PATH is a different version).
+- toolchain: the official Go `go1.27.5` release (`goRelease` in `zlite/worker-pin.json`). The build
+  checks the full release string and rejects distribution rebuilds such as `go1.27.5-X:nodwarf5`
+  (the kw10022 system `/usr/bin/go`), which produce a different binary. If `go` on PATH is not the
+  official release, set `ZLITE_GO`, e.g. on kw10022
+  `ZLITE_GO=$HOME/.local/src/zproxy/artifacts/cache/go-1.27.5/bin/go`. A non-empty `GOEXPERIMENT` is rejected too.
 
 No prebuilt worker is committed. `bin/`, `build/`, `dist/` and `node_modules/` are ignored.
-The build fails if the worker lacks `cumulativeSnapshotDelta`, and warns if the linux-x64 worker
-sha256 differs from the pinned `030ac878…e122`. This prevents a stale loose worker binary from
+The build fails if the worker lacks `cumulativeSnapshotDelta`, and fails if the linux-x64 worker
+sha256 differs from the pinned `030ac878…e122`. Any previous worker output is deleted before
+compiling, so a failed build never leaves a stale binary behind. This prevents a stale loose worker binary from
 silently shipping again (the cause of the HND0 truncation regression).
 
 ### Dependencies
