@@ -13,6 +13,9 @@ const FENCE_LINE = /^[ \t]*(`{3,})([^`]*)$/;
 const TOOL_OPEN = /^[ \t]*<(?:tool_call[\s>]|invoke[\s>])/;
 const TOOL_CLOSE = /<\/tool_call\s*>|<\/invoke\s*>/g;
 const TOOL_OPEN_ANY = /<tool_call\s*>|<invoke[\s>]/g;
+const SAME_LINE_FENCE_TOOL_OPEN = /^[ \t]*(`{3,})[ \t]*<(?:tool_call[\s>]|invoke[\s>])[^`]*$/;
+const HERMES_OPEN_ONLY = /^[ \t]*<tool_call\s*>[ \t]*$/;
+const HERMES_CLOSE_START = /^[ \t]*<\/tool_call\s*>/;
 
 export const MAC_TOOL_FENCE_INSTRUCTION =
   "Wrap every tool call in a 4-backtick fenced code block: write a line containing exactly four backticks, then the "
@@ -76,11 +79,61 @@ export function createToolFenceStripper() {
   let wrapper = null; // { len }
   let depth = 0; // open tool blocks inside the wrapper
   let proseFence = 0; // length of an open prose code fence (0 outside)
+  let expectInnerFence = false; // right after standalone <tool_call>
+  let innerFence = null; // { len } for an inner code fence wrapping JSON inside <tool_call>
+  let innerHeld = []; // candidate closing fence lines right before </tool_call>
 
   const trackTools = (line) => {
     depth += countMatches(line, TOOL_OPEN_ANY);
     depth -= countMatches(line, TOOL_CLOSE);
     if (depth < 0) depth = 0;
+  };
+
+  const flushInnerHeld = (out) => {
+    for (const h of innerHeld) out.push(h.line + h.eol);
+    innerHeld = [];
+  };
+
+  const emitToolBodyLine = (line, eol, fence, out) => {
+    if (expectInnerFence) {
+      if (line.trim() === "") {
+        out.push(line + eol);
+        return;
+      }
+      expectInnerFence = false;
+      if (fence && fence.len >= 3) {
+        innerFence = { len: fence.len };
+        return; // drop inner opening code fence inside <tool_call>
+      }
+    }
+    if (innerHeld.length > 0) {
+      if (line.trim() === "") {
+        innerHeld.push({ line, eol });
+        return;
+      }
+      if (HERMES_CLOSE_START.test(line)) {
+        // Drop innerHeld[0] (the closing inner code fence) and keep any blank lines after it.
+        for (let i = 1; i < innerHeld.length; i++) out.push(innerHeld[i].line + innerHeld[i].eol);
+        innerHeld = [];
+        innerFence = null;
+        out.push(line + eol);
+        trackTools(line);
+        return;
+      }
+      flushInnerHeld(out);
+    }
+    if (innerFence && fence && fence.len >= innerFence.len && fence.info === "") {
+      innerHeld = [{ line, eol }];
+      return;
+    }
+    if (HERMES_OPEN_ONLY.test(line)) {
+      expectInnerFence = true;
+    } else if (HERMES_CLOSE_START.test(line)) {
+      expectInnerFence = false;
+      innerFence = null;
+    }
+    out.push(line + eol);
+    trackTools(line);
   };
 
   const decideHeld = (line, out) => {
@@ -99,21 +152,40 @@ export function createToolFenceStripper() {
   };
 
   const processLine = (rawLine, eol, out) => {
+    const sameLineMatch = (!wrapper && proseFence === 0 && held.length === 0)
+      ? SAME_LINE_FENCE_TOOL_OPEN.exec(rawLine)
+      : null;
     const line = unwrapQuotedToolTagLine(rawLine);
     const fence = fenceInfo(line);
+    if (sameLineMatch) {
+      wrapper = { len: sameLineMatch[1].length };
+      depth = 0;
+      emitToolBodyLine(line, eol, fence, out);
+      return;
+    }
     if (held.length > 0) {
       if (line.trim() === "") {
         held.push({ line, eol });
         return;
       }
       decideHeld(line, out);
+      if (wrapper) {
+        emitToolBodyLine(line, eol, fence, out);
+        return;
+      }
     } else if (wrapper) {
       if (fence && fence.len >= wrapper.len && fence.info === "" && depth === 0) {
+        flushInnerHeld(out);
+        expectInnerFence = false;
+        innerFence = null;
         wrapper = null;
         return; // drop closing wrapper fence
       }
-      out.push(line + eol);
-      trackTools(line);
+      emitToolBodyLine(line, eol, fence, out);
+      return;
+    }
+    if (expectInnerFence || innerFence || innerHeld.length > 0) {
+      emitToolBodyLine(line, eol, fence, out);
       return;
     }
     if (fence && fence.len >= 3) {
@@ -124,6 +196,9 @@ export function createToolFenceStripper() {
       }
       held = [{ line, eol, fence }];
       return;
+    }
+    if (proseFence === 0 && HERMES_OPEN_ONLY.test(line)) {
+      expectInnerFence = true;
     }
     out.push(line + eol);
     if (wrapper) trackTools(line);
@@ -154,6 +229,7 @@ export function createToolFenceStripper() {
         processLine(line, "", out);
         if (cr) out.push(cr);
       }
+      flushInnerHeld(out);
       if (held.length > 0) {
         if (wrapper && depth === 0 && held.length === 1 && held[0].fence.len >= wrapper.len && held[0].fence.info === "") {
           wrapper = null;
@@ -165,6 +241,8 @@ export function createToolFenceStripper() {
       wrapper = null;
       depth = 0;
       proseFence = 0;
+      expectInnerFence = false;
+      innerFence = null;
       return out.join("");
     },
   };

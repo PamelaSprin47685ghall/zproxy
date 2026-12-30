@@ -37,12 +37,21 @@ function hasInbandOpener(text, dialect) {
 
 function endsWithInbandOpenerPrefix(text, dialect) {
   const lastLt = text.lastIndexOf("<");
-  if (lastLt === -1) return false;
-  const tail = text.slice(lastLt);
-  const openers = dialect === "hermes" ? HERMES_OPENERS : XML_OPENERS;
-  for (const tag of openers) {
-    if (tail.length < tag.length && tag.startsWith(tail)) return true;
+  if (lastLt !== -1) {
+    const tail = text.slice(lastLt);
+    const openers = dialect === "hermes" ? HERMES_OPENERS : XML_OPENERS;
+    for (const tag of openers) {
+      if (tail.length < tag.length && tag.startsWith(tail)) return true;
+    }
   }
+  // Hold a candidate wrapper fence line (e.g. ```` or ```json + optional blank lines)
+  // until the first non-blank line after it arrives, so an in-thread retry never leaks a
+  // stray opening fence before the retried <tool_call>.
+  const trimmedEnd = text.replace(/[ \t\r\n]+$/, "");
+  if (trimmedEnd.length === 0) return false;
+  const lastNl = trimmedEnd.lastIndexOf("\n");
+  const lastLine = lastNl === -1 ? trimmedEnd : trimmedEnd.slice(lastNl + 1);
+  if (/^[ \t]*`{1,6}[^`\n]*$/.test(lastLine)) return true;
   return false;
 }
 

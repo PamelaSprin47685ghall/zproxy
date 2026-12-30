@@ -231,15 +231,16 @@ function sliceBeforeFabricatedResponse(text, dialect) {
 export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools = [] } = {}) {
   if (typeof rawText !== "string" || rawText.length === 0) return null;
   const isHermes = dialect === "hermes";
+  const effectiveText = stripToolCallFences(rawText);
   if (isHermes) {
-    if (!rawText.includes("<tool_call")) return null;
-  } else if (!rawText.includes("<invoke") && !rawText.includes("<antml:invoke")) {
+    if (!effectiveText.includes("<tool_call")) return null;
+  } else if (!effectiveText.includes("<invoke") && !effectiveText.includes("<antml:invoke")) {
     return null;
   }
 
   const seed = {
     role: "assistant",
-    content: [{ type: "text", text: rawText }],
+    content: [{ type: "text", text: effectiveText }],
     api: "openai-completions",
     provider: isHermes ? "mac-hermes" : "mac-xml",
     model: "inband-check",
@@ -250,9 +251,11 @@ export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools =
     stopReason: "stop",
     timestamp: 0,
   };
+  let parsedBlocks = null;
   try {
     const parsed = parseInbandToolMessage(seed, dialect, Array.isArray(tools) ? tools : []);
     const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+    parsedBlocks = blocks;
     for (const block of blocks) {
       if (
         block?.type === "toolCall" &&
@@ -270,7 +273,7 @@ export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools =
     // Fall through to unclosed-tag check below.
   }
 
-  const slice = sliceBeforeFabricatedResponse(rawText, dialect);
+  const slice = sliceBeforeFabricatedResponse(effectiveText, dialect);
   if (isHermes) {
     const lastOpen = slice.lastIndexOf("<tool_call>");
     const lastClose = slice.lastIndexOf("</tool_call>");
@@ -280,6 +283,21 @@ export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools =
         parseError: "Incomplete in-band tool call",
         rawTail: slice.slice(lastOpen),
       };
+    }
+    if (lastOpen !== -1 && lastClose > lastOpen && Array.isArray(parsedBlocks)) {
+      const parsedToolCalls = parsedBlocks.filter((b) => b?.type === "toolCall").length;
+      const remainingText = parsedBlocks
+        .filter((b) => b?.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("");
+      if (parsedToolCalls === 0 && !remainingText.includes("<tool_call>")) {
+        return {
+          toolName: "",
+          parseError: "Malformed in-band tool call JSON",
+          rawTail: slice.slice(lastOpen, lastClose + "</tool_call>".length),
+          malformed: true,
+        };
+      }
     }
     return null;
   }
@@ -305,6 +323,13 @@ export function findIncompleteInbandToolCall(rawText, { dialect = "xml", tools =
  */
 export function formatInbandIncompleteFeedback(issue, dialect = "xml") {
   const closeTag = dialect === "hermes" ? "</tool_call>" : "</invoke>";
+  if (issue?.malformed) {
+    return [
+      "Validation failed: Tool call JSON could not be parsed.",
+      `Parse Error: ${issue.parseError || "Malformed in-band tool call JSON"}`,
+      `Your previous <tool_call>...</tool_call> block contained invalid or non-JSON content and could not be parsed. Output a single valid JSON object {"name": "...", "arguments": {...}} inside <tool_call>...</tool_call> wrapped in 4-backtick fences now.`,
+    ].join("\n");
+  }
   const header = issue?.toolName
     ? `Validation failed for tool "${issue.toolName}": Tool call arguments are not valid JSON.`
     : "Validation failed: Tool call was incomplete.";

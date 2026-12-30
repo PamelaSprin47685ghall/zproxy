@@ -466,4 +466,59 @@ describe("in-band incomplete tool call upstream retry + prefix-cache translation
     expect(resp.status).toBe(502);
     expect(chatCalls).toHaveLength(3);
   });
+
+  test("findIncompleteInbandToolCall detects silently dropped malformed closed <tool_call> and inner-fenced valid calls", () => {
+    const B3 = "```";
+    const B4 = "````";
+    // Valid inner-fenced call is now repaired by stripToolCallFences -> no retry needed
+    const innerFenced = B4 + "\n<tool_call>\n" + B3 + "json\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}\n" + B3 + "\n</tool_call>\n" + B4;
+    expect(findIncompleteInbandToolCall(innerFenced, { dialect: "hermes", tools: TOOLS.map(t => t.function) })).toBeNull();
+
+    // Closed <tool_call> with unparseable body that HermesInbandScanner silently drops -> must trigger retry
+    const malformedClosed = "\n" + B4 + "<tool_call>\nnot valid json at all\n</tool_call>\n" + B4;
+    const issue = findIncompleteInbandToolCall(malformedClosed, { dialect: "hermes", tools: TOOLS.map(t => t.function) });
+    expect(issue).not.toBeNull();
+    expect(issue?.malformed).toBe(true);
+    expect(issue?.parseError).toContain("Malformed in-band tool call JSON");
+
+    const fb = formatInbandIncompleteFeedback(issue, "hermes");
+    expect(fb).toContain("Malformed in-band tool call JSON");
+    expect(fb).not.toMatch(/\bomp\b/i);
+  });
+
+  test("streaming mac-hermes retries silently dropped malformed <tool_call> in-thread without leaking stray opening fence", async () => {
+    const B4 = "````";
+    chatCalls.length = 0;
+    queue = [
+      sseResponse({
+        reasoning: ["Checking your disk usage to free up space\nScouting storage space for your btrfs root partition"],
+        deltas: ["\n" + B4 + "\n", "<tool_call>\nnot valid json at all\n</tool_call>\n" + B4],
+        session: { cid: "c_malformed_1", rid: "r_1", rcid: "rc_1", context_tokens: 1000 },
+      }),
+      sseResponse({
+        deltas: [B4 + "\n<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"command\":\"btrfs filesystem df /\"}}\n</tool_call>\n" + B4],
+        session: { cid: "c_malformed_1", rid: "r_2", rcid: "rc_2", context_tokens: 1120 },
+      }),
+    ];
+
+    const req = {
+      model: "mac-hermes/gemini-4-neon",
+      stream: true,
+      tools: TOOLS,
+      messages: [{ role: "user", content: "check btrfs disk usage unique-7" }],
+    };
+    const resp = await invoke(req);
+    expect(resp.status).toBe(200);
+    const { decoded } = await decodeFramedResponse(resp, req);
+    const parsed = parseOpenAiSse(await decoded.text());
+
+    expect(parsed.error).toBeNull();
+    expect(parsed.finish).toBe("tool_calls");
+    expect(parsed.calls).toHaveLength(1);
+    expect(parsed.calls[0].name).toBe("bash");
+    expect(JSON.parse(parsed.calls[0].arguments)).toEqual({ command: "btrfs filesystem df /" });
+    expect(parsed.content).not.toContain(B4);
+    expect(chatCalls).toHaveLength(2);
+    expect(chatCalls[1].prompt).toContain("Malformed in-band tool call JSON");
+  });
 });

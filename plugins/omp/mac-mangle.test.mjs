@@ -83,6 +83,25 @@ describe("tool-call fence stripping", () => {
     for await (const ev of stripToolFenceEvents(src())) if (ev.type === "text_delta") text += ev.delta;
     expect(text).toBe(c + "\n");
   });
+
+  test("strips inner json code fence inside <tool_call> while preserving nested fences in arguments", () => {
+    const inner = '{"name":"bash","arguments":{"command":"ls -la"}}';
+    const withOuter = B4 + "\n<tool_call>\n" + B3 + "json\n" + inner + "\n" + B3 + "\n</tool_call>\n" + B4;
+    expect(stripToolCallFences(withOuter)).toBe("<tool_call>\n" + inner + "\n</tool_call>\n");
+
+    const bare = "<tool_call>\n" + B4 + "json\n" + inner + "\n" + B4 + "\n</tool_call>";
+    expect(stripToolCallFences(bare)).toBe("<tool_call>\n" + inner + "\n</tool_call>");
+
+    // Nested 3-backtick fence inside a JSON argument value must still be preserved
+    const nested = B4 + "\n" + nestedCall + "\n" + B4;
+    expect(stripToolCallFences(nested)).toBe(nestedCall + "\n");
+  });
+
+  test("strips both opening and closing fence when opening fence is on the same line as <tool_call>", () => {
+    const c = '<tool_call>\n{"name":"bash","arguments":{"command":"ls"}}\n</tool_call>';
+    const sameLine = B4 + c + "\n" + B4;
+    expect(stripToolCallFences(sameLine)).toBe(c + "\n");
+  });
 });
 
 describe("best-effort unmangling", () => {
