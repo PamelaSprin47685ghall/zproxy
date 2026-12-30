@@ -1,0 +1,20 @@
+[Unit]
+Description=zlite HND0 multi-user gateway (Feishu OAuth + per-user Google)
+After=network-online.target wg-quick@ca-direct.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zlite
+Group=zlite
+Environment=HOME=/var/lib/zlite-hnd
+Environment=ZPROXY_GEMINI_REMOTE_BIN=/opt/zlite-hnd/bin/zproxy-gemini-remote
+EnvironmentFile=/etc/zlite-hnd.env
+EnvironmentFile=-/etc/zlite-hnd/oauth.env
+ExecStart=/opt/zlite-hnd/node/bin/node /opt/zlite-hnd/hnd-node.mjs serve --no-browser --no-terminal
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+{
+  "comment": "Pins the Go worker (zproxy-gemini-remote) that zlite ships. The worker is always built from source at build time; no prebuilt worker binary is committed.",
+  "workerSource": "plugins/omp/gemini-remote (overlay in this repository, same commit as this branch)",
+  "upstream": {
+    "repository": "https://github.com/KyongSik-Yoon/gemini-desktop-linux.git",
+    "commit": "78fc480f7d19ccd1f323b7bfffd4c76a758b812e"
+  },
+  "upstreamVersionStamp": "a82c83e402b9b883a56535132e1f634b2c5bf1f1",
+  "goVersion": "1.27.5",
+  "ldflags": "-s -w -buildid=",
+  "requiredSymbol": "cumulativeSnapshotDelta",
+  "expectedSha256": {
+    "linux-x64": "030ac8789eb920b61a67b8085b513d4606be60d890d19759bed6ddfb7587e122"
+  }
+}

@@ -1,0 +1,2 @@
+# Allow the unprivileged zlite service to control only the fixed browser helper.
+zlite ALL=(root) NOPASSWD: /usr/local/sbin/zlite-browser-ctl

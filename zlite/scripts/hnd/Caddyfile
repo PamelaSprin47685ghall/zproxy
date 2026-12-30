@@ -1,0 +1,16 @@
+ai.kw92.edu.kg {
+	tls /etc/caddy/certs/ai.kw92.edu.kg.crt /etc/caddy/certs/ai.kw92.edu.kg.key
+	reverse_proxy 127.0.0.1:47832 {
+		flush_interval -1
+		header_up X-Forwarded-Proto https
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+browser.ai.kw92.edu.kg {
+	tls /etc/caddy/certs/ai.kw92.edu.kg.crt /etc/caddy/certs/ai.kw92.edu.kg.key
+	reverse_proxy 127.0.0.1:39100 {
+		header_up X-Forwarded-Proto https
+		header_up X-Real-IP {remote_host}
+	}
+}

@@ -1,0 +1,7 @@
+# Build outputs and dependencies: never commit these.
+node_modules/
+dist/
+build/
+bin/
+*.bak-*
+.bak-*/
