@@ -440,7 +440,7 @@ const server = await serveFetch({
         const auth = await hnd.authenticateRequest(req);
         if (!auth.ok) return finishLog(auth.response, "auth=denied");
         a = { ok: true, key: auth.user.uuid, user: auth.user, isRoot: false };
-        if (!auth.user.google || !auth.user.google.email) {
+        if (!hnd.userCanCallModel(auth.user)) {
           return finishLog(jsonResponse({ error: { message: "请先在个人中心绑定 Google 账号后再调用模型。", type: "google_binding_required", code: "google_binding_required" } }, 403), "google=unbound");
         }
       } else {
@@ -463,15 +463,19 @@ const server = await serveFetch({
       let handedOff = false;
       const forwardReq = new Request(req.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: req.signal });
       let activeBridge = bridge;
+      let upstreamTag = "";
       if (hnd) {
-        try { activeBridge = await hnd.getUserBridge(a.user); }
+        try {
+          activeBridge = await hnd.getUserBridge(a.user);
+          upstreamTag = " upstream=" + hnd.resolveUpstream(a.user).kind;
+        }
         catch (err) {
           if (releaseSlot) releaseSlot();
           if (err && Number.isInteger(err.status)) {
-            return finishLog(jsonResponse({ error: { message: String(err.message || "Google 绑定不可用"), type: err.status === 403 ? "permission_error" : "server_error", code: err.code || "hnd_bridge_error" } }, err.status), modelTag + " bridge=denied");
+            return finishLog(jsonResponse({ error: { message: String(err.message || "Google 绑定不可用"), type: err.status === 403 ? "permission_error" : "server_error", code: err.code || "hnd_bridge_error" } }, err.status), modelTag + " bridge=denied" + upstreamTag);
           }
           logError("HND bridge setup error: " + (err?.message ?? err));
-          return finishLog(jsonResponse({ error: { message: "Google 授权桥接初始化失败，请稍后重试。", type: "server_error", code: "hnd_bridge_error" } }, 503), modelTag);
+          return finishLog(jsonResponse({ error: { message: "Google 授权桥接初始化失败，请稍后重试。", type: "server_error", code: "hnd_bridge_error" } }, 503), modelTag + upstreamTag);
         }
       }
       const scope = hnd
@@ -479,7 +483,7 @@ const server = await serveFetch({
         : { name: "zlite-local", completionPath: "/v1/chat/completions", allows: () => true, credentialSessionId: (_p, keyHash) => keyHash, retain: () => () => {} };
       try {
         const response = await activeBridge.handle(forwardReq, scope);
-        if (!response) return finishLog(jsonResponse({ error: { message: "Unsupported model: " + body.model } }, 404), modelTag);
+        if (!response) return finishLog(jsonResponse({ error: { message: "Unsupported model: " + body.model } }, 404), modelTag + upstreamTag);
         let finalRes = response;
         if (isDecodeResponse(response) && response.body) {
           const unpacked = await unpackDecodeResponse(response);
@@ -489,8 +493,8 @@ const server = await serveFetch({
           finalRes = await decodeUpstream({ path: "/v1/chat/completions", request: body, recipe: metadata.recipe, metadata, body: unpacked.body, status: unpacked.status, headers: [...unpacked.headers.entries()], signal: req.signal });
         }
         handedOff = true;
-        return finishLog(wrapResponseWithLifecycle(finalRes, a.key, body.model, releaseSlot, started), modelTag);
-      } catch (err) { logError("Chat request error: " + (err?.message ?? err)); return finishLog(jsonResponse({ error: { message: String(err?.message ?? err), type: "upstream_error" } }, 500), modelTag); }
+        return finishLog(wrapResponseWithLifecycle(finalRes, a.key, body.model, releaseSlot, started), modelTag + upstreamTag);
+      } catch (err) { logError("Chat request error: " + (err?.message ?? err)); return finishLog(jsonResponse({ error: { message: String(err?.message ?? err), type: "upstream_error" } }, 500), modelTag + upstreamTag); }
       finally { if (!handedOff && releaseSlot) releaseSlot(); }
     }
     return finishLog(jsonResponse({ error: { message: "Not found: " + method + " " + url.pathname } }, 404));

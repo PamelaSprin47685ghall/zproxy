@@ -185,6 +185,10 @@ export function renderHndHtml() {
       html += '<p>已绑定 Google 账号：<strong>' + esc(g.email || "") + '</strong></p>' +
         '<p class="muted">调用模型时实际使用你的 Google 账号授权，同时从公益额度中扣减。你可以重新授权以更新或更换绑定。</p>' +
         '<button class="btn" data-action="browser-start"' + (br.active ? ' disabled' : '') + '>重新授权 Google</button>';
+    } else if (g.public && g.label) {
+      html += '<p>当前使用的 Google 账号：<strong>' + esc(g.label) + '</strong></p>' +
+        '<p class="muted">你尚未绑定自己的 Google 账号，调用模型时使用公共账号，同时从你的公益额度中扣减。绑定自己的 Google 账号后将改为使用你自己的账号。</p>' +
+        '<button class="btn" data-action="browser-start"' + (br.active ? ' disabled' : '') + '>绑定我自己的 Google 账号</button>';
     } else {
       html += '<div class="warn">' +
         '<p><strong>请绑定你自己的 Google 账号并完成 OAuth 授权。</strong></p>' +

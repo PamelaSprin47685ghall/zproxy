@@ -83,3 +83,25 @@ ssh root@HND0 'install -m 0755 /tmp/hnd-node.mjs /opt/zlite-hnd/hnd-node.mjs && 
 Host files are in `scripts/hnd/`: `zlite-hnd.service`, `Caddyfile`, browser session helpers,
 certificate renewal and sudoers. Runtime secrets stay in `/etc/zlite-hnd.env` and
 `/etc/zlite-hnd/oauth.env` on the host and are not in this repository.
+
+## HND0 public Google account fallback
+
+Users who have not bound their own Google account are served through one configured
+"public" Google binding instead of being rejected with `google_binding_required`.
+Users with their own usable binding always keep using their own account.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ZLITE_HND_PUBLIC_ACCOUNT` | `kunweiz.260903@gmail.com` | Google email (or zlite user UUID) whose binding is shared. `off` disables. |
+| `ZLITE_HND_PUBLIC_ACCOUNT_LABEL` | `公共账号限时内测` | Label shown to users in place of the account identity. |
+| `ZLITE_HND_PUBLIC_ACCOUNT_ENABLED` | enabled | `0`/`false`/`off`/`no` disables the fallback. |
+
+Public-account users share the owner's bridge and credential storage, and every request
+still passes through the global FIFO concurrency limiter (`ZLITE_MAX_CONCURRENCY`, default 15).
+`GET /api/hnd/me` (session cookie or the user's own API key) returns
+`user.google = { bound: false, email: null, public: true, label }` for such users; the public
+account's email, UUID and tokens are never returned to them. They may still bind their own
+Google account through the cloud browser, after which they use their own binding.
+Chat request logs carry `upstream=own` or `upstream=public`.
+
+Tests: `node --test test/hnd-public-account.test.mjs` (or `bun test`).

@@ -12,6 +12,12 @@ import { createRemoteGeminiRemote } from "../remote-gemini-remote.mjs";
 import { createGeminiRemoteWorker } from "../gemini-remote-worker.mjs";
 import { isValidUuid, parseCnyToNano } from "./billing.mjs";
 import { createHndStore, normalizeEmail } from "./hnd-store.mjs";
+import {
+  readPublicAccountConfig,
+  resolveUpstreamBinding,
+  findPublicAccountOwner,
+  describeGoogleForUser,
+} from "./hnd-public-account.mjs";
 import { createFeishuClient, createFeishuPkce } from "./hnd-feishu.mjs";
 import {
   createGoogleOAuthSession,
@@ -156,6 +162,7 @@ export async function createHndRuntime({
   const maxBridgeCache = Math.max(1, Number(env.ZLITE_HND_BRIDGE_CACHE || 16) || 16);
 
   const store = createHndStore({ dataDir });
+  const publicAccount = readPublicAccountConfig(env);
   const launcher = createBrowserLauncher({ ctlPath: browserCtlPath, timeoutMs: 45_000 });
   const sharedWorker = workerExists ? createGeminiRemoteWorker({
     binary: workerBin,
@@ -390,18 +397,50 @@ export async function createHndRuntime({
     try { entry.storage.close(); } catch {}
   }
 
+  function ownBindingUsable(user) {
+    if (!user || !user.google || !user.google.email) return false;
+    try {
+      return existsSync(userCredentialDbPath(dataDir, user.uuid));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Which Google binding serves this user: their own, or the configured public account.
+   * Unbound users fall back to the public account; users with their own usable binding keep it.
+   */
+  function resolveUpstream(user) {
+    return resolveUpstreamBinding(user, { ownBindingUsable, users: store.listUsers(), config: publicAccount });
+  }
+
+  function userCanCallModel(user) {
+    return resolveUpstream(user).kind !== "none";
+  }
+
+  function googleDescriptorFor(user) {
+    return describeGoogleForUser(user, resolveUpstream(user), publicAccount);
+  }
+
   async function getUserBridge(user) {
     if (!workerExists || !sharedWorker) throw new HndHttpError(503, "模型 worker 不可用", "worker_missing");
     if (!user || !user.active) throw new HndHttpError(403, "账号未启用", "account_inactive");
-    if (!user.google || !user.google.email) {
+    const route = resolveUpstream(user);
+    if (route.kind === "none") {
+      if (user.google && user.google.email) {
+        throw new HndHttpError(403, "Google 授权资料不存在，请重新绑定 Google 账号", "google_binding_missing");
+      }
       throw new HndHttpError(403, "请先在个人中心绑定 Google 账号", "google_binding_required");
     }
-    const cachedEntry = bridgeCache.get(user.uuid);
+    // Public-account users share the owner's bridge and credential storage (one AuthStorage
+    // per credential DB), so token refresh and any per-account state stay serialized there.
+    const owner = route.owner;
+    const cachedEntry = bridgeCache.get(owner.uuid);
     if (cachedEntry) {
       cachedEntry.lastUsed = Date.now();
       return cachedEntry.bridge;
     }
-    const dbPath = userCredentialDbPath(dataDir, user.uuid);
+    const dbPath = userCredentialDbPath(dataDir, owner.uuid);
     if (!existsSync(dbPath)) {
       throw new HndHttpError(403, "Google 授权资料不存在，请重新绑定 Google 账号", "google_binding_missing");
     }
@@ -436,10 +475,10 @@ export async function createHndRuntime({
         worker: sharedWorker,
       });
       const entry = { bridge, storage: userStorage, lastUsed: Date.now() };
-      bridgeCache.set(user.uuid, entry);
+      bridgeCache.set(owner.uuid, entry);
       if (bridgeCache.size > maxBridgeCache) {
         const candidates = [...bridgeCache.entries()]
-          .filter(([id]) => id !== user.uuid)
+          .filter(([id]) => id !== owner.uuid)
           .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
         while (bridgeCache.size > maxBridgeCache && candidates.length) {
           const [id, old] = candidates.shift();
@@ -601,6 +640,11 @@ export async function createHndRuntime({
     }
   }
 
+  function publicAccountAvailable() {
+    const owner = findPublicAccountOwner(store.listUsers(), publicAccount);
+    return Boolean(owner && ownBindingUsable(owner));
+  }
+
   function adminOverviewPayload() {
     const overview = billing.getAdminOverview();
     const keyByUuid = new Map((overview.keys || []).map((key) => [key.uuid, key]));
@@ -618,6 +662,7 @@ export async function createHndRuntime({
         lastLoginAt: user.lastLoginAt,
         googleBound: Boolean(user.google),
         googleEmail: user.google?.email || null,
+        upstream: resolveUpstream(user).kind,
         balanceNano: key?.balanceNano ?? 0,
         balanceCny: key?.balanceCny ?? "0.00",
         spentCny: key?.spentCny ?? "0.00",
@@ -633,6 +678,11 @@ export async function createHndRuntime({
         workerExists: Boolean(workerExists),
         publicUrl: normalizedPublicUrl,
         endpoint: normalizedPublicUrl + "/v1",
+        publicAccount: {
+          enabled: publicAccount.enabled,
+          label: publicAccount.label,
+          available: publicAccountAvailable(),
+        },
       },
       users,
       invites: store.listInvites(),
@@ -820,13 +870,15 @@ export async function createHndRuntime({
 
     if (method === "GET" && url.pathname === "/api/hnd/me") {
       const session = getSession(req);
-      if (!session) return errorJson(401, "请先使用飞书登录", "login_required");
-      const user = session.user;
+      let user = session ? session.user : null;
+      if (!user && extractRequestApiKey(req)) {
+        const auth = await authenticateRequest(req);
+        if (auth.ok) user = auth.user;
+      }
+      if (!user) return errorJson(401, "请先使用飞书登录", "login_required");
       const role = await getAdminRoleForDisplay(user);
       const balance = billing.getPublicBalance(user.uuid);
       const pricing = billing.getPricingInfo();
-      const dbPath = userCredentialDbPath(dataDir, user.uuid);
-      const googleBound = Boolean(user.google && existsSync(dbPath));
       return jsonResponse({
         ok: true,
         endpoint: normalizedPublicUrl + "/v1",
@@ -838,7 +890,7 @@ export async function createHndRuntime({
           isTenantAdmin: role.isTenantAdmin,
           isCoAdmin: role.isCoAdmin,
           apiKey: user.uuid,
-          google: { bound: googleBound, email: user.google?.email || null },
+          google: googleDescriptorFor(user),
         },
         balance: publicBalanceSubset(balance),
         pricing: publicPricingSubset(pricing),
@@ -1048,6 +1100,8 @@ export async function createHndRuntime({
     handleAdminRecharge,
     adminOverviewPayload,
     getUserBridge,
+    resolveUpstream,
+    userCanCallModel,
     close,
   };
 }
