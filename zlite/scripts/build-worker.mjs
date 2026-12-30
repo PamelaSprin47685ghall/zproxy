@@ -48,9 +48,17 @@ function sha256(path) {
 function findGo() {
   const go = process.env.ZLITE_GO || "go";
   const version = run([go, "version"]);
-  const m = version.match(/go version go(\d+\.\d+(?:\.\d+)?)/);
-  if (!m || m[1] !== PIN.goVersion) {
-    throw new Error(`worker build needs Go ${PIN.goVersion} (pinned for reproducibility), got: ${version}. Set ZLITE_GO.`);
+  // Compare the full release string, not just the numeric version: a distribution rebuild such as
+  // "go1.27.5-X:nodwarf5" has the same version number but compiles a different binary (it does not
+  // reproduce the pinned sha256). A GOEXPERIMENT set in the environment changes the output too.
+  const release = version.split(/\s+/)[2] || "";
+  const want = PIN.goRelease || "go" + PIN.goVersion;
+  if (release !== want) {
+    throw new Error(`worker build needs the official Go toolchain ${want} (pinned for reproducibility), got: ${version}. Set ZLITE_GO to an official ${want} toolchain.`);
+  }
+  const experiment = run([go, "env", "GOEXPERIMENT"], { env: { ...process.env, GOENV: "off" } });
+  if (experiment !== "") {
+    throw new Error(`worker build needs GOEXPERIMENT unset (pinned toolchain ${want}), got GOEXPERIMENT=${experiment}`);
   }
   return go;
 }
@@ -141,6 +149,9 @@ export function buildWorker(targets = ["linux-x64"]) {
     if (!spec) throw new Error("unknown worker target: " + target);
     const work = stage(upstream);
     const out = workerOutputPath(target);
+    // Never reuse a previous output: if the compile fails, no stale binary may be left behind.
+    rmSync(out, { force: true });
+    rmSync(out + ".json", { force: true });
     try {
       const env = {
         ...process.env,
@@ -165,11 +176,14 @@ export function buildWorker(targets = ["linux-x64"]) {
       target, sha256: digest, bytes: bytes.length,
       upstreamCommit: PIN.upstream.commit, upstreamVersionStamp: PIN.upstreamVersionStamp,
       overlaySha256: overlayDigest(), goVersion: PIN.goVersion,
+      goRelease: PIN.goRelease || "go" + PIN.goVersion,
       matchesPinnedSha256: expected ? expected === digest : null,
     };
     writeFileSync(out + ".json", JSON.stringify(manifest, null, 2) + "\n");
     if (expected && expected !== digest) {
-      console.warn(`warning: ${target} worker sha256 ${digest} differs from pinned ${expected}`);
+      rmSync(out, { force: true });
+      rmSync(out + ".json", { force: true });
+      throw new Error(`${target} worker sha256 ${digest} differs from pinned ${expected} (zlite/worker-pin.json); refusing to ship a non-reproducible worker`);
     }
     console.log(`worker ${target}: ${out} sha256=${digest}${expected ? (expected === digest ? " (matches pin)" : " (DIFFERS from pin)") : ""}`);
     results.push(manifest);
