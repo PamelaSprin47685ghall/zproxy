@@ -62,21 +62,24 @@ bun scripts/slim-omp.mjs        # stub pi-natives and prune unreachable packages
 
 Byte-identical output was verified with Bun `1.4.3`.
 
-## Build and deploy: standalone single binary (HKG0)
+## Build and deploy: HND0 node bundle
 
 ```bash
 cd zlite
 bun install --frozen-lockfile && bun scripts/slim-omp.mjs
-bun scripts/build-release.mjs linux-x64     # builds the worker from source, embeds it
-sha256sum dist/zlite-linux-x64
+bun scripts/build-node-hnd.mjs
+# outputs: dist/node-hnd/hnd-node.mjs and dist/node-hnd/zproxy-gemini-remote (worker built from source)
+sha256sum dist/node-hnd/hnd-node.mjs dist/node-hnd/zproxy-gemini-remote
 ```
 
-Deploy to HKG0 (stop/replace/start only when no request is in flight):
+Deploy to HND0 (the service runs `/opt/zlite-hnd/node/bin/node /opt/zlite-hnd/hnd-node.mjs`, and
+`ZPROXY_GEMINI_REMOTE_BIN=/opt/zlite-hnd/bin/zproxy-gemini-remote`):
 
 ```bash
-scp dist/zlite-linux-x64 root@HKG0:/opt/zlite/zlite.new
-ssh root@HKG0 'install -m 0755 /opt/zlite/zlite.new /opt/zlite/zlite && rm /opt/zlite/zlite.new && systemctl restart zlite'
+scp dist/node-hnd/hnd-node.mjs dist/node-hnd/zproxy-gemini-remote root@HND0:/tmp/
+ssh root@HND0 'install -m 0755 /tmp/hnd-node.mjs /opt/zlite-hnd/hnd-node.mjs && install -m 0755 /tmp/zproxy-gemini-remote /opt/zlite-hnd/bin/zproxy-gemini-remote && systemctl restart zlite-hnd'
 ```
 
-Other targets (`linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`) are also built by
-`bun scripts/build-release.mjs`; their workers are built from the same pinned source.
+Host files are in `scripts/hnd/`: `zlite-hnd.service`, `Caddyfile`, browser session helpers,
+certificate renewal and sudoers. Runtime secrets stay in `/etc/zlite-hnd.env` and
+`/etc/zlite-hnd/oauth.env` on the host and are not in this repository.
